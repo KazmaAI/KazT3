@@ -2,7 +2,7 @@
 
 Run approved Kazma maintenance tasks in T3 until work genuinely needs the owner. One workflow per task, a Git and test gate, and short Markdown role instructions. The Coordinator helps the owner plan. Routine routing should require no AI coordinator.
 
-**Phase 0A passed offline. Phase 0B1 awaits separate owner authorization.** [Evidence and limitations](evidence/PHASE-0A.md). No workflow is installed in the normal T3 home. No live worker, release or production action is authorized by these files.
+**Phase 0A passed offline. Phase 0B1 remains incomplete.** [Supervised recovery and spending record](evidence/PHASE-0B1.md) · [Offline controls](evidence/PHASE-0A.md). The disposable trial used its allocation. No workflow is installed in the normal T3 home.
 
 1. [Plan and decisions](PLAN.md) explains the design and what remains open.
 2. [Execution process](EXECUTION.md) defines how tasks, evidence and decisions move.

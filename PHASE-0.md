@@ -1,6 +1,6 @@
 # Phase 0 · Can native T3 workflows do the job?
 
-**[0A passed offline](evidence/PHASE-0A.md). Awaiting approval for 0B1.** This plan replaces the original 46-turn proposal. No provider trial is approved. A successful 0A proves control logic only.
+**[0A passed offline](evidence/PHASE-0A.md). [0B1 incomplete](evidence/PHASE-0B1.md).** The owner delegated test decisions. The four-turn allocation is consumed. Earlier proposals and historical approval requests do not authorize replays.
 
 ## Boundaries and fixture
 

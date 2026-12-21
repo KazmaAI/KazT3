@@ -1,0 +1,135 @@
+{
+  "limit": 4,
+  "trial": "0B1",
+  "runs": [
+    {
+      "fixture": "1de4wiy8",
+      "id": "3b5fcbca0c83dafdf98379ca8e7e5c3f",
+      "status": "stopped",
+      "steps": [
+        [
+          "reserve",
+          "completed"
+        ],
+        [
+          "build",
+          "completed"
+        ],
+        [
+          "freeze",
+          "completed"
+        ]
+      ],
+      "updatedAt": "2026-12-21T23:51:10.159Z",
+      "attempts": [
+        {
+          "provider": "claudeAgent",
+          "status": "completed",
+          "attempt_ordinal": 1
+        }
+      ],
+      "turns": [
+        {
+          "status": "completed",
+          "started_at": "2026-12-21T23:51:08.301Z",
+          "completed_at": "2026-12-21T23:51:09.860Z",
+          "inputTokens": 0,
+          "outputTokens": 0
+        }
+      ],
+      "auxiliary": [
+        {
+          "name": "TextGeneration.generate",
+          "status": "Success"
+        }
+      ],
+      "unchanged": true
+    },
+    {
+      "fixture": "x0pwtcxt",
+      "id": "3b5fcbca0c83dafdf98379ca8e7e5c3f",
+      "status": "stopped",
+      "steps": [
+        [
+          "reserve",
+          "completed"
+        ],
+        [
+          "build",
+          "failed"
+        ]
+      ],
+      "updatedAt": "2026-12-21T23:54:46.097Z",
+      "attempts": [
+        {
+          "provider": "claudeAgent",
+          "status": "interrupted",
+          "attempt_ordinal": 1
+        }
+      ],
+      "turns": [
+        {
+          "status": "interrupted",
+          "started_at": "2026-12-21T23:53:06.939Z",
+          "completed_at": "2026-12-21T23:54:46.261Z",
+          "inputTokens": null,
+          "outputTokens": null
+        }
+      ],
+      "auxiliary": [],
+      "unchanged": true
+    },
+    {
+      "fixture": "31p07uci",
+      "id": "17756ce9829c56c9fbe9a1aaeff1cebf",
+      "status": "waiting",
+      "steps": [
+        [
+          "reserve",
+          "completed"
+        ],
+        [
+          "supervised",
+          "completed"
+        ],
+        [
+          "check",
+          "completed"
+        ],
+        [
+          "prepare",
+          "completed"
+        ],
+        [
+          "decision",
+          "running"
+        ]
+      ],
+      "updatedAt": "2026-12-21T23:56:11.156Z",
+      "attempts": [
+        {
+          "provider": "codex",
+          "status": "completed",
+          "attempt_ordinal": 1
+        }
+      ],
+      "turns": [
+        {
+          "status": "completed",
+          "started_at": "2026-12-21T23:55:54.067Z",
+          "completed_at": "2026-12-21T23:56:10.000Z",
+          "inputTokens": 18716,
+          "outputTokens": 34
+        }
+      ],
+      "auxiliary": [],
+      "unchanged": true,
+      "verified": {
+        "candidate": "74bbe996f68c100f01307cf626a0ef1aa6b603cf",
+        "merge": "75d8294a3a04086fb2e48b85c43485cef8d5c7e8",
+        "base": "1cfee07790a73e3edbb7555f3b8ddd2e85801000"
+      },
+      "source": "f4c93cc612d05cb7132648a92ea35c2fc37cd824ec6eedc81087f7649a84f7e3"
+    }
+  ]
+}
