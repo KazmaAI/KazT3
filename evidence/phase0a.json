@@ -1,0 +1,364 @@
+{
+  "runs": {
+    "preflight": [
+      {
+        "id": "5c1ec96e6f26e214d6a150e19ca98013",
+        "state": "completed",
+        "value": "ready",
+        "at": "2026-12-21T23:36:38.809Z",
+        "steps": 2
+      }
+    ],
+    "positive": [
+      {
+        "id": "b935e032a104d63bd2fd18a9fda190ad",
+        "state": "waiting",
+        "value": "merge",
+        "at": "2026-12-21T23:36:41.072Z",
+        "steps": 4
+      },
+      {
+        "id": "b935e032a104d63bd2fd18a9fda190ad",
+        "state": "stopped",
+        "value": "declined",
+        "at": "2026-12-21T23:36:41.461Z",
+        "steps": 4
+      }
+    ],
+    "fail": [
+      {
+        "id": "bd69397226935f7d805cbec2025d2a4e",
+        "state": "stopped",
+        "value": "tests-failed",
+        "at": "2026-12-21T23:36:43.175Z",
+        "steps": 1
+      }
+    ],
+    "dirty": [
+      {
+        "id": "3d922ea8dc8f0e65060dbe99f4713e52",
+        "state": "stopped",
+        "value": "dirty",
+        "at": "2026-12-21T23:36:44.584Z",
+        "steps": 1
+      }
+    ],
+    "wrong": [
+      {
+        "id": "1c6b676f396944537adc993f93136c21",
+        "state": "stopped",
+        "value": "wrong-base",
+        "at": "2026-12-21T23:36:46.009Z",
+        "steps": 1
+      }
+    ],
+    "empty": [
+      {
+        "id": "7b0bf489142256bb49b9619791cc6199",
+        "state": "stopped",
+        "value": "no-commit",
+        "at": "2026-12-21T23:36:47.279Z",
+        "steps": 1
+      }
+    ],
+    "badreview": [
+      {
+        "id": "b60f0bedf8c0aa09b161b8b7eee72a81",
+        "state": "stopped",
+        "value": "review-mismatch",
+        "at": "2026-12-21T23:36:48.995Z",
+        "steps": 3
+      }
+    ],
+    "moved": [
+      {
+        "id": "4542f29adb8968dfa7058bf2bcebae60",
+        "state": "stopped",
+        "value": "moved",
+        "at": "2026-12-21T23:36:50.837Z",
+        "steps": 3
+      }
+    ],
+    "fix": [
+      {
+        "id": "44ef15bae95643d4a6c0bc3660f556d9",
+        "state": "waiting",
+        "value": "limit",
+        "at": "2026-12-21T23:36:55.148Z",
+        "steps": 9
+      },
+      {
+        "id": "44ef15bae95643d4a6c0bc3660f556d9",
+        "state": "stopped",
+        "value": "repair-limit",
+        "at": "2026-12-21T23:37:00.471Z",
+        "steps": 9
+      }
+    ],
+    "rescope": [
+      {
+        "id": "473dc4647752b62ac6a59720f7a8475d",
+        "state": "waiting",
+        "value": "barrier",
+        "at": "2026-12-21T23:36:56.630Z",
+        "steps": 1
+      },
+      {
+        "id": "473dc4647752b62ac6a59720f7a8475d",
+        "state": "stopped",
+        "value": "rescoped",
+        "at": "2026-12-21T23:36:57.584Z",
+        "steps": 2
+      }
+    ],
+    "stop": [
+      {
+        "id": "a987639a6b7ae72a8967b2088f9755df",
+        "state": "waiting",
+        "value": "barrier",
+        "at": "2026-12-21T23:36:58.111Z",
+        "steps": 1
+      },
+      {
+        "id": "a987639a6b7ae72a8967b2088f9755df",
+        "state": "stopped",
+        "value": "stopped",
+        "at": "2026-12-21T23:36:58.773Z",
+        "steps": 2
+      }
+    ],
+    "pause": [
+      {
+        "id": "6e5fd2bbac983cf77887c9fe85e1c331",
+        "state": "waiting",
+        "value": "barrier",
+        "at": "2026-12-21T23:36:59.301Z",
+        "steps": 1
+      },
+      {
+        "id": "6e5fd2bbac983cf77887c9fe85e1c331",
+        "state": "stopped",
+        "value": "stopped",
+        "at": "2026-12-21T23:36:59.967Z",
+        "steps": 2
+      }
+    ],
+    "crash1": [
+      {
+        "id": "761ef768f27510e48ffb6fa6249b54aa",
+        "state": "waiting",
+        "value": "merge",
+        "at": "2026-12-21T23:37:02.607Z",
+        "steps": 4
+      },
+      {
+        "id": "761ef768f27510e48ffb6fa6249b54aa",
+        "state": "completed",
+        "value": "already-integrated",
+        "at": "2026-12-21T23:37:04.850Z",
+        "steps": 5
+      }
+    ],
+    "crash2": [
+      {
+        "id": "fe273c93c447af723faa2566fc8874d8",
+        "state": "waiting",
+        "value": "merge",
+        "at": "2026-12-21T23:37:07.292Z",
+        "steps": 4
+      },
+      {
+        "id": "fe273c93c447af723faa2566fc8874d8",
+        "state": "completed",
+        "value": "already-integrated",
+        "at": "2026-12-21T23:37:09.469Z",
+        "steps": 5
+      }
+    ],
+    "target": [
+      {
+        "id": "664ee635fd9deaf62676d4d76b9a8385",
+        "state": "waiting",
+        "value": "merge",
+        "at": "2026-12-21T23:37:11.953Z",
+        "steps": 4
+      },
+      {
+        "id": "664ee635fd9deaf62676d4d76b9a8385",
+        "state": "stopped",
+        "value": "stale-target",
+        "at": "2026-12-21T23:37:13.175Z",
+        "steps": 5
+      }
+    ],
+    "candidate": [
+      {
+        "id": "724d17509f146c2981df37958a5504f7",
+        "state": "waiting",
+        "value": "merge",
+        "at": "2026-12-21T23:37:15.020Z",
+        "steps": 4
+      },
+      {
+        "id": "724d17509f146c2981df37958a5504f7",
+        "state": "stopped",
+        "value": "stale-approval",
+        "at": "2026-12-21T23:37:15.588Z",
+        "steps": 5
+      }
+    ],
+    "criteria": [
+      {
+        "id": "6b5917da12a4ae4cdecb7f0deaf1e2d8",
+        "state": "waiting",
+        "value": "merge",
+        "at": "2026-12-21T23:37:17.451Z",
+        "steps": 4
+      },
+      {
+        "id": "6b5917da12a4ae4cdecb7f0deaf1e2d8",
+        "state": "stopped",
+        "value": "stale-approval",
+        "at": "2026-12-21T23:37:17.974Z",
+        "steps": 5
+      }
+    ],
+    "action": [
+      {
+        "id": "a94d788b31f93417569497d84ba58027",
+        "state": "waiting",
+        "value": "merge",
+        "at": "2026-12-21T23:37:19.775Z",
+        "steps": 4
+      },
+      {
+        "id": "a94d788b31f93417569497d84ba58027",
+        "state": "stopped",
+        "value": "stale-approval",
+        "at": "2026-12-21T23:37:20.292Z",
+        "steps": 5
+      }
+    ],
+    "revision": [
+      {
+        "id": "ae5101ae69c0674b9f4c9d5cb809e42d",
+        "state": "waiting",
+        "value": "merge",
+        "at": "2026-12-21T23:37:22.087Z",
+        "steps": 4
+      },
+      {
+        "id": "ae5101ae69c0674b9f4c9d5cb809e42d",
+        "state": "stopped",
+        "value": "stale-approval",
+        "at": "2026-12-21T23:37:22.606Z",
+        "steps": 5
+      }
+    ],
+    "valid": [
+      {
+        "id": "c3a833bbdc01c5f0cc620538be58f15d",
+        "state": "waiting",
+        "value": "merge",
+        "at": "2026-12-21T23:37:24.418Z",
+        "steps": 4
+      },
+      {
+        "id": "c3a833bbdc01c5f0cc620538be58f15d",
+        "state": "completed",
+        "value": "integrated",
+        "at": "2026-12-21T23:37:25.093Z",
+        "steps": 5
+      }
+    ]
+  },
+  "windows": "Windows-11-10.0.26300-SP0",
+  "restartContinuation": true,
+  "agentCalls": 0,
+  "version": "t3 v0.1.17",
+  "servers": [
+    {
+      "pid": 25092,
+      "started": 1797896181725260900,
+      "killed": 1797896223932124800
+    },
+    {
+      "pid": 65544,
+      "started": 1797896223940255100,
+      "killed": 1797896228594504100
+    },
+    {
+      "pid": 31924,
+      "started": 1797896228602470500,
+      "killed": 1797896245875989100
+    }
+  ],
+  "merges": {
+    "crash1": "2e5c3f1943e46b50c4f26a0b7be1e04569b5d7a2 1593f177ce458134b9c3d909edbbeb459e871a4b f8ed10bd02da4a900ab5386c584081e7d755e5f5",
+    "crash2": "4657b089a6d6fc0b63dccd08a91fc5d122dfce29 1593f177ce458134b9c3d909edbbeb459e871a4b b0eb85e1d0597c88e5acb96770c1619a0feb89f3",
+    "valid": "2904ec95ce11058beb5095509a63859a2527ed69 1593f177ce458134b9c3d909edbbeb459e871a4b 80cd391030955a7ca3cadcaf2bffac7add5bd0a0"
+  },
+  "unchanged": true,
+  "event_counts": {
+    "begin": 43,
+    "end": 43,
+    "promotion": 5
+  },
+  "promotions": [
+    {
+      "event": "promotion",
+      "run": "761ef768f27510e48ffb6fa6249b54aa",
+      "task": "crash1",
+      "attempt": "apply",
+      "utc_ns": 1797896223821526800,
+      "pid": 19600,
+      "parent": 25092,
+      "worktree": "761ef768f27510e48ffb6fa6249b54aa-build0",
+      "value": "integrated"
+    },
+    {
+      "event": "promotion",
+      "run": "761ef768f27510e48ffb6fa6249b54aa",
+      "task": "crash1",
+      "attempt": "apply",
+      "utc_ns": 1797896224838084500,
+      "pid": 78064,
+      "parent": 65544,
+      "worktree": "761ef768f27510e48ffb6fa6249b54aa-build0",
+      "value": "already-integrated"
+    },
+    {
+      "event": "promotion",
+      "run": "fe273c93c447af723faa2566fc8874d8",
+      "task": "crash2",
+      "attempt": "apply",
+      "utc_ns": 1797896228493408200,
+      "pid": 63664,
+      "parent": 65544,
+      "worktree": "fe273c93c447af723faa2566fc8874d8-build0",
+      "value": "integrated"
+    },
+    {
+      "event": "promotion",
+      "run": "fe273c93c447af723faa2566fc8874d8",
+      "task": "crash2",
+      "attempt": "apply",
+      "utc_ns": 1797896229457480400,
+      "pid": 80072,
+      "parent": 31924,
+      "worktree": "fe273c93c447af723faa2566fc8874d8-build0",
+      "value": "already-integrated"
+    },
+    {
+      "event": "promotion",
+      "run": "c3a833bbdc01c5f0cc620538be58f15d",
+      "task": "valid",
+      "attempt": "apply",
+      "utc_ns": 1797896245080316600,
+      "pid": 102868,
+      "parent": 31924,
+      "worktree": "c3a833bbdc01c5f0cc620538be58f15d-build0",
+      "value": "integrated"
+    }
+  ]
+}

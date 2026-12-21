@@ -1,6 +1,6 @@
 # Phase 0 · Can native T3 workflows do the job?
 
-**Awaiting approval for 0A only.** This plan replaces the original 46-turn proposal. No provider trial is approved. A successful 0A proves control logic only.
+**[0A passed offline](evidence/PHASE-0A.md). Awaiting approval for 0B1.** This plan replaces the original 46-turn proposal. No provider trial is approved. A successful 0A proves control logic only.
 
 ## Boundaries and fixture
 
