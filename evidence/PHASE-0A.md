@@ -20,3 +20,22 @@ The test uses trusted synthetic Python code, not an OS sandbox. It does not exer
 The fixture directory is `%TEMP%\kazt3-0a-rtmzawg6`. Raw logs, app state and runtime settings remain local. The summary includes only case outcomes, timing and local Git evidence.
 
 Next stage requires separate approval for P4, C1 and B1 only. Check whether installed native controls can bound real turns before any dispatch. Stop if the limit cannot be respected. A signed-out provider or absent permission is a blocker, never a reason to copy credentials.
+
+## Offline follow-up · native agent turn count
+
+The original four-step 0B1 plan cannot guarantee four turns. In the installed T3 v0.1.17 server bundle, `apps/server/dist/workflowAgent-Clc14HLG.mjs` (SHA-256 `11a3488be1f4b324b611a9e2b1c48f10b0bcdfb0e8eeb202fc9d073187ba3ef3`), the agent options expose no turn cap. The `agent.try` failure return occurs after the internal retry decision. Workflow-level `resumeAfter: []` does not remove this loop.
+
+An in-memory Node test ran the installed inner and outer agent loops with synthetic start, result, successful interruption and checkpoint functions. Each completed typed turn below omitted the required output. All six expected start counts and outcomes matched.
+
+| Reply mode | Synthetic turn endings | Start calls | Result |
+|---|---|---:|---|
+| Typed | completed × 3 | 3 | failed |
+| Typed | completed twice, failed, completed × 3 | 6 | failed |
+| Raw | completed | 1 | done |
+| Raw | failed, completed | 2 | done |
+| Raw | failed twice | 2 | failed |
+| Raw | stopped | 1 | failed |
+
+These counts apply to the workflow loop only. No provider, transport, restart or actual billing behavior was exercised. A raw reply marked done has no authority to advance the gate.
+
+Proposed owner decision for 0B1 only — narrow to Claude BUILD and Codex CHECK. Omit native `returns`, validate the exact JSON and commit locally, and hold on any malformed or missing response. Reserve two starts per role. Require evidence that continuations and other starts cannot exceed the four-turn allowance before dispatch. Stop on uncertain worker termination. Defer the reverse pairing and crash tests. This proposal does not change the acceptance criteria or authorize a trial.
