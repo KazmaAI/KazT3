@@ -305,6 +305,8 @@ def build_brief(settings, ctx):
                      + "\n".join("- " + f for f in ctx["feedback"]))
     parts.append('When you are finished, reply with only this JSON object and nothing else:\n'
                  '{"summary": "what you changed and why", "regression_tests": ["relative/path/of/test/file"]}')
+    parts.append('If the task is already done, cannot be done within these rules, or needs a decision from the '
+                 'owner, change nothing and reply with only:\n{"blocked": "the reason, and what you recommend"}')
     return "\n\n".join(parts)
 
 
@@ -393,6 +395,8 @@ def gate(settings, data):
     repo = Repo(settings["project"])
     reply = parse_reply(data.get("reply"))
     findings = []
+    if reply and isinstance(reply.get("blocked"), str) and reply["blocked"].strip():
+        raise Hold(f"{task['id']}: BUILD could not proceed. " + reply["blocked"].strip()[:700])
     if reply is None or not isinstance(reply.get("summary"), str):
         findings.append("Your final reply was not the single JSON object that was asked for.")
         reply = {}

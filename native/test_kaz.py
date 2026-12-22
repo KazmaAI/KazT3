@@ -210,6 +210,11 @@ class Native(unittest.TestCase):
         self.fix()
         self.assert_repair(self.gate(out, "All done, the fix is in."), "not the single JSON object")
 
+    def test_builder_can_say_it_is_blocked(self):
+        out = self.start()
+        with self.assertRaisesRegex(kaz.Hold, "already handled"):
+            self.gate(out, json.dumps({"blocked": "This case is already handled in the code."}))
+
     def test_repeated_attempt_and_repair_limit(self):
         out = self.start()
         self.edit("README.md", "Shop, edited\n")
