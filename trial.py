@@ -1,12 +1,10 @@
 """Disposable Windows T3 trial. Live modes require an unspent test allocation."""
 from __future__ import annotations
 import hashlib
-import ctypes
 import struct
 import json
 import os
 import shutil
-import sqlite3
 import subprocess as sp
 import sys
 import time
@@ -18,13 +16,18 @@ review=len(sys.argv)==4 and sys.argv[1]=="--review"
 live=review or sys.argv[1:]==["--pair"]
 if not live and len(sys.argv)!=1:
     raise SystemExit("Unsupported arguments")
-# This evidence checkpoint is closed. Starting a fresh fixture must not reset spend.
+from checks import Hold, Job, require
+from trial_policy import claim, control_dir, counts, inventory
+
 if live:
-    receipt=json.loads((src/"evidence/phase0b1.json").read_text())
-    used=sum(max(len(r["attempts"]),len(r["turns"]))+len(r["auxiliary"]) for r in receipt["runs"])
-    required=2 if review else 4
-    if used+required>min(4,receipt["limit"]):
-        raise SystemExit("HOLD: Phase 0B1 allocation consumed. No provider started.")
+    try:
+        rev=sp.check_output(["git","rev-parse","HEAD"],cwd=src,text=True).strip()
+        require(not sp.check_output(["git","status","--porcelain","-uall"],cwd=src),"dirty-runner")
+        directory=control_dir()
+        grant=claim(directory,"review" if review else "pair",rev)
+    except Hold as exc:
+        raise SystemExit("HOLD: "+str(exc)) from None
+
 import phase0 as f
 
 root=f.root
@@ -42,26 +45,14 @@ def guard():
         archive.seek(8+offset+int(entry["offset"]))
         digest=hashlib.sha256(archive.read(entry["size"])).hexdigest()
         check(digest=="11a3488be1f4b324b611a9e2b1c48f10b0bcdfb0e8eeb202fc9d073187ba3ef3","unknown retry policy")
-    # Job applies to this short-lived Python process and its descendants only.
-    k=ctypes.WinDLL("kernel32",use_last_error=True)
-    k.CreateJobObjectW.restype=ctypes.c_void_p
-    job=ctypes.c_void_p(k.CreateJobObjectW(None,None))
-    limits=ctypes.create_string_buffer(144)
-    struct.pack_into("<I",limits,16,0x2000)  # KILL_ON_JOB_CLOSE
-    check(job.value and k.SetInformationJobObject(job,9,limits,144) and
-          k.AssignProcessToJobObject(job,ctypes.c_void_p(-1)), "fixture job unavailable")
     f.env["T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD"]="false"
+    job=Job()
+    job.assign(-1)
+    return job
 
 
 def db_counts():
-    db=root/"userdata/statev2.sqlite"
-    with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True) as conn:
-        counts={name:conn.execute("select count(*) from "+name).fetchone()[0] for name in (
-            "orchestration_v2_projection_run_attempts","orchestration_v2_projection_provider_turns",
-            "projection_threads")}
-        counts["user_messages"]=conn.execute("select count(*) from projection_thread_messages where role='user'").fetchone()[0]
-    conn.close()
-    return counts
+    return counts(root)
 
 
 def configure(base):
@@ -71,17 +62,20 @@ def configure(base):
                     autoUpdateProviders=False,agentFeedbackMode="off")
     if live:
         check("0.1.17" in f.report["version"],"recheck T3 version")
-        f.env["USERPROFILE"]=os.environ["USERPROFILE"]
+        home=directory/"profile"
+        require(inventory(home)==grant["profile"],"profile-drift")
+        f.env["USERPROFILE"]=f.env["HOME"]=str(home)
+        report["grant"]=grant["id"]
         f.env["PATH"]+=";"+str(Path(shutil.which("sonar")).parent)
         check(sp.run(["sonar","hook","claude-prompt-submit"],**f.kw,capture_output=True,
             input=json.dumps(dict(prompt="Fix addition in disposable maths fixture",cwd=str(root))).encode(),
             timeout=15).returncode==0,"Sonar prompt hook unavailable")
         for key in ("HTTPS_PROXY","HTTP_PROXY"):
             f.env.pop(key,None)
-        for instance,binary,home in [("claudeAgent","claude",".claude"),("codex","codex",".codex")]:
+        for instance,binary,subdir in [("claudeAgent","claude",".claude"),("codex","codex",".codex")]:
             exe=shutil.which(binary)
             check(exe,"missing provider")
-            profile=str(Path.home()/home)
+            profile=str(home/subdir)
             f.env[{"codex":"CODEX_HOME","claude":"CLAUDE_CONFIG_DIR"}[binary]]=profile
             f.env["PATH"]+=";"+str(Path(exe).parent)
             settings["providerInstances"][instance]=dict(driver=instance,enabled=True,
@@ -93,6 +87,7 @@ def configure(base):
         check(result.returncode==0 and auth["loggedIn"] and auth["authMethod"]=="claude.ai" and auth["subscriptionType"]=="max","Claude sign-in")
         result=sp.run([shutil.which("codex"),"login","status"],**f.kw,capture_output=True,timeout=15)
         check(result.returncode==0 and b"ChatGPT" in result.stdout+result.stderr,"Codex sign-in")
+        require(inventory(home)==grant["profile"],"profile-drift")
         report["subscriptionStatus"]="signed-in"
     config.write_text(json.dumps(settings))
     shutil.copyfile(src/"trial_gate.py",root/"trial_gate.py")
@@ -124,7 +119,7 @@ def launch(mode,base):
 
 def main():
     initial=f.snapshot()
-    guard()
+    job=guard()
     try:
         base=f.setup()
         configure(base)
@@ -141,6 +136,8 @@ def main():
             policy=dict(base=base,builder=dict(instanceId="claudeAgent",model="claude-opus-5-5"),
                         checker=dict(instanceId="codex",model="gpt-6.3-astra",
                                      options=[dict(id="reasoningEffort",value="medium")]))
+            require(inventory(directory/"profile")==grant["profile"],"profile-drift")
+            policy["profile"]=grant["profile"]
             if review:
                 # Explicit operator handoff in a fresh fixture. Never commit in the original.
                 path=Path(sys.argv[2]).resolve()
@@ -157,7 +154,7 @@ def main():
             result=launch("review" if review else "pair",base)
             if result["status"]!="waiting" or result["detail"]!="decision":
                 raise SystemExit("HOLD: trial did not reach the decision. Inspect the local receipt.")
-            check((1 if review else 2)<=db_counts()["orchestration_v2_projection_provider_turns"]<=(2 if review else 3),"turn count")
+            check(db_counts()["used"]==(1 if review else 2),"turn count")
             candidate=json.loads((root/"candidate.json").read_text())["commit"]
             merge=f.git("rev-parse","refs/phase0/prepared/trial")
             check(f.git("show","-s","--format=%P",merge)==base+" "+candidate,"wrong parents")
@@ -169,14 +166,29 @@ def main():
                 for row in f.cli("list"):
                     if row["status"] in ("waiting","running","paused"):
                         f.cli("cancel",row["runId"])
-                report["counts"]=db_counts()
         finally:
             f.kill()
+            for _ in range(40):
+                if job.active()==1:
+                    break
+                time.sleep(.05)
+            report["remainingChildren"]=job.active()-1
             report.update(servers=f.report.get("servers"),unchanged=initial==f.snapshot())
-            (root/"trial.json").write_text(json.dumps(report,indent=2))
-            print(report,flush=True)
+            try:
+                report["counts"]=db_counts()
+            except Hold:
+                report["usage"]="unknown"
+                raise
+            finally:
+                (root/"trial.json").write_text(json.dumps(report,indent=2))
+                print(report,flush=True)
+    check(report["remainingChildren"]==0,"worker termination unconfirmed")
+    check(report["counts"]["used"]==((1 if review else 2) if live else 0),"unreconciled usage")
     check(report["unchanged"],"P5 changed")
 
 
 if __name__=="__main__":
-    main()
+    try:
+        main()
+    except Hold as exc:
+        raise SystemExit("HOLD: "+str(exc)) from None

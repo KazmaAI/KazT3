@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 src = Path(__file__).resolve().parent
+sys.path.insert(0,str(src))
 root = Path(tempfile.mkdtemp(prefix="kazt3-0a-")).resolve()
 print("Disposable folder", root, flush=True)
 exe = Path(os.environ["LOCALAPPDATA"]) / "Programs/t3code"
@@ -33,7 +34,7 @@ for k in ("HOME","USERPROFILE","LOCALAPPDATA","APPDATA","CODEX_HOME","CLAUDE_CON
 kw = dict(env=env, cwd=root, creationflags=sp.CREATE_NO_WINDOW)
 server = None
 ids = {}
-report = {"runs":{}, "windows":platform.platform(), "restartContinuation":True,"agentCalls":0}
+report = {"runs":{}, "windows":platform.platform(), "restartContinuation":True}
 def check(cond, why):
     if not cond:
         raise RuntimeError(why)
@@ -83,11 +84,15 @@ def git(*args,repo=None):
 def setup():
     for name in ("profile","workflows","userdata"):
         (root/name).mkdir()
-    for name in ("gate.py","fixture.py"):
+    for name in ("gate.py","fixture.py","checks.py","trial_policy.py"):
         shutil.copyfile(src/name,root/name)
     (root/"trusted.py").write_text(
         "from pathlib import Path\nimport runpy\nadd=runpy.run_path(str(Path.cwd()/'maths.py'))['add']\n"
-        "assert add(3,0)==3\nassert add(2,3)==5\n")
+        "for name, args, expected in [('zero',(3,0),3),('sum',(2,3),5)]:\n"
+        "    value=add(*args)\n"
+        "    if type(value) is not int or value != expected: raise SystemExit(1)\n"
+        "    print(f'{name}={value}')\n"
+        "print('completed=2')\n")
     report["version"]=sp.check_output([*cmd,"--version"],**kw,text=True).strip()
     (root/"userdata/settings.json").write_text(json.dumps(dict(
         workflowsEnabled=True, continueThreadsAfterServerUpdate=True,
@@ -193,6 +198,7 @@ def run():
             time.sleep(.1)
         check(git("rev-parse","phase0/"+task)==merge,"merge did not land")
         kill()
+        change(task, **({"control":"pause"} if task=="crash1" else {"criteria":"changed"}))
         start()
         wait(task,"completed","already-integrated")
         verify_merge(task,merge)
@@ -242,10 +248,14 @@ if __name__=="__main__":
                         cli("cancel",row["runId"])
         finally:
             kill()
+            from trial_policy import counts
+            report["usage"]=counts(root)
+            report["agentCalls"]=report["usage"]["used"]
             report["events"]=events()
             report["unchanged"]=snapshot()==baseline
             (root/"report.json").write_text(json.dumps(report,indent=2))
     check(report["unchanged"],"P5 changed")
+    check(report["agentCalls"]==0,"unexpected provider usage")
     time.sleep(1.1)
     check(events()==report["events"],"lingering activity")
     print("P5 unchanged. Offline cases passed.")

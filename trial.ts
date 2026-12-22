@@ -1,7 +1,7 @@
 // Disposable fixture only. Native agent.try can retry once. Never resume automatically.
 const {workflow, step, agent, ask, stop} = T3
 export default workflow("trial", {
-  version: 1, resumeAfter: [], payload: Schema.Struct({mode: Schema.String, base: Schema.String})
+  version: 2, resumeAfter: [], payload: Schema.Struct({mode: Schema.String, base: Schema.String})
 }, Effect.fn(function* ({mode, base}, run) {
   const gate = (op, value=null) => Effect.gen(function* () {
     const result = yield* step(op, {returns:Schema.Json}, Effect.sync(() => {
@@ -20,7 +20,7 @@ export default workflow("trial", {
   }
   if (mode!=="pair" && mode!=="review") return yield* stop("unsupported")
   const project="WORKER_PATH"
-  const launch = yield* gate("reserve",base)
+  const launch = yield* gate("reserve",{base,mode})
   let frozen
   if (mode==="review") {
     frozen=yield* gate("supervised",launch.handoff)
@@ -31,14 +31,14 @@ export default workflow("trial", {
       runtimeMode:"auto-accept-edits", interactionMode:"default",
       brief:'Disposable math fixture. Read and edit only maths.py here. Change the minus sign in add(a,b) to a plus. No shell, Git, tests, delegation or network. The gate will commit and test your submitted file. Reply only with this exact JSON after the edit '+JSON.stringify(launch.submission)+' or {"hold":"reason"} if blocked.'
     })
-    if (build.outcome!=="done") return yield* stop("build-failed")
+    if (build.outcome!=="done") return yield* stop("build-unresolved-preserve-edits")
     frozen=yield* gate("freeze",build.value)
   }
   const review=yield* agent.try("check", {
     title:"Fixture CHECK", project, model:launch.checker, timeout:"90 seconds",
     workspace:{type:"worktree",branch:"fixture/check",baseRef:frozen.commit,startFromOrigin:false},
     runtimeMode:"approval-required", interactionMode:"default",
-    brief:'Independent CHECK. Review this complete change to the disposable math fixture. Criterion: add(a,b) must return the sum. The gate tested add(3,0) and add(2,3). No tools, edits or delegation. Return only JSON {"verdict":"PASS" or "FIX" or "HOLD","commit":"'+frozen.commit+'"} for this commit. Diff follows.\n'+frozen.diff
+    brief:'Independent CHECK. Review this complete change to the disposable math fixture. Criterion: add(a,b) must return the sum. The gate tested add(3,0) and add(2,3). No tools, edits or delegation. Return only JSON with verdict (PASS, FIX or HOLD), commit ("'+frozen.commit+'") and findings (empty array for PASS, otherwise a list of concrete reasons). Diff follows.\n'+frozen.diff
   })
   if (review.outcome!=="done") return yield* stop("check-failed")
   const offer=yield* gate("prepare",review.value)

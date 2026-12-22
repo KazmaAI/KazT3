@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gate import Hold, accept, clean, git, prepare, promote, require
+from gate import Hold, accept, clean, git, integrated, prepare, promote, require
 
 root = Path(__file__).resolve().parent
 worker, integration = root / "worker", root / "integration"
@@ -84,6 +84,9 @@ def execute(task, run, op, arg):
             record("prepared", merge)
             return dict(**state, merge=merge, candidate=arg, ref=ref)
         require(op == "apply", "unknown-step")
+        if integrated(integration, arg, ref):
+            record("promotion", "already-integrated")
+            return "already-integrated"
         path = root / (run + "-build0")
         candidate = git(path, "rev-parse", "HEAD")
         current = dict(**state, candidate=candidate, ref=ref,

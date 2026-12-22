@@ -7,20 +7,21 @@ import tempfile
 from pathlib import Path
 
 
-class Hold(Exception):
-    """An expected refusal. Never promote on an unexpected exception either."""
+from checks import Hold, require, run_checks
 
 
-def require(ok, reason):
-    if not ok:
-        raise Hold(reason)
-
-
-def git(repo, *args):
-    return subprocess.run(
-        ["git", "--no-replace-objects", *args], cwd=repo, check=True,
-        capture_output=True, encoding="utf-8", timeout=20,
-    ).stdout.strip()
+def git(repo, *args, reason="git-failed", raw=False):
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "-c", "core.hooksPath=NUL",
+             "-c", "core.fsmonitor=false", *args], cwd=repo, check=True,
+            capture_output=True, timeout=20,
+        ).stdout.decode("utf-8")
+        return result if raw else result.strip()
+    except subprocess.TimeoutExpired:
+        raise Hold("git-timeout") from None
+    except (subprocess.CalledProcessError, OSError, UnicodeError):
+        raise Hold(reason) from None
 
 
 def pin(repo, oid):
@@ -42,7 +43,7 @@ def verify(repo, oid, command):
             path = Path(folder) / "test"
             git(repo, "worktree", "add", "-q", "--detach", str(path), pin(repo, oid))
             try:
-                rc = subprocess.run(command, cwd=path, timeout=30, capture_output=True).returncode
+                rc = run_checks(command, path)
                 clean(path, oid)
             finally:
                 git(repo, "worktree", "remove", "--force", str(path))
@@ -57,8 +58,12 @@ def accept(work, integration, base, oid, allowed, command):
     require(oid and oid != base, "no-commit")
     clean(work, pin(work, oid))
     require(git(work, "rev-list", "--parents", "-1", oid).split()[1:] == [base], "wrong-base")
-    changes = git(work, "diff", "--name-only", "-z", base, oid).strip("\0").split("\0")
-    require(set(changes) <= set(allowed), "out-of-scope")
+    changes = git(work, "diff", "--no-renames", "--raw", "-z", base, oid, raw=True).split("\0")[:-1]
+    require(changes and len(changes) % 2 == 0 and set(changes[1::2]) <= set(allowed), "out-of-scope")
+    for header in changes[::2]:
+        old, new, _, _, status = header.split()
+        require((old, new, status) in {(":100644","100644","M"), (":000000","100644","A")},
+                "file-mode")
     diff = git(work, "show", "--format=%B", "--no-ext-diff", "--no-textconv", oid)
     require("kazmamemory" not in diff.lower(), "private-reference")
     git(integration, "fetch", "--no-tags", "--no-write-fetch-head", str(work), oid)
@@ -71,27 +76,32 @@ def prepare(repo, target, candidate, review, command):
     require(review == {"verdict": "PASS", "commit": candidate}, "review-mismatch")
     pin(repo, candidate)
     pin(repo, target)
-    tree = git(repo, "merge-tree", "--write-tree", target, candidate)
+    tree = git(repo, "merge-tree", "--write-tree", target, candidate, reason="merge-conflict")
     merge = git(repo, "commit-tree", tree, "-p", target, "-p", candidate, "-m", "Local integration")
     verify(repo, merge, command)
     return merge
 
 
-def promote(repo, approval, current):
-    """Caller supplies trusted, freshly read intent and the accepted T3 answer."""
-    require(approval == current and approval["action"] == "merge", "stale-approval")
-    merge = pin(repo, approval["merge"])
-    target, candidate = git(repo, "show", "-s", "--format=%P", merge).split()
-    require(candidate == current["candidate"], "stale-candidate")
-    ref = current["ref"]
+def integrated(repo, approval, ref):
+    """Check only the approved object and trusted target. Never write on this path."""
+    require(approval["action"] == "merge" and approval["ref"] == ref, "stale-approval")
     require(re.fullmatch(r"refs/heads/phase0/[a-z0-9-]+", ref), "fixture-only")
+    merge = pin(repo, approval["merge"])
+    parents = git(repo, "show", "-s", "--format=%P", merge).split()
+    require(len(parents) == 2 and parents[1] == approval["candidate"], "stale-candidate")
     tip = git(repo, "rev-parse", "--verify", ref)
-    if merge in git(repo, "rev-list", tip).splitlines():
+    return merge in git(repo, "rev-list", tip).splitlines()
+
+
+def promote(repo, approval, current):
+    ref = current["ref"]
+    if integrated(repo, approval, ref):
         return "already-integrated"
+    require(approval == current and current.get("control","run") == "run", "stale-approval")
+    merge = approval["merge"]
+    target = git(repo, "rev-parse", merge + "^1")
+    tip = git(repo, "rev-parse", "--verify", ref)
     require(tip == target, "stale-target")
-    try:
-        git(repo, "update-ref", ref, merge, target)
-    except subprocess.CalledProcessError:
-        raise Hold("target-raced") from None
+    git(repo, "update-ref", ref, merge, target, reason="target-raced")
     require(git(repo, "rev-parse", ref) == merge, "verify-target")
     return "integrated"

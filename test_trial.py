@@ -3,8 +3,10 @@ import json
 from pathlib import Path
 import sys
 import time
+import shutil
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
+import test_support as synthetic
 import trial as t
 from trial_gate import Hold, parse, submit
 
@@ -59,21 +61,12 @@ def simulate(base):
     code=code.replace("  let frozen",mock+"  let frozen")
     code=code.replace('Effect.sync(() => {','Effect.gen(function* () {').replace(
         'return JSON.parse(data)','if(op==="prepare" && JSON.parse(data).value && process.getBuiltinModule("node:fs").existsSync("BARRIER")) yield* Effect.sleep("30 seconds"); return JSON.parse(data)')
-    workflow.write_text(code.replace("BARRIER",(root/"block").as_posix()))
-    gate=root/"trial_gate.py"
-    mock_py="""
-    if op in ("build","check"):
-        require(raw["branch"]=="fixture/"+op,"missing-explicit-branch")
-        work=root/op
-        git(worker,"worktree","add","-b",raw["branch"],str(work),raw["baseRef"])
-        if op=="build":
-            (work/"maths.py").write_text("def add(a,b): return a+b"+chr(10))
-            return dict(submit="maths.py",base=base,run=run)
-        return dict(verdict="PASS",commit=git(work,"rev-parse","HEAD"))
-"""
-    gate.write_text(gate.read_text().replace('    state=root/',mock_py+'    state=root/').replace(
-        'rows==([] if op=="supervised" else [("completed",)])','rows==[]'))
-    (root/"permit.json").write_text(json.dumps(dict(base=base)))
+    workflow.write_text(code.replace("BARRIER",(root/"block").as_posix()).replace("/trial_gate.py","/test_support.py"))
+    shutil.copyfile(Path(__file__).with_name("test_support.py"),root/"test_support.py")
+    synthetic.init(root/"synthetic")
+    for name in (".codex",".claude"):
+        (root/"profile"/name).mkdir()
+    (root/"permit.json").write_text(json.dumps(synthetic.policy(base,root/"profile")))
     (root/"block").touch()
     f.start()
     rid=f.cli("start","trial","--key","offline/1","--input",json.dumps(dict(mode="pair",base=base)))["run"]["runId"]

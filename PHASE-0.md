@@ -6,7 +6,7 @@
 
 Use an isolated T3 server, private temporary base directory, loopback port, no browser or scheduler, disposable worker and integration clones and a local bare test remote. No contact with GitHub, Kazma, the real backlog, ordinary T3 server or locked KazLoop allocations. No copying credentials. Stop only verified fixture processes identified by PID and creation time.
 
-Use a tiny Python task with one passing test and one deliberately failing test. Keep trusted test definitions outside worker control. A probe records run, attempt, worktree, PID, parent, timestamps, heartbeat and termination. Include deliberate holds before and after commit. Observe overlapping writers independently of agent reports.
+Use a tiny Python task with one passing test and one deliberately failing test. Keep trusted test definitions outside worker control. For live crash exercises a probe records run, attempt, worktree, PID, parent, timestamps, heartbeat and termination. Include deliberate holds before and after commit. Observe overlapping writers independently of agent reports.
 
 Use independent worktrees and candidate refs such as `phase0/<run>/<attempt>/<short-commit>`. Check full IDs. A hidden T3 retry may reuse the brief. A branch suffix alone cannot isolate writers. Measure actual workspace paths. Freeze the first valid candidate in gate acceptance order, break simultaneous ties by full ID and ignore late replacements. Verify the integration clone can obtain that exact object.
 
@@ -27,15 +27,21 @@ Stop immediately on a failed safety check, especially A1, A2, A5 or A6. Report f
 
 ## Separately authorized live stages
 
+The pilot keeps the existing 0B1 receipt as history only. Future single-use grants live under the Windows user's LocalAppData in `KazT3/trials`, outside all checkouts. An owner-controlled `grant.json` binds a fresh 32-character lowercase hex ID, the exact Git revision, mode, integer limit and accepted profile inventory digest. The runner exclusively creates the matching .used file before enabling providers. A crash consumes the grant. Never delete or reuse a claim to resume work. This protects against accidental duplicate launches within one account on one machine.
+
+The dedicated profile needs separate sign-ins, applicable hook checks, and reviewed settings, instructions, skills and plugins. No automatic credential import. Its configuration digest must match at launch and at each gate. Profile redirection does not create a Windows security boundary. A hostile worker with the same account remains outside this pilot's threat model.
+
+The proposed next experiment is one Hold-only pair with four reserved starts. A review-only recovery reserves two. Evidence must show the expected completed roles, separate threads, matching replies and no auxiliary generation. Missing telemetry, an unexpected start or a generation stops progression. T3 can initiate work internally before writing telemetry. The local gate cannot enforce an absolute external usage ceiling. Keep live confirmation on hold until that limit can be respected. A planted-defect CHECK and the reversed pairing still need real evidence.
+
 | Stage | Experiments | Planned maximum worker turns |
 |---|---|---:|
 | 0B1 | P4 confirms isolated provider availability. C1 simulates pre-start refusal with synthetic fallback, no repair consumed. B1 runs Claude BUILD and Codex CHECK, then reversed. Interrupt the gate on the second run. Repeat gate only. Both reach the local question on the same verified candidate for that run. | 4 |
-| 0B2 | B3 interrupts fixture server and its children before commit. B4 interrupts only the server after a candidate is published locally but before reply. Both builders in each case, up to 12 turns. B6 times out each builder with synthetic fallback, up to two turns. | 14 |
+| 0B2 | B3 interrupts the writer after editing but before explicit submission. Preserve the dirty tree on hold. B4 interrupts after the gate commits, before its durable T3 checkpoint. Recover that exact candidate without another BUILD. Both builders in each case, up to 12 turns. B6 times out each builder with synthetic fallback, up to two turns. | 14 |
 | 0B3 | Repeat only one unclear crash case if decision-relevant. | 6 |
 
 B2 is folded into B3/B4 coverage and B5 into B1. C2 observes a natural quota event later. Never force exhaustion. Timeout is not proof of quota refusal. No blanket allowance of 24 turns. Count retries, corrections and continuations. T3 may initiate hidden turns. Distinguish agent steps from measured turns. If a stage cannot stay in budget, hold before dispatch and report incomplete.
 
-For each crash require no concurrent writers in one worktree, one frozen eligible candidate or one explicit unresolved decision, no silent stall, at most two extra turns per crash and no surviving workers at end. B4 must recover the committed work. B6 must prevent the old worker affecting the replacement.
+For each crash require no concurrent writers in one worktree, one frozen eligible candidate or one explicit unresolved decision, no silent stall, at most two extra turns per crash and no surviving workers at end. B4 must recover the gate commit, verify the original submission and evidence, and hold on any mismatch. B6 must prevent the old worker affecting the replacement.
 
 ## Report and stop
 

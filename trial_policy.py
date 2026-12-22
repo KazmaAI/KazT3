@@ -1,0 +1,103 @@
+"""Single-machine fixture permissions and read-only T3 evidence. No grant is shipped."""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+from contextlib import closing
+
+from checks import Hold, require
+
+
+def control_dir():
+    # Resolve Windows LocalAppData before overriding child environment or creating a fixture.
+    buf = ctypes.create_unicode_buffer(32768)
+    require(ctypes.windll.shell32.SHGetFolderPathW(None, 28, None, 0, buf) == 0, "local-appdata")
+    return Path(buf.value) / "KazT3" / "trials"
+
+
+def inventory(home):
+    """Only sign-in homes dedicated to this trial. Never read credential files."""
+    require(home.is_dir() and home.resolve() == home.absolute(), "profile-location")
+    digest = hashlib.sha256()
+    for component in (".claude", ".codex"):
+        path = home / component
+        require(path.is_dir() and path.resolve() == path, "profile-location")
+    for item in sorted(home.rglob("*")):
+        require(not item.is_symlink() and not item.is_junction(), "profile-link")
+        rel = item.relative_to(home)
+        if item.is_file() and (item.name.lower() in {
+                "settings.json","settings.local.json","config.toml","hooks.json","agents.md",
+                "claude.md",".claude.json",".mcp.json","mcp.json","managed-settings.json"
+            } or {"hooks","skills","plugins","agents","rules","commands"} & set(rel.as_posix().lower().split("/"))):
+            digest.update(rel.as_posix().encode()+b"\0"+hashlib.sha256(item.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def claim(directory, mode, revision):
+    """Consume the entire grant, including on crash. Shared across clones and fixture homes."""
+    try:
+        grant = json.loads((directory/"grant.json").read_text(encoding="utf-8"))
+        require(isinstance(grant,dict) and isinstance(grant.get("id"),str)
+                and re.fullmatch("[0-9a-f]{32}",grant["id"]),
+                "invalid-grant")
+        require(grant.get("mode")==mode and mode in ("pair","review") and
+                grant.get("revision")==revision and grant.get("limit")== (4 if mode=="pair" else 2),
+                "grant-scope")
+        require(directory.resolve()==directory.absolute(), "grant-location")
+        require(grant.get("profile")==inventory(directory/"profile"), "profile-drift")
+        marker = directory / (grant["id"]+".used")
+        with marker.open("x",encoding="utf-8") as f:
+            json.dump(grant,f)
+            f.flush()
+            os.fsync(f.fileno())
+        return grant
+    except FileExistsError:
+        raise Hold("grant-already-used") from None
+    except (OSError,ValueError,TypeError):
+        raise Hold("grant-unavailable") from None
+
+
+def counts(root, *, run=None, expected=None):
+    """Require an exact match of completed T3 steps, replies, threads, attempts and turns."""
+    try:
+        logs=root/"userdata/logs"
+        trace=logs/"server.trace.ndjson"
+        require(list(logs.glob("server.trace*")) == [trace],"usage-trace")
+        auxiliary=records=0
+        with trace.open(encoding="utf-8") as f:
+            for line in f:
+                event=json.loads(line)
+                require(isinstance(event,dict) and isinstance(event.get("name"),str),"usage-trace")
+                records+=1
+                auxiliary+=int(event["name"]=="TextGeneration.generate")
+        require(records>0,"usage-trace")
+        db=root/"userdata/statev2.sqlite"
+        with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=2)) as c:
+            c.execute("BEGIN")
+            attempts,turns=[c.execute("SELECT COUNT(*) FROM orchestration_v2_projection_"+table).fetchone()[0]
+                            for table in ("run_attempts","provider_turns")]
+            if expected is not None:
+                require(attempts==turns==len(expected),"turn-budget")
+                roles=c.execute("""
+                    SELECT s.name,a.provider,a.provider_instance_id,s.thread_id,s.result_json
+                    FROM workflow_steps s JOIN orchestration_v2_projection_run_attempts a
+                      ON s.thread_id=a.thread_id AND s.turn_id=a.run_id
+                    JOIN orchestration_v2_projection_provider_turns t
+                      ON t.run_attempt_id=a.attempt_id AND t.thread_id=s.thread_id
+                    WHERE s.run_id=? AND s.kind='agent' AND s.status='completed'
+                      AND a.status='completed' AND t.status='completed'
+                """,(run,)).fetchall()
+                require(len(roles)==len(expected)==len({r[3] for r in roles})
+                        and {r[0] for r in roles}==set(expected),"role-evidence")
+                for role,provider,instance,thread,result in roles:
+                    require(thread and instance==provider==expected[role][0] and
+                            json.loads(result)==expected[role][1],"reply-evidence")
+                require(not auxiliary,"unexpected-generation")
+        return dict(attempts=attempts,turns=turns,auxiliary=auxiliary,used=max(attempts,turns)+auxiliary)
+    except (sqlite3.Error,OSError,TypeError,ValueError):
+        raise Hold("usage-unavailable") from None
