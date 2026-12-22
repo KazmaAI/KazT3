@@ -27,7 +27,7 @@ sys.path.insert(0,str(src))
 defect=sys.argv[1:]==["--defect"]
 review=defect or (len(sys.argv)==4 and sys.argv[1]=="--review")
 experiment=sys.argv[1][2:] if len(sys.argv)==2 and sys.argv[1].startswith("--") else ""
-live=review or experiment in ("pair","reverse","reverse-prepare","pair-freeze","reverse-freeze")
+live=review or experiment in ("pair","reverse","reverse-both","reverse-prepare","pair-freeze","reverse-freeze")
 selection,_,crash=experiment.partition("-")
 if review:
     selection="pair"
@@ -72,6 +72,13 @@ def db_counts():
     return counts(root)
 
 
+def barriers(interrupt):
+    if not interrupt:
+        return ()
+    check(interrupt in ("freeze","prepare","both"),"unknown barrier")
+    return ("freeze","prepare") if interrupt=="both" else (interrupt,)
+
+
 def configure(base,interrupt=""):
     config=root/"userdata/settings.json"
     settings=json.loads(config.read_text())
@@ -113,14 +120,14 @@ def configure(base,interrupt=""):
     code=(src/"trial.ts").read_text().replace("PYTHON_PATH",Path(sys.executable).as_posix()).replace(
         "TRIAL_PATH",(root/"trial_gate.py").as_posix()).replace("WORKER_PATH",str(root/"worker").replace("\\","\\\\"))
     if interrupt:
-        check(interrupt in ("freeze","prepare"),"unknown barrier")
-        (root/"block").touch(exist_ok=False)
-        code=code.replace("CRASH_OP",interrupt).replace("BARRIER_PATH",(root/"block").as_posix())
+        for op in barriers(interrupt):
+            (root/("block."+op)).touch(exist_ok=False)
+        code=code.replace('["CRASH_OP"]',json.dumps(barriers(interrupt))).replace("BARRIER_PATH",(root/"block").as_posix())
     (root/"workflows/trial.ts").write_text(code)
 
 
 def interrupt_gate(job, rid, steps, op):
-    check((root/"block.ready").read_text()==rid,"foreign crash marker")
+    check((root/("block."+op+".ready")).read_text()==rid,"foreign crash marker")
     check(steps[-1]["name"]==op and steps[-1]["status"]=="running","wrong crash point")
     candidate=json.loads((root/"candidate.json").read_text())
     check(candidate["run"]==rid,"wrong candidate")
@@ -134,9 +141,9 @@ def interrupt_gate(job, rid, steps, op):
             break
         time.sleep(.1)
     snapshot["remainingChildren"]=job.active()-1
-    report["interruption"]=snapshot
+    report.setdefault("interruptions",{})[op]=snapshot
     check(not snapshot["remainingChildren"] and db_counts()==snapshot["usage"],"unresolved children or usage")
-    (root/"block").unlink()
+    (root/("block."+op)).unlink()
     f.start()
 
 
@@ -150,8 +157,9 @@ def launch(mode,base,job=None,interrupt=""):
         data=f.cli("show",rid)
         row=data["run"]
         status=row["status"]
-        if interrupt and (root/"block").exists() and (root/"block.ready").exists():
-            interrupt_gate(job,rid,f.cli("show",rid)["steps"],interrupt)
+        pending=next((op for op in barriers(interrupt) if (root/("block."+op)).exists()),None)
+        if pending and (root/("block."+pending+".ready")).exists():
+            interrupt_gate(job,rid,f.cli("show",rid)["steps"],pending)
             continue
         summary=(status,[(s["name"],s["status"]) for s in data["steps"]])
         if summary!=last:
@@ -160,14 +168,16 @@ def launch(mode,base,job=None,interrupt=""):
         if status in ("stopped","completed","failed","paused") or (status=="waiting" and row["detail"]=="decision"):
             report["runs"].append(dict(id=rid,status=status,steps=summary[1],updatedAt=row["updatedAt"]))
             if interrupt and status=="waiting":
-                snap=report["interruption"]
+                snaps=report.get("interruptions",{})
+                check(tuple(snaps)==barriers(interrupt),"missed crash point")
                 tries={s["name"]:s["attempts"] for s in data["steps"]}
-                check(all(tries[k]==1+int(k==interrupt) for k in ("reserve","build","check","prepare","freeze")),
+                check(all(tries[k]==1+int(k in snaps) for k in ("reserve","build","check","prepare","freeze")),
                       "unexpected replay")
-                check(snap["candidate"]==json.loads((root/"candidate.json").read_text())["commit"],"new candidate")
-                if interrupt=="prepare":
-                    check(snap["merge"]==f.git("rev-parse","refs/phase0/prepared/trial"),"new merge")
-                snap["attempts"]=tries
+                candidate=json.loads((root/"candidate.json").read_text())["commit"]
+                check(all(s["candidate"]==candidate for s in snaps.values()),"new candidate")
+                if "prepare" in snaps:
+                    check(snaps["prepare"]["merge"]==f.git("rev-parse","refs/phase0/prepared/trial"),"new merge")
+                report["attempts"]=tries
             return row
         time.sleep(1)
     raise TimeoutError("fixture deadline")

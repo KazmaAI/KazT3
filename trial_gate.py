@@ -24,6 +24,10 @@ def parse(text):
         require(len(pairs) == len(dict(pairs)), "duplicate-field")
         return dict(pairs)
     require(isinstance(text, str) and len(text) < 4096, "bad-reply")
+    # Evidence compares the original bytes first. Only unwrap one entire JSON block.
+    fenced = re.fullmatch(r"```json\r?\n([\s\S]*)\r?\n```", text.strip())
+    if fenced:
+        text = fenced.group(1)
     try:
         value = json.loads(text, object_pairs_hook=unique)
     except (ValueError, RecursionError):

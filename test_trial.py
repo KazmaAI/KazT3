@@ -69,13 +69,13 @@ def simulate(base,job,op):
     row=t.launch("pair",base,job,op)
     check(row["status"]=="waiting" and row["detail"]=="decision","no question")
     check(f.git("rev-parse","HEAD")==base and not any(t.db_counts().values()),"unexpected effect")
-    print(row["runId"],t.report["interruption"])
+    print(row["runId"],t.report["interruptions"],t.report["attempts"])
     f.cli("cancel",row["runId"])
 
 
 if __name__=="__main__":
     job=t.guard()
-    op=os.environ.get("KAZT3_OFFLINE_BARRIER","prepare")
+    op=os.environ.get("KAZT3_OFFLINE_BARRIER","both")
     initial=f.snapshot()
     try:
         base=f.setup()
@@ -85,4 +85,4 @@ if __name__=="__main__":
     finally:
         f.kill()
     check(initial==f.snapshot(),"P5 changed")
-    print("PASS offline submissions and interrupted",op,". Zero workers.")
+    print("PASS offline submissions and interrupted",op,"| Zero workers.")

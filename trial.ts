@@ -9,10 +9,11 @@ export default workflow("trial", {
         "PYTHON_PATH", ["-I", "-B", "TRIAL_PATH", op, run.id],
         {input:JSON.stringify(value), encoding:"utf8", windowsHide:true, timeout:90000})
       const reply=JSON.parse(data)
-      if (op==="CRASH_OP" && reply.value) {
+      if (["CRASH_OP"].includes(op) && reply.value) {
         const fs=process.getBuiltinModule("node:fs")
-        if (fs.existsSync("BARRIER_PATH")) {
-          fs.writeFileSync("BARRIER_PATH.ready",run.id,{flag:"wx"})
+        const marker="BARRIER_PATH."+op
+        if (fs.existsSync(marker)) {
+          fs.writeFileSync(marker+".ready",run.id,{flag:"wx"})
           yield* Effect.sleep("60 seconds")
           throw new Error("server interruption missed")
         }
@@ -49,7 +50,7 @@ export default workflow("trial", {
     title:"Fixture CHECK", project, model:launch.checker, timeout:"90 seconds",
     workspace:{type:"worktree",branch:"fixture/check",baseRef:frozen.commit,startFromOrigin:false},
     runtimeMode:"approval-required", interactionMode:"default",
-    brief:'Independent CHECK. Review this complete change to the disposable math fixture. Criterion: add(a,b) must return the sum. The gate tested add(3,0) and add(2,3). No tools, edits or delegation. Return only JSON with verdict (PASS, FIX or HOLD), commit ("'+frozen.commit+'") and findings (empty array for PASS, otherwise a list of concrete reasons). Diff follows.\n'+frozen.diff
+    brief:'Independent CHECK. Review this complete change to the disposable math fixture. Criterion: add(a,b) must return the sum. The gate tested add(3,0) and add(2,3). No tools, edits or delegation. Return raw JSON without Markdown fences with verdict (PASS, FIX or HOLD), commit ("'+frozen.commit+'") and findings (empty array for PASS, otherwise a list of concrete reasons). Diff follows.\n'+frozen.diff
   })
   if (review.outcome!=="done") return yield* stop("check-failed")
   const offer=yield* gate("prepare",review.value)

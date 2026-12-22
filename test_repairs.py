@@ -51,6 +51,15 @@ class Fixture(unittest.TestCase):
 
 
 class PolicyTests(Fixture):
+    def test_single_fenced_reply(self):
+        value='{"verdict":"FIX","findings":["negative b"]}'
+        block="```json\n"+value+"\n```"
+        for raw in (block,block.replace("\n","\r\n")):
+            self.assertEqual(tg.parse(raw),json.loads(value))
+        for raw in ("PASS "+block,block+" PASS",block+"\n"+block,
+                    block.replace("json","python"),block.replace(value,value+value)):
+            self.reject("bad-json",tg.parse,raw)
+        self.reject("duplicate-field",tg.parse,block.replace(value,'{"a":1,"a":2}'))
     def test_history_does_not_mask_policy_changes(self):
         initial=inventory(self.profile)
         state=self.profile/".claude/.claude.json"
@@ -327,6 +336,16 @@ g.execute('freeze','run001',sys.argv[2])"""
             c.execute("UPDATE workflow_steps SET result_json=? WHERE name='check'",(json.dumps(wrong),))
         c.close()
         self.reject("review-mismatch",tg.execute,"prepare",run,wrong)
+
+    def test_fenced_review_still_requires_exact_raw_evidence(self):
+        msg=self.reviewer()
+        fenced="```json\n"+msg+"\n```"
+        self.reject("reply-evidence",tg.execute,"prepare",run,fenced)
+        with sqlite3.connect(self.root/"userdata/statev2.sqlite") as c:
+            c.execute("UPDATE workflow_steps SET result_json=? WHERE name='check'",(json.dumps(fenced),))
+        c.close()
+        self.reject("reply-evidence",tg.execute,"prepare",run,msg)
+        self.assertEqual(tg.execute("prepare",run,fenced)["candidate"],json.loads(msg)["commit"])
 
     def test_review_evidence(self):
         msg=self.reviewer(thread="build-thread")
