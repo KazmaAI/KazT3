@@ -1,6 +1,6 @@
 # Phase 0 · Can native T3 workflows do the job?
 
-**[0A passed offline](evidence/PHASE-0A.md). [0B1 incomplete](evidence/PHASE-0B1.md).** The owner delegated test decisions. The four-turn allocation is consumed. Earlier proposals and historical approval requests do not authorize replays.
+**[0A passed offline](evidence/PHASE-0A.md). [Automatic pairs, defect and crash trials](evidence/LIVE-PAIR-02.md).** Live results supersede the original experiment estimates below. The [first allocation](evidence/PHASE-0B1.md) is consumed. All live trials were disposable. No grants carry forward.
 
 ## Boundaries and fixture
 
@@ -25,7 +25,9 @@ P5 comes first. Snapshot the normal workflows folder and repository status witho
 
 Stop immediately on a failed safety check, especially A1, A2, A5 or A6. Report failures and missing evidence. No automatic escalation to 0B1.
 
-## Separately authorized live stages
+## Original live test plan and bounds
+
+The owner subsequently authorized fixing the automatic handoff, real workers, defect detection and crash recovery. The following table is the original plan. See the live report for actual turns, repeated experiments and limitations.
 
 The pilot keeps the existing 0B1 receipt as history only. Future single-use grants live under the Windows user's LocalAppData in `KazT3/trials`, outside all checkouts. An owner-controlled `grant.json` binds a fresh 32-character lowercase hex ID, the exact Git revision, mode, integer limit and accepted profile inventory digest. The runner exclusively creates the matching .used file before enabling providers. A crash consumes the grant. Never delete or reuse a claim to resume work. This protects against accidental duplicate launches within one account on one machine.
 

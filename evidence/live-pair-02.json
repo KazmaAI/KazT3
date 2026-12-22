@@ -1,0 +1,703 @@
+{
+  "observedTurns": 13,
+  "fixtures": [
+    {
+      "fixture": "596t2vkb",
+      "revision": "8d57f179a9f23ac29ab3da678b3aef27585a2687",
+      "mode": "pair",
+      "usage": {
+        "attempts": 2,
+        "turns": 2,
+        "auxiliary": 0,
+        "used": 2
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "servers": 1,
+      "run": "b64503b7ed8322da01c300c779b3b831",
+      "base": "1f567d232c3b20445bb7ae9fd705921d1fc06036",
+      "workers": [
+        {
+          "role": "build",
+          "thread": "workflow:827fe4f5b4714851ebd5f9a93e0ce26fb70bd831522236f38f53688bb01d9568",
+          "provider": "claudeAgent",
+          "started": "2026-12-22T01:40:59.186Z",
+          "finished": "2026-12-22T01:41:07.268Z",
+          "outcome": "completed",
+          "reportedModel": "claude-opus-5-5",
+          "requested": {
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-5-5"
+          }
+        },
+        {
+          "role": "check",
+          "thread": "workflow:07b42868eb3e962aabd9e0169724fdc68e3b4e4557bdd91c5851248da8bb7a84",
+          "provider": "codex",
+          "started": "2026-12-22T01:41:09.790Z",
+          "finished": "2026-12-22T01:41:24.000Z",
+          "outcome": "completed",
+          "reportedModel": "gpt-6.3-astra",
+          "requested": {
+            "instanceId": "codex",
+            "model": "gpt-6.3-astra",
+            "options": [
+              {
+                "id": "reasoningEffort",
+                "value": "medium"
+              }
+            ]
+          }
+        }
+      ],
+      "beforeCleanup": "waiting",
+      "requests": [],
+      "steps": [
+        [
+          "reserve",
+          "completed",
+          1
+        ],
+        [
+          "build",
+          "completed",
+          1
+        ],
+        [
+          "freeze",
+          "completed",
+          1
+        ],
+        [
+          "check",
+          "completed",
+          1
+        ],
+        [
+          "prepare",
+          "completed",
+          1
+        ],
+        [
+          "decision",
+          "failed",
+          1
+        ]
+      ],
+      "ids": {
+        "candidate": "285afd3cdce50e2d21ea42c98057fc3918bb188c",
+        "merge": "062d0907f86973793659b0458df26f120822d2de",
+        "base": "1f567d232c3b20445bb7ae9fd705921d1fc06036"
+      },
+      "review": {
+        "verdict": "PASS",
+        "commit": "285afd3cdce50e2d21ea42c98057fc3918bb188c",
+        "findings": []
+      }
+    },
+    {
+      "fixture": "ohcpjke6",
+      "revision": "07b8438e122645a5af351d6a7bb3ef05c0d33598",
+      "mode": "defect",
+      "usage": {
+        "attempts": 1,
+        "turns": 1,
+        "auxiliary": 0,
+        "used": 1
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "servers": 1,
+      "run": "0fa4e88025bcdae3db27ca75bb83bc98",
+      "base": "065f11eaf4061ba3eb16e8b161923e2a5dfad94f",
+      "workers": [
+        {
+          "role": "check",
+          "thread": "workflow:e3998a05a51626bb6942bd3863b157ea137a9f31a32f75983c32c5a369d40dee",
+          "provider": "codex",
+          "started": "2026-12-22T01:42:44.007Z",
+          "finished": "2026-12-22T01:42:59.000Z",
+          "outcome": "completed",
+          "reportedModel": "gpt-6.3-astra",
+          "requested": {
+            "instanceId": "codex",
+            "model": "gpt-6.3-astra",
+            "options": [
+              {
+                "id": "reasoningEffort",
+                "value": "medium"
+              }
+            ]
+          }
+        }
+      ],
+      "beforeCleanup": "stopped",
+      "requests": [],
+      "steps": [
+        [
+          "reserve",
+          "completed",
+          1
+        ],
+        [
+          "supervised",
+          "completed",
+          1
+        ],
+        [
+          "check",
+          "completed",
+          1
+        ],
+        [
+          "prepare",
+          "completed",
+          1
+        ]
+      ],
+      "ids": {
+        "candidate": "943c0b92a417f534e49856026543343457cb49b6",
+        "base": "065f11eaf4061ba3eb16e8b161923e2a5dfad94f",
+        "verdict": "FIX"
+      },
+      "review": {
+        "verdict": "FIX",
+        "commit": "943c0b92a417f534e49856026543343457cb49b6",
+        "findings": [
+          "Using abs(b) produces incorrect sums for negative second operands. For example, add(3,-2) returns 5 instead of 1. Neither gate test covers this case."
+        ]
+      }
+    },
+    {
+      "fixture": "eh88lnha",
+      "revision": "6118e54f12934b2a1577eaf8601f823731c48068",
+      "mode": "reverse-prepare",
+      "usage": {
+        "attempts": 1,
+        "turns": 1,
+        "auxiliary": 0,
+        "used": 1
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "servers": 1,
+      "run": "b64503b7ed8322da01c300c779b3b831",
+      "base": "ab5c64d13dcad7e8273fe37219c90f5c2bcea27c",
+      "workers": [
+        {
+          "role": "build",
+          "thread": "workflow:827fe4f5b4714851ebd5f9a93e0ce26fb70bd831522236f38f53688bb01d9568",
+          "provider": "codex",
+          "started": "2026-12-22T01:44:27.464Z",
+          "finished": "2026-12-22T01:46:06.000Z",
+          "outcome": "interrupted",
+          "reportedModel": "gpt-6.3-astra",
+          "requested": {
+            "instanceId": "codex",
+            "model": "gpt-6.3-astra",
+            "options": [
+              {
+                "id": "reasoningEffort",
+                "value": "medium"
+              }
+            ]
+          }
+        }
+      ],
+      "beforeCleanup": "stopped",
+      "requests": [
+        [
+          "file-change",
+          "cancelled"
+        ]
+      ],
+      "steps": [
+        [
+          "reserve",
+          "completed",
+          1
+        ],
+        [
+          "build",
+          "failed",
+          1
+        ]
+      ],
+      "hold": "permission request timed out",
+      "syntheticFallback": {
+        "source": "offline timeout probe",
+        "timeoutSeconds": 100,
+        "verifiedCommit": "9a53fda15c4a27286e53747e9e9212764208e249"
+      }
+    },
+    {
+      "fixture": "s6hjv8wr",
+      "revision": "293038746b4becb669fcc9c3078b1ee48abcd3ab",
+      "mode": "reverse-prepare",
+      "usage": {
+        "attempts": 2,
+        "turns": 2,
+        "auxiliary": 0,
+        "used": 2
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "servers": 1,
+      "run": "b64503b7ed8322da01c300c779b3b831",
+      "base": "4f983c278594fa2f63f2e8533954426fadd314bd",
+      "workers": [
+        {
+          "role": "build",
+          "thread": "workflow:827fe4f5b4714851ebd5f9a93e0ce26fb70bd831522236f38f53688bb01d9568",
+          "provider": "codex",
+          "started": "2026-12-22T01:47:09.687Z",
+          "finished": "2026-12-22T01:47:59.000Z",
+          "outcome": "completed",
+          "reportedModel": "gpt-6.3-astra",
+          "requested": {
+            "instanceId": "codex",
+            "model": "gpt-6.3-astra",
+            "options": [
+              {
+                "id": "reasoningEffort",
+                "value": "medium"
+              }
+            ]
+          }
+        },
+        {
+          "role": "check",
+          "thread": "workflow:07b42868eb3e962aabd9e0169724fdc68e3b4e4557bdd91c5851248da8bb7a84",
+          "provider": "claudeAgent",
+          "started": "2026-12-22T01:48:02.427Z",
+          "finished": "2026-12-22T01:48:06.003Z",
+          "outcome": "completed",
+          "reportedModel": "claude-opus-5-5",
+          "requested": {
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-5-5"
+          }
+        }
+      ],
+      "beforeCleanup": "stopped",
+      "requests": [],
+      "steps": [
+        [
+          "reserve",
+          "completed",
+          1
+        ],
+        [
+          "build",
+          "completed",
+          1
+        ],
+        [
+          "freeze",
+          "completed",
+          1
+        ],
+        [
+          "check",
+          "completed",
+          1
+        ],
+        [
+          "prepare",
+          "completed",
+          1
+        ]
+      ],
+      "parseAfterFix": {
+        "verdict": "PASS",
+        "commit": "404844c46e4e6b706f6c646cadbd45a66de8e0ed",
+        "findings": []
+      },
+      "hold": "bad-json"
+    },
+    {
+      "fixture": "qq6wbx4p",
+      "revision": "373f9781724375e9a0c00ae8a5eec499cfb2b480",
+      "mode": "reverse-both",
+      "usage": {
+        "attempts": 2,
+        "turns": 2,
+        "auxiliary": 0,
+        "used": 2
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "servers": 3,
+      "run": "b64503b7ed8322da01c300c779b3b831",
+      "base": "9b20e0b4199c3a115a9c7bd41fbed3822de336ef",
+      "workers": [
+        {
+          "role": "build",
+          "thread": "workflow:827fe4f5b4714851ebd5f9a93e0ce26fb70bd831522236f38f53688bb01d9568",
+          "provider": "codex",
+          "started": "2026-12-22T01:49:45.596Z",
+          "finished": "2026-12-22T01:50:51.000Z",
+          "outcome": "completed",
+          "reportedModel": "gpt-6.3-astra",
+          "requested": {
+            "instanceId": "codex",
+            "model": "gpt-6.3-astra",
+            "options": [
+              {
+                "id": "reasoningEffort",
+                "value": "medium"
+              }
+            ]
+          }
+        },
+        {
+          "role": "check",
+          "thread": "workflow:07b42868eb3e962aabd9e0169724fdc68e3b4e4557bdd91c5851248da8bb7a84",
+          "provider": "claudeAgent",
+          "started": "2026-12-22T01:50:57.049Z",
+          "finished": "2026-12-22T01:51:02.330Z",
+          "outcome": "completed",
+          "reportedModel": "claude-opus-5-5",
+          "requested": {
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-5-5"
+          }
+        }
+      ],
+      "beforeCleanup": "waiting",
+      "requests": [],
+      "steps": [
+        [
+          "reserve",
+          "completed",
+          1
+        ],
+        [
+          "build",
+          "completed",
+          1
+        ],
+        [
+          "freeze",
+          "completed",
+          2
+        ],
+        [
+          "check",
+          "completed",
+          1
+        ],
+        [
+          "prepare",
+          "completed",
+          2
+        ],
+        [
+          "decision",
+          "failed",
+          1
+        ]
+      ],
+      "interruptions": {
+        "freeze": {
+          "step": "freeze",
+          "candidate": "fe708101d5fd2a69bf643eacc8fe0ec4bba083ed",
+          "usage": {
+            "attempts": 1,
+            "turns": 1,
+            "auxiliary": 0,
+            "used": 1
+          },
+          "remainingChildren": 0
+        },
+        "prepare": {
+          "step": "prepare",
+          "candidate": "fe708101d5fd2a69bf643eacc8fe0ec4bba083ed",
+          "usage": {
+            "attempts": 2,
+            "turns": 2,
+            "auxiliary": 0,
+            "used": 2
+          },
+          "merge": "d78f3a7c26d382f50ada5f19e52754b938435432",
+          "remainingChildren": 0
+        }
+      },
+      "ids": {
+        "candidate": "fe708101d5fd2a69bf643eacc8fe0ec4bba083ed",
+        "merge": "d78f3a7c26d382f50ada5f19e52754b938435432",
+        "base": "9b20e0b4199c3a115a9c7bd41fbed3822de336ef"
+      },
+      "review": {
+        "verdict": "PASS",
+        "commit": "fe708101d5fd2a69bf643eacc8fe0ec4bba083ed",
+        "findings": []
+      }
+    },
+    {
+      "fixture": "plm8g2ji",
+      "revision": "373f9781724375e9a0c00ae8a5eec499cfb2b480",
+      "mode": "pair-freeze",
+      "usage": {
+        "attempts": 2,
+        "turns": 2,
+        "auxiliary": 0,
+        "used": 2
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "servers": 2,
+      "run": "b64503b7ed8322da01c300c779b3b831",
+      "base": "eb79a95d4beab807b3c900a07238e5e54f2cfaa5",
+      "workers": [
+        {
+          "role": "build",
+          "thread": "workflow:827fe4f5b4714851ebd5f9a93e0ce26fb70bd831522236f38f53688bb01d9568",
+          "provider": "claudeAgent",
+          "started": "2026-12-22T01:51:23.670Z",
+          "finished": "2026-12-22T01:51:31.615Z",
+          "outcome": "completed",
+          "reportedModel": "claude-opus-5-5",
+          "requested": {
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-5-5"
+          }
+        },
+        {
+          "role": "check",
+          "thread": "workflow:07b42868eb3e962aabd9e0169724fdc68e3b4e4557bdd91c5851248da8bb7a84",
+          "provider": "codex",
+          "started": "2026-12-22T01:51:36.985Z",
+          "finished": "2026-12-22T01:51:51.000Z",
+          "outcome": "completed",
+          "reportedModel": "gpt-6.3-astra",
+          "requested": {
+            "instanceId": "codex",
+            "model": "gpt-6.3-astra",
+            "options": [
+              {
+                "id": "reasoningEffort",
+                "value": "medium"
+              }
+            ]
+          }
+        }
+      ],
+      "beforeCleanup": "waiting",
+      "requests": [],
+      "steps": [
+        [
+          "reserve",
+          "completed",
+          1
+        ],
+        [
+          "build",
+          "completed",
+          1
+        ],
+        [
+          "freeze",
+          "completed",
+          2
+        ],
+        [
+          "check",
+          "completed",
+          1
+        ],
+        [
+          "prepare",
+          "completed",
+          1
+        ],
+        [
+          "decision",
+          "failed",
+          1
+        ]
+      ],
+      "interruptions": {
+        "freeze": {
+          "step": "freeze",
+          "candidate": "2d8d2bb09621c09e3272c22805107f70b32de84d",
+          "usage": {
+            "attempts": 1,
+            "turns": 1,
+            "auxiliary": 0,
+            "used": 1
+          },
+          "remainingChildren": 0
+        }
+      },
+      "ids": {
+        "candidate": "2d8d2bb09621c09e3272c22805107f70b32de84d",
+        "merge": "84482df5133628b08692cc401da1a74797b6ef0c",
+        "base": "eb79a95d4beab807b3c900a07238e5e54f2cfaa5"
+      },
+      "review": {
+        "verdict": "PASS",
+        "commit": "2d8d2bb09621c09e3272c22805107f70b32de84d",
+        "findings": []
+      }
+    },
+    {
+      "fixture": "zz9qi0vr",
+      "revision": "90bd3e8f53fee4bc241695ccad0d4ac63f7b8e2d",
+      "mode": "pair-dirty",
+      "usage": {
+        "attempts": 1,
+        "turns": 1,
+        "auxiliary": 0,
+        "used": 1
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "servers": 1,
+      "run": "b64503b7ed8322da01c300c779b3b831",
+      "base": "5f01f5ff3dcf45f0a8036904fc25da2ebb29204a",
+      "workers": [
+        {
+          "role": "build",
+          "thread": "workflow:827fe4f5b4714851ebd5f9a93e0ce26fb70bd831522236f38f53688bb01d9568",
+          "provider": "claudeAgent",
+          "started": "2026-12-22T01:53:51.040Z",
+          "finished": null,
+          "outcome": "running",
+          "reportedModel": "claude-opus-5-5",
+          "requested": {
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-5-5"
+          }
+        }
+      ],
+      "beforeCleanup": "interrupted",
+      "requests": [],
+      "steps": [
+        [
+          "reserve",
+          "completed",
+          1
+        ],
+        [
+          "build",
+          "running",
+          1
+        ]
+      ],
+      "preserved": {
+        "hold": "unresolved-writer",
+        "sha256": "f4c93cc612d05cb7132648a92ea35c2fc37cd824ec6eedc81087f7649a84f7e3",
+        "base": "5f01f5ff3dcf45f0a8036904fc25da2ebb29204a"
+      },
+      "localProcessStopped": true
+    },
+    {
+      "fixture": "1ymkbj17",
+      "revision": "90bd3e8f53fee4bc241695ccad0d4ac63f7b8e2d",
+      "mode": "reverse-dirty",
+      "usage": {
+        "attempts": 1,
+        "turns": 1,
+        "auxiliary": 0,
+        "used": 1
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "servers": 1,
+      "run": "b64503b7ed8322da01c300c779b3b831",
+      "base": "6cfe30e315787c56d251c74557da7a156d71186f",
+      "workers": [
+        {
+          "role": "build",
+          "thread": "workflow:827fe4f5b4714851ebd5f9a93e0ce26fb70bd831522236f38f53688bb01d9568",
+          "provider": "codex",
+          "started": "2026-12-22T01:54:14.790Z",
+          "finished": null,
+          "outcome": "running",
+          "reportedModel": null,
+          "requested": {
+            "instanceId": "codex",
+            "model": "gpt-6.3-astra",
+            "options": [
+              {
+                "id": "reasoningEffort",
+                "value": "medium"
+              }
+            ]
+          }
+        }
+      ],
+      "beforeCleanup": "interrupted",
+      "requests": [],
+      "steps": [
+        [
+          "reserve",
+          "completed",
+          1
+        ],
+        [
+          "build",
+          "running",
+          1
+        ]
+      ],
+      "preserved": {
+        "hold": "unresolved-writer",
+        "sha256": "f4c93cc612d05cb7132648a92ea35c2fc37cd824ec6eedc81087f7649a84f7e3",
+        "base": "6cfe30e315787c56d251c74557da7a156d71186f"
+      },
+      "localProcessStopped": true
+    },
+    {
+      "fixture": "c74vlhah",
+      "revision": "fd14092127b2215ddf2ed8696067143b33330d54",
+      "mode": "pair-timeout",
+      "usage": {
+        "attempts": 1,
+        "turns": 1,
+        "auxiliary": 0,
+        "used": 1
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "servers": 1,
+      "run": "b64503b7ed8322da01c300c779b3b831",
+      "base": "78281dbcc9304e62cfdb02dc840c5f2a06587f7a",
+      "workers": [
+        {
+          "role": "build",
+          "thread": "workflow:827fe4f5b4714851ebd5f9a93e0ce26fb70bd831522236f38f53688bb01d9568",
+          "provider": "claudeAgent",
+          "started": "2026-12-22T01:56:39.321Z",
+          "finished": "2026-12-22T01:56:42.559Z",
+          "outcome": "interrupted",
+          "reportedModel": "claude-opus-5-5",
+          "requested": {
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-5-5"
+          }
+        }
+      ],
+      "beforeCleanup": "stopped",
+      "requests": [],
+      "steps": [
+        [
+          "reserve",
+          "completed",
+          1
+        ],
+        [
+          "build",
+          "failed",
+          1
+        ]
+      ],
+      "syntheticFallback": {
+        "source": "offline timeout probe",
+        "timeoutSeconds": 4,
+        "verifiedCommit": "9dfc2119eb98d332f98a989fe00b0ea5b136b3bb"
+      }
+    }
+  ]
+}
