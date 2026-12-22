@@ -61,7 +61,7 @@ def inventory(home):
                 "claude.md",".claude.json",".mcp.json","mcp.json","managed-settings.json"
             } or {"hooks","skills","plugins","agents","rules","commands"} & set(rel.as_posix().lower().split("/"))):
             data = claude_settings(item) if item.name.lower()==".claude.json" else item.read_bytes()
-            if re.fullmatch(r"\.claude/plugins/store/cc-plugin-agents-md_builtin-[0-9a-f]+\.json",rel.as_posix()):
+            if re.fullmatch(r"\.claude/plugins/store/cc-plugin-agents-md_builtin-[0-9a-f]+\.json(?:\.tmp\.[0-9a-f]{8})?",rel.as_posix()):
                 try:
                     row=json.loads(data)
                     if (isinstance(row,dict) and set(row)=={"usage-rows-queued"} and

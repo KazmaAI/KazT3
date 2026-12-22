@@ -80,7 +80,7 @@ def configure(base):
             profile=str(home/subdir)
             f.env[{"codex":"CODEX_HOME","claude":"CLAUDE_CONFIG_DIR"}[binary]]=profile
             f.env["PATH"]+=";"+str(Path(exe).parent)
-            settings["providerInstances"][instance]=dict(driver=instance,enabled=True,
+            settings["providerInstances"][instance]=dict(driver=instance,enabled=(not review or instance=="codex"),
                 config=dict(binaryPath=exe,homePath=profile))
         f.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]="1"
         f.env["DISABLE_AUTOUPDATER"]="1"
