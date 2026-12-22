@@ -18,7 +18,8 @@ if sys.argv[1:]==["--roles"]:
     print("Disposable T3 fixture | automatic fresh threads | one-use grants required")
     for name,(builder,checker) in pairings.items():
         print("--"+name," BUILD",builder["model"]," CHECK",checker["model"])
-    print("Codex effort medium. No existing chats are reused. No live calls made.")
+    print("Codex effort medium. Codex BUILD uses native auto review, Claude BUILD accepts edits.")
+    print("CHECK requires approval for tools. No existing chats are reused. No live calls made.")
     sys.exit(0)
 
 src=Path(__file__).resolve().parent

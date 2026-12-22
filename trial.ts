@@ -37,7 +37,9 @@ export default workflow("trial", {
     const build=yield* agent.try("build", {
       title:"Fixture BUILD", project, model:launch.builder, timeout:"100 seconds",
       workspace:{type:"worktree",branch:"fixture/build",baseRef:base,startFromOrigin:false},
-      runtimeMode:"auto-accept-edits", interactionMode:"default",
+      // On Windows Codex can request permission even for the assigned file.
+      // Native automatic review keeps workspaceWrite and can still refuse.
+      runtimeMode:launch.builder.instanceId==="codex"?"auto":"auto-accept-edits", interactionMode:"default",
       brief:'Disposable math fixture. Read and edit only maths.py here. Change the minus sign in add(a,b) to a plus. No shell, Git, tests, delegation or network. The gate will commit and test your submitted file. Reply only with this exact JSON after the edit '+JSON.stringify(launch.submission)+' or {"hold":"reason"} if blocked.'
     })
     if (build.outcome!=="done") return yield* stop("build-unresolved-preserve-edits")
