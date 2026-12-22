@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import checks
+import roles
 import gate
 import phase0 as f
 import test_support as fake
@@ -80,7 +81,8 @@ class PolicyTests(Fixture):
             self.reject("sonar-not-clear",sonar_clear,sp.CompletedProcess([],rc,out,err))
 
     def grant(self):
-        grant=dict(mode="pair",revision="r",id="b"*32,limit=4,profile=inventory(self.profile))
+        grant=dict(mode="pair",revision="r",id="b"*32,limit=4,profile=inventory(self.profile),
+                   roles=roles.assignment(self.root,"pair"))
         (self.root/"grant.json").write_text(json.dumps(grant))
         return grant
 
@@ -91,7 +93,8 @@ sys.path.insert(0,sys.argv[1])
 from pathlib import Path
 from trial_policy import claim,Hold
 sys.stdin.read(1)
-try: claim(Path(sys.argv[2]),"pair","r")
+from roles import assignment
+try: claim(Path(sys.argv[2]),"pair","r",assignment(Path(sys.argv[2]),"pair"))
 except Hold as e: sys.exit(23 if str(e)=="grant-already-used" else 40)
 os._exit(17)"""
         children=[sp.Popen([*py,"-c",program,str(f.src),str(self.root)],stdin=sp.PIPE) for _ in range(2)]
@@ -99,16 +102,31 @@ os._exit(17)"""
             c.stdin.write(b"x")
             c.stdin.close()
         self.assertEqual(sorted(c.wait(10) for c in children),[17,23])
-        self.reject("grant-already-used",claim,self.root,"pair","r")
+        self.reject("grant-already-used",claim,self.root,"pair","r",roles.assignment(self.root,"pair"))
+
+    def test_saved_pair_and_stale_grant(self):
+        old=self.grant()["roles"]
+        self.assertEqual(old["builder"]["model"],"claude-opus-5-6")
+        roles.configure(self.root,["BUILD","Astra"])
+        new=roles.assignment(self.root,"pair")
+        self.assertEqual(new,dict(builder=old["checker"],checker=old["builder"]))
+        self.assertEqual(roles.assignment(self.root,"reverse"),old)
+        self.reject("grant-roles",claim,self.root,"pair","r",new)
+        self.assertFalse(list(self.root.glob("*.used")))
+        self.reject("Gemini is not connected. Saved roles are unchanged.",
+                    roles.configure,self.root,["build","gemini"])
+        self.assertEqual(roles.assignment(self.root,"pair"),new)
+        roles.configure(self.root,["check","astra"])
+        self.assertEqual(roles.assignment(self.root,"pair"),old)
 
     def test_profile_and_grant_scope(self):
-        self.reject("grant-unavailable",claim,self.root,"pair","r")
+        self.reject("grant-unavailable",claim,self.root,"pair","r",roles.assignment(self.root,"pair"))
         self.grant()
-        self.reject("grant-scope",claim,self.root,"review","r")
-        self.reject("grant-scope",claim,self.root,"reverse","r")
-        self.reject("grant-scope",claim,self.root,"pair","wrong")
+        self.reject("grant-scope",claim,self.root,"review","r",roles.assignment(self.root,"review"))
+        self.reject("grant-scope",claim,self.root,"reverse","r",roles.assignment(self.root,"reverse"))
+        self.reject("grant-scope",claim,self.root,"pair","wrong",roles.assignment(self.root,"pair"))
         (self.profile/".claude/settings.json").write_text("{}")
-        self.reject("profile-drift",claim,self.root,"pair","r")
+        self.reject("profile-drift",claim,self.root,"pair","r",roles.assignment(self.root,"pair"))
         self.assertFalse(list(self.root.glob("*.used")))
 
     def test_auxiliary_and_missing_evidence(self):
@@ -157,7 +175,7 @@ os._exit(17)"""
         for key in ("mcpServers","allowedTools","hooks"):
             project[key]=["changed"]
             path.write_text(json.dumps(state))
-            self.reject("profile-drift",claim,self.root,"pair","r")
+            self.reject("profile-drift",claim,self.root,"pair","r",roles.assignment(self.root,"pair"))
             del project[key]
         state["numStartups"]=10
         path.write_text(json.dumps(state))

@@ -36,13 +36,17 @@ Keep custom code to a workflow, a gate and eventually a backlog parser. Use Mark
 
 ## Milestones
 
+**Next up is Stage 1.** The owner deferred abandoned-session reconciliation until the basic workflow has handled real work. Keep refusing to reopen unsubmitted edits. No additional live fixture rounds are planned.
+
+Start with a single approved fix. K024 is a candidate if the current main branch and K009 leave a genuine guide spelling issue. Reconcile the joined PR first and respect the product pause. Limit the first run to one outstanding page plus its required change note. Replace the hard-coded arithmetic submission and checks with the pinned task, allowed files and trusted documentation checks. Use the saved worker pair, separate threads, and a fresh independent verdict on the exact candidate. Stop at the owner decision. If the issue is already fixed, skip it.
+
 | Stage | Exit criterion |
 |---|---|
 | 0A | Prove local controls with no worker turns. Stop and report. |
 | 0B1 | Normal real BUILD and CHECK both ways, plus a gate interruption. Separate approval. |
 | 0B2 | Measure real interruption and timeout behavior. Separate approval. |
 | 0B3 | Repeat one ambiguous crash case only if the result changes a decision. |
-| 1 | Take one small authorized Kazma fix through independent review to the merge question before building the dispatcher. |
+| 1 | Take one small authorized Kazma fix through independent review to the merge question before building the dispatcher. Then revisit abandoned sessions before unattended use. |
 | 2 | Demonstrate priority, reordering, dependency checks, safe hold bypass, simultaneous starts, rescope, Pause and Stop on a fixture. |
 | 3 | Two supervised overnight windows with no duplicate integration, unexplained stall or lost decision. |
 

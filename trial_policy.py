@@ -83,7 +83,7 @@ def inventory(home):
     return digest.hexdigest()
 
 
-def claim(directory, mode, revision):
+def claim(directory, mode, revision, roles):
     """Consume the entire grant, including on crash. Shared across clones and fixture homes."""
     try:
         grant = json.loads((directory/"grant.json").read_text(encoding="utf-8"))
@@ -95,6 +95,8 @@ def claim(directory, mode, revision):
                 grant.get("revision")==revision and grant.get("limit")== (2 if mode in (
                     "review","defect","pair-dirty","reverse-dirty","pair-timeout") else 4),
                 "grant-scope")
+        require(grant.get("roles")==roles and isinstance(roles,dict) and set(roles)=={"builder","checker"},
+                "grant-roles")
         require(directory.resolve()==directory.absolute(), "grant-location")
         require(grant.get("profile")==inventory(directory/"profile"), "profile-drift")
         marker = directory / (grant["id"]+".used")

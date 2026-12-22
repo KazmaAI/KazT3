@@ -13,16 +13,21 @@ Keep this repository private. KazLoop stays parked. No runtime dependency, autom
 
 ## Select a worker pair
 
-From this folder run `py -3.14 -I -B trial.py --roles` to list the presets with zero calls.
+From PowerShell in this folder, run `.\roles.cmd menu` to choose the pair. All settings commands run locally without calling a provider.
 
-| Fixture flag | BUILD | CHECK |
-|---|---|---|
-| `--pair` | Claude Opus 5.5 | Codex Astra 6.3 Medium |
-| `--reverse` | Codex Astra 6.3 Medium | Claude Opus 5.5 |
+| Command | Effect |
+|---|---|
+| `.\roles.cmd` | Show the saved choice |
+| `.\roles.cmd build opus` | Claude Opus 5.6 builds and Codex Astra 6.3 Medium checks (default) |
+| `.\roles.cmd build astra` | Astra builds and Opus checks |
+| `.\roles.cmd check opus` | Assign Opus to CHECK and Astra to BUILD |
+| `.\roles.cmd swap` | Exchange roles |
+
+The local preference lives in `%LOCALAPPDATA%\KazT3\trials\builder.txt`. Choosing either role sets the other to the independent provider. Gemini is unavailable and selecting it leaves the saved configuration unchanged. The original live receipts refer to Opus 5.5. Opus 5.6 is the new requested model and has not run through this workflow yet.
 
 T3 creates a fresh thread and separate Git worktree for each role. The workflow passes the submitted change, commit and test context to CHECK. Planning conversations stay separate. There is no existing chat selector, GUI or live AUDIT role. Codex BUILD uses native automatic review in its writable workspace. Claude BUILD accepts edits. CHECK uses approval-required mode and is instructed to use no tools.
 
-The pair flags choose a preset for a single disposable run. Each live invocation requires a matching unused external grant with the selected mode, exact revision, profile digest and start limit. Running without arguments performs the offline refusal check only. A preset does not authorize spending or open the real backlog.
+The fixture runner's `--pair` reads the saved pair. `--reverse` swaps it once without saving. Named crash and review probes retain fixed provider directions for reproducibility. Each live invocation requires an unused external grant with the selected mode, exact revision, profile digest, start limit and exact `roles` object from `roles.assignment(directory, mode)`. Changing preferences does not redirect a running task. Running without arguments performs the offline refusal check only. A preset does not authorize spending or open the real backlog.
 
 ## Offline repair verification
 

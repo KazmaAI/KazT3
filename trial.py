@@ -12,40 +12,36 @@ import sys
 import time
 from pathlib import Path
 
-claude=dict(instanceId="claudeAgent",model="claude-opus-5-5")
-codex=dict(instanceId="codex",model="gpt-6.3-astra",
-           options=[dict(id="reasoningEffort",value="medium")])
-pairings={"pair":(claude,codex),"reverse":(codex,claude)}
-if sys.argv[1:]==["--roles"]:
-    print("Disposable T3 fixture | automatic fresh threads | one-use grants required")
-    for name,(builder,checker) in pairings.items():
-        print("--"+name," BUILD",builder["model"]," CHECK",checker["model"])
-    print("Codex effort medium. Codex BUILD uses native auto review, Claude BUILD accepts edits.")
-    print("CHECK requires approval for tools. No existing chats are reused. No live calls made.")
-    sys.exit(0)
-
 src=Path(__file__).resolve().parent
 sys.path.insert(0,str(src))
+from checks import Hold, Job, require
+from trial_policy import claim, control_dir, counts, display_counts, inventory, sonar_clear
+import roles
+
+if sys.argv[1:2]==["--roles"]:
+    try:
+        roles.configure(control_dir(),sys.argv[2:])
+    except (Hold,OSError,EOFError) as exc:
+        raise SystemExit("HOLD: "+str(exc)) from None
+    sys.exit(0)
+
 defect=sys.argv[1:]==["--defect"]
 review=defect or (len(sys.argv)==4 and sys.argv[1]=="--review")
 experiment=sys.argv[1][2:] if len(sys.argv)==2 and sys.argv[1].startswith("--") else ""
 live=review or experiment in ("pair","reverse","reverse-both","reverse-prepare","pair-freeze","reverse-freeze",
                              "pair-dirty","reverse-dirty","pair-timeout")
-selection,_,crash=experiment.partition("-")
+crash=experiment.partition("-")[2]
 single=review or crash in ("dirty","timeout")
-if review:
-    selection="pair"
 if not live and len(sys.argv)!=1:
     raise SystemExit("Unsupported arguments")
-from checks import Hold, Job, require
-from trial_policy import claim, control_dir, counts, display_counts, inventory, sonar_clear
 
 if live:
     try:
         rev=sp.check_output(["git","rev-parse","HEAD"],cwd=src,text=True).strip()
         require(not sp.check_output(["git","status","--porcelain","-uall"],cwd=src),"dirty-runner")
         directory=control_dir()
-        grant=claim(directory,"defect" if defect else "review" if review else experiment,rev)
+        mode="defect" if defect else "review" if review else experiment
+        grant=claim(directory,mode,rev,roles.assignment(directory,mode))
     except Hold as exc:
         raise SystemExit("HOLD: "+str(exc)) from None
 
@@ -257,8 +253,7 @@ def main():
             sp.run([*f.cmd,"project","add",root/"worker","--base-dir",root,"--title","Fixture"],
                    **f.kw,capture_output=True,check=True,timeout=25)
             check(not any(db_counts().values()), "unexpected project activity")
-            builder,checker=pairings[selection]
-            policy=dict(base=base,builder=builder,checker=checker)
+            policy=dict(base=base,**grant["roles"])
             if crash in ("dirty","timeout"):
                 policy["interruptWriter"]=True
                 policy["timeoutProbe"]=crash=="timeout"
