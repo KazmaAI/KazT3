@@ -30,9 +30,9 @@ defect=sys.argv[1:]==["--defect"]
 review=defect or (len(sys.argv)==4 and sys.argv[1]=="--review")
 experiment=sys.argv[1][2:] if len(sys.argv)==2 and sys.argv[1].startswith("--") else ""
 live=review or experiment in ("pair","reverse","reverse-both","reverse-prepare","pair-freeze","reverse-freeze",
-                             "pair-dirty","reverse-dirty")
+                             "pair-dirty","reverse-dirty","pair-timeout")
 selection,_,crash=experiment.partition("-")
-single=review or crash=="dirty"
+single=review or crash in ("dirty","timeout")
 if review:
     selection="pair"
 if not live and len(sys.argv)!=1:
@@ -259,8 +259,9 @@ def main():
             check(not any(db_counts().values()), "unexpected project activity")
             builder,checker=pairings[selection]
             policy=dict(base=base,builder=builder,checker=checker)
-            if crash=="dirty":
+            if crash in ("dirty","timeout"):
                 policy["interruptWriter"]=True
+                policy["timeoutProbe"]=crash=="timeout"
             report["selection"]=grant["mode"]
             require(inventory(directory/"profile")==grant["profile"],"profile-drift")
             policy["profile"]=grant["profile"]
@@ -282,8 +283,11 @@ def main():
                 policy["handoff"]=f.git("rev-parse","HEAD",repo=copy)
                 report["supervisedSourceSha256"]=hashlib.sha256(data).hexdigest()
             (root/"permit.json").write_text(json.dumps(policy))
-            result=launch("review" if review else "pair",base,job,crash)
-            if crash=="dirty":
+            result=launch("review" if review else "pair",base,job,"" if crash=="timeout" else crash)
+            if crash=="timeout":
+                check(result["status"]=="stopped" and result["detail"]=="build-unresolved-preserve-edits",
+                      "timeout missed")
+            elif crash=="dirty":
                 check(result["status"]=="interrupted" and report["preserved"],"dirty hold not verified")
             elif defect:
                 check(result["status"]=="stopped" and result["detail"]=="review-fix","defect missed or inconclusive")

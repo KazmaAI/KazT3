@@ -36,7 +36,7 @@ export default workflow("trial", {
     frozen=yield* gate("supervised",launch.handoff)
   } else {
     const build=yield* agent.try("build", {
-      title:"Fixture BUILD", project, model:launch.builder, timeout:"100 seconds",
+      title:"Fixture BUILD", project, model:launch.builder, timeout:launch.timeoutProbe?"4 seconds":"100 seconds",
       workspace:{type:"worktree",branch:"fixture/build",baseRef:base,startFromOrigin:false},
       // On Windows Codex can request permission even for the assigned file.
       // Native automatic review keeps workspaceWrite and can still refuse.

@@ -91,8 +91,9 @@ def claim(directory, mode, revision):
                 and re.fullmatch("[0-9a-f]{32}",grant["id"]),
                 "invalid-grant")
         require(grant.get("mode")==mode and mode in ("pair","reverse","review","defect","pair-dirty","reverse-dirty",
-                "reverse-both","reverse-prepare","pair-freeze","reverse-freeze") and
-                grant.get("revision")==revision and grant.get("limit")== (2 if mode in ("review","defect","pair-dirty","reverse-dirty") else 4),
+                "reverse-both","reverse-prepare","pair-freeze","reverse-freeze","pair-timeout") and
+                grant.get("revision")==revision and grant.get("limit")== (2 if mode in (
+                    "review","defect","pair-dirty","reverse-dirty","pair-timeout") else 4),
                 "grant-scope")
         require(directory.resolve()==directory.absolute(), "grant-location")
         require(grant.get("profile")==inventory(directory/"profile"), "profile-drift")
