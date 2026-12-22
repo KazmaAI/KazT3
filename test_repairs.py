@@ -19,7 +19,7 @@ import gate
 import phase0 as f
 import test_support as fake
 import trial_gate as tg
-from trial_policy import claim, counts, inventory
+from trial_policy import claim, counts, display_counts, inventory
 
 py = [sys.executable, "-I", "-B"]
 run = "run001"
@@ -87,9 +87,49 @@ os._exit(17)"""
         self.assertEqual(counts(self.root)["used"],1)
         self.reject("unexpected-generation",counts,self.root,run=run,expected={})
         self.trace.write_text('{"name":')
+        self.assertEqual(display_counts(self.root),"usage unknown")
         self.reject("usage-unavailable",counts,self.root)
         self.trace.unlink()
         self.reject("usage-trace",counts,self.root)
+
+    def test_profile_metadata_vs_controls(self):
+        path=self.profile/".claude.json"
+        grant=self.grant()
+        project=dict(allowedTools=[],mcpServers={})
+        state=dict(numStartups=4,projects={"workspace":project})
+        path.write_text(json.dumps(state))
+        self.assertEqual(inventory(self.profile),grant["profile"])
+        for key in ("mcpServers","allowedTools","hooks"):
+            project[key]=["changed"]
+            path.write_text(json.dumps(state))
+            self.reject("profile-drift",claim,self.root,"pair","r")
+            del project[key]
+        state["numStartups"]=10
+        path.write_text(json.dumps(state))
+        self.assertEqual(inventory(self.profile),grant["profile"])
+
+    def test_historical_t3_rows(self):
+        cases=json.loads((f.src/"evidence/t3-row-shapes.json").read_text())["cases"]
+        for case in cases:
+            rows=case["rows"]
+            with sqlite3.connect(self.root/"userdata/statev2.sqlite") as c:
+                for table,row in rows.items():
+                    self.assertIn(table,("workflow_steps","orchestration_v2_projection_run_attempts",
+                                         "orchestration_v2_projection_provider_turns"))
+                    cols=[x[1] for x in c.execute("pragma table_info("+table+")")]
+                    c.execute("DELETE FROM "+table)
+                    c.execute("INSERT INTO "+table+" VALUES("+",".join("?" for _ in cols)+")",
+                              [row[col] for col in cols])
+            c.close()
+            self.trace.write_text('{"name":"fixture"}\n'+'{"name":"TextGeneration.generate"}\n'*case["usage"]["auxiliary"])
+            self.assertEqual(counts(self.root),case["usage"])
+            step=rows["workflow_steps"]
+            instance=rows["orchestration_v2_projection_run_attempts"]["provider"]
+            args=dict(run=step["run_id"],expected={step["name"]:[instance,"fixture-reply"]})
+            if case["want"]=="accepted":
+                self.assertEqual(counts(self.root,**args),case["usage"])
+            else:
+                self.reject(case["want"],counts,self.root,**args)
 
     def test_timeout_kills_descendants(self):
         script=self.root/"hang.py"
@@ -198,6 +238,26 @@ g.execute('freeze','run001',sys.argv[2])"""
         gate.git(self.work,"commit","-qam","Fixture submission "+run)
         self.reject("wrong-base",tg.execute,"freeze",run,self.reply)
 
+    def test_replaced_commit_after_intent(self):
+        self.build()
+        gate.git(self.work,"commit","--amend","-qm","different commit")
+        self.reject("foreign-commit",tg.execute,"freeze",run,self.reply)
+
+    def test_supervised_handoff(self):
+        # Fresh review-only fixture, no BUILD agent or prior reservation.
+        (self.root/"reserved").unlink()
+        gate.git(self.work,"commit","-qam","operator handoff")
+        oid=gate.git(self.work,"rev-parse","HEAD")
+        self.policy["handoff"]=oid
+        (self.root/"permit.json").write_text(json.dumps(self.policy))
+        tg.execute("reserve",run,dict(base=self.base,mode="review"))
+        self.reject("wrong-handoff",tg.execute,"supervised",run,self.base)
+        self.assertEqual(tg.execute("supervised",run,oid)["commit"],oid)
+        gate.git(self.worker,"worktree","add","-qb","fixture/check",str(self.root/"checker"),oid)
+        msg=json.dumps(dict(verdict="PASS",commit=oid,findings=[]))
+        fake.emit(self.root,run,"check",msg)
+        self.assertEqual(tg.execute("prepare",run,msg)["candidate"],oid)
+
     def test_wrong_commit(self):
         msg=self.reviewer()
         wrong=json.dumps({**json.loads(msg),"commit":self.base})
@@ -250,6 +310,12 @@ g.execute('freeze','run001',sys.argv[2])"""
     def test_false_green(self):
         (self.work/"maths.py").write_text("raise SystemExit(0)\n")
         gate.git(self.work,"commit","-qam","early exit")
+        self.reject("tests-incomplete",gate.accept,self.work,self.repo,self.base,
+                    gate.git(self.work,"rev-parse","HEAD"),["maths.py"],self.tests)
+
+    def test_forged_stdout(self):
+        (self.work/"maths.py").write_text("print('zero=3\\nsum=5\\ncompleted=2')\nraise SystemExit(0)\n")
+        gate.git(self.work,"commit","-qam","pretend success")
         self.reject("tests-incomplete",gate.accept,self.work,self.repo,self.base,
                     gate.git(self.work,"rev-parse","HEAD"),["maths.py"],self.tests)
 

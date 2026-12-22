@@ -20,6 +20,27 @@ def control_dir():
     return Path(buf.value) / "KazT3" / "trials"
 
 
+def claude_settings(path):
+    """Exclude session bookkeeping, retain effective project and global controls."""
+    try:
+        state = json.loads(path.read_text(encoding="utf-8-sig"))
+        def controls(obj):
+            require(isinstance(obj,dict), "profile-format")
+            return {k:v for k,v in obj.items()
+                    if v not in (None, {}, [], "") and re.search(
+                        "mcp|tool|hook|permission|trust|allowed|denied|agent|plugin|model|setting|env|policy|command|instruction|sandbox",
+                        k,re.I)}
+        settings=controls(state)
+        projects=state.get("projects",{})
+        require(isinstance(projects,dict),"profile-format")
+        active={k:controls(v) for k,v in projects.items() if controls(v)}
+        if active:
+            settings["projects"]=active
+        return json.dumps(settings,sort_keys=True).encode() if settings else b""
+    except (OSError, ValueError, RecursionError):
+        raise Hold("profile-format") from None
+
+
 def inventory(home):
     """Only sign-in homes dedicated to this trial. Never read credential files."""
     require(home.is_dir() and home.resolve() == home.absolute(), "profile-location")
@@ -34,7 +55,9 @@ def inventory(home):
                 "settings.json","settings.local.json","config.toml","hooks.json","agents.md",
                 "claude.md",".claude.json",".mcp.json","mcp.json","managed-settings.json"
             } or {"hooks","skills","plugins","agents","rules","commands"} & set(rel.as_posix().lower().split("/"))):
-            digest.update(rel.as_posix().encode()+b"\0"+hashlib.sha256(item.read_bytes()).digest())
+            data = claude_settings(item) if item.name.lower()==".claude.json" else item.read_bytes()
+            if data or item.name.lower()!=".claude.json":
+                digest.update(rel.as_posix().encode()+b"\0"+hashlib.sha256(data).digest())
     return digest.hexdigest()
 
 
@@ -60,6 +83,13 @@ def claim(directory, mode, revision):
         raise Hold("grant-already-used") from None
     except (OSError,ValueError,TypeError):
         raise Hold("grant-unavailable") from None
+
+
+def display_counts(root):
+    try:
+        return counts(root)
+    except Hold:
+        return "usage unknown"
 
 
 def counts(root, *, run=None, expected=None):

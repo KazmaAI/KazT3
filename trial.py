@@ -17,7 +17,7 @@ live=review or sys.argv[1:]==["--pair"]
 if not live and len(sys.argv)!=1:
     raise SystemExit("Unsupported arguments")
 from checks import Hold, Job, require
-from trial_policy import claim, control_dir, counts, inventory
+from trial_policy import claim, control_dir, counts, display_counts, inventory
 
 if live:
     try:
@@ -108,7 +108,7 @@ def launch(mode,base):
         status=row["status"]
         summary=(status,[(s["name"],s["status"]) for s in data["steps"]])
         if summary!=last:
-            print(summary,db_counts(),flush=True)
+            print(summary,display_counts(root),flush=True)
             last=summary
         if status in ("stopped","completed","failed","paused") or (status=="waiting" and row["detail"]=="decision"):
             report["runs"].append(dict(id=rid,status=status,steps=summary[1],updatedAt=row["updatedAt"]))
@@ -167,7 +167,11 @@ def main():
                     if row["status"] in ("waiting","running","paused"):
                         f.cli("cancel",row["runId"])
         finally:
-            f.kill()
+            try:
+                if f.server is not None:
+                    report["beforeStop"]=display_counts(root)
+            finally:
+                f.kill()
             for _ in range(40):
                 if job.active()==1:
                     break
@@ -176,6 +180,7 @@ def main():
             report.update(servers=f.report.get("servers"),unchanged=initial==f.snapshot())
             try:
                 report["counts"]=db_counts()
+                require(report.get("beforeStop")==report["counts"],"usage-changed-at-stop")
             except Hold:
                 report["usage"]="unknown"
                 raise

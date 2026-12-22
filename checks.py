@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import struct
 import subprocess
@@ -56,8 +57,11 @@ def run_checks(command, path, timeout=30):
     env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR")}
     env.update(PATH=env["SystemRoot"] + r"\System32", USERPROFILE=str(path), HOME=str(path),
                TEMP=str(path), TMP=str(path))
-    bootstrap = ("import sys,runpy\nif sys.stdin.buffer.read(1)!=b'1': sys.exit(125)\n"
-                 "runpy.run_path(sys.argv[1],run_name='__main__')")
+    # Candidate stdout cannot stand in for returned values. The parent owns assertions.
+    bootstrap = ("import sys,runpy,os,json\nif sys.stdin.buffer.read(1)!=b'1': sys.exit(125)\n"
+                 "out=os.dup(1)\nos.dup2(2,1)\n"
+                 "results=runpy.run_path(sys.argv[1],run_name='__main__').get('values')\n"
+                 "os.write(out,json.dumps(results,allow_nan=False).encode('ascii'))")
     job = Job()
     try:
         with subprocess.Popen([*command[:3], "-c", bootstrap, command[3]], cwd=path, env=env,
@@ -74,7 +78,11 @@ def run_checks(command, path, timeout=30):
                 job.drain()
             if child.returncode:
                 return child.returncode
-            require(output.splitlines() == [b"zero=3", b"sum=5", b"completed=2"], "tests-incomplete")
-            return 0
+            try:
+                values = json.loads(output)
+            except (ValueError, RecursionError):
+                raise Hold("tests-incomplete") from None
+            require(type(values) is list and len(values)==2, "tests-incomplete")
+            return 0 if all(type(x) is int for x in values) and values == [3, 5] else 1
     finally:
         job.close()

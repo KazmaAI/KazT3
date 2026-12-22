@@ -1,5 +1,7 @@
 # Phase 0B1 · Supervised recovery passed, unattended handoff incomplete
 
+Historical checkpoint at `4a6c995`. Since the follow-up repairs the offline adapter supplies separate SQLite rows and runs the unmodified gate. The earlier substitution described below no longer applies. No live rerun is implied.
+
 T3 Code Beta 0.1.17 on Windows. [Sanitized receipts](phase0b1.json) identify each run by fixture and run ID together. T3 reused the same run ID for the same key across independent homes. Never reconcile by run ID alone.
 
 ## What happened

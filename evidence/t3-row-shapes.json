@@ -1,0 +1,107 @@
+{
+  "source": "T3 0.1.17 preserved fixtures, read-only SQLite backup, selected columns, synthetic identifiers and reply text",
+  "cases": [
+    {
+      "fixture": "31p07uci",
+      "want": "accepted",
+      "usage": {
+        "attempts": 1,
+        "turns": 1,
+        "auxiliary": 0,
+        "used": 1
+      },
+      "rows": {
+        "workflow_steps": {
+          "run_id": "id0",
+          "name": "check",
+          "kind": "agent",
+          "status": "completed",
+          "thread_id": "id1",
+          "turn_id": "id2",
+          "result_json": "\"fixture-reply\""
+        },
+        "orchestration_v2_projection_run_attempts": {
+          "attempt_id": "id3",
+          "thread_id": "id1",
+          "run_id": "id2",
+          "provider": "codex",
+          "provider_instance_id": "codex",
+          "status": "completed"
+        },
+        "orchestration_v2_projection_provider_turns": {
+          "run_attempt_id": "id3",
+          "thread_id": "id1",
+          "status": "completed"
+        }
+      }
+    },
+    {
+      "fixture": "1de4wiy8",
+      "want": "unexpected-generation",
+      "usage": {
+        "attempts": 1,
+        "turns": 1,
+        "auxiliary": 1,
+        "used": 2
+      },
+      "rows": {
+        "workflow_steps": {
+          "run_id": "id0",
+          "name": "build",
+          "kind": "agent",
+          "status": "completed",
+          "thread_id": "id1",
+          "turn_id": "id2",
+          "result_json": "\"fixture-reply\""
+        },
+        "orchestration_v2_projection_run_attempts": {
+          "attempt_id": "id3",
+          "thread_id": "id1",
+          "run_id": "id2",
+          "provider": "claudeAgent",
+          "provider_instance_id": "claudeAgent",
+          "status": "completed"
+        },
+        "orchestration_v2_projection_provider_turns": {
+          "run_attempt_id": "id3",
+          "thread_id": "id1",
+          "status": "completed"
+        }
+      }
+    },
+    {
+      "fixture": "x0pwtcxt",
+      "want": "role-evidence",
+      "usage": {
+        "attempts": 1,
+        "turns": 1,
+        "auxiliary": 0,
+        "used": 1
+      },
+      "rows": {
+        "workflow_steps": {
+          "run_id": "id0",
+          "name": "build",
+          "kind": "agent",
+          "status": "failed",
+          "thread_id": "id1",
+          "turn_id": "id2",
+          "result_json": null
+        },
+        "orchestration_v2_projection_run_attempts": {
+          "attempt_id": "id3",
+          "thread_id": "id1",
+          "run_id": "id2",
+          "provider": "claudeAgent",
+          "provider_instance_id": "claudeAgent",
+          "status": "interrupted"
+        },
+        "orchestration_v2_projection_provider_turns": {
+          "run_attempt_id": "id3",
+          "thread_id": "id1",
+          "status": "interrupted"
+        }
+      }
+    }
+  ]
+}
