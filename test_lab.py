@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -13,6 +14,26 @@ import desk
 import backlog as b
 import lab_gate as g
 from gate import git,Hold
+
+
+class WindowsProfile(unittest.TestCase):
+    def test_redirected_shell_still_uses_account_settings(self):
+        # Fresh processes avoid reusing the in-process path cache.
+        script = ("import sys; sys.path.insert(0,sys.argv[1]); "
+                  "from trial_policy import control_dir; import backlog; "
+                  "print(control_dir(),backlog.home())")
+        def resolve(env):
+            return subprocess.check_output(
+                [sys.executable,"-I","-B","-c",script,str(desk.SRC)],env=env)
+
+        expected=resolve(os.environ)
+        with tempfile.TemporaryDirectory() as shadow:
+            env=dict(os.environ,USERPROFILE=shadow,HOME=shadow,LOCALAPPDATA=shadow,APPDATA=shadow)
+            self.assertEqual(resolve(env),expected)
+            # An existing shadow tree must not become a second control directory.
+            (Path(shadow)/"AppData/Local/KazT3/desk").mkdir(parents=True)
+            self.assertEqual(resolve(env),expected)
+            self.assertNotIn(os.fsencode(shadow),expected)
 
 
 class Lab(unittest.TestCase):

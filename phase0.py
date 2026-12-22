@@ -15,9 +15,10 @@ from pathlib import Path
 
 src = Path(__file__).resolve().parent
 sys.path.insert(0,str(src))
+from trial_policy import local_appdata
 root = Path(tempfile.mkdtemp(prefix="kazt3-0a-")).resolve()
 print("Disposable folder", root, flush=True)
-exe = Path(os.environ["LOCALAPPDATA"]) / "Programs/t3code"
+exe = local_appdata() / "Programs/t3code"
 cmd = [exe / "T3 Code (Beta).exe", exe / "resources/server.asar/apps/server/dist/bin.mjs"]
 env = {k: os.environ[k] for k in ("SystemRoot","WINDIR","COMSPEC","PATHEXT","SystemDrive")}
 env.update(PATH=str(Path(shutil.which("git")).parent)+";"+env["SystemRoot"]+r"\System32",

@@ -9,15 +9,37 @@ from pathlib import Path
 import re
 import sqlite3
 from contextlib import closing
+from functools import cache
 
 from checks import Hold, require
 
 
-def control_dir():
-    # Resolve Windows LocalAppData before overriding child environment or creating a fixture.
+@cache
+def local_appdata():
+    """Use the account environment even when a launcher redirects USERPROFILE."""
+    # SHGetFolderPathW can resolve a trial home, or fail with ERROR_PATH_NOT_FOUND.
+    # The signed-in account must have one control directory across all shells.
+    token = ctypes.c_void_p()
+    kernel = ctypes.windll.kernel32
+    process = ctypes.c_void_p(-1)  # current process pseudo-handle
+    access = 0x0008 | 0x0002  # TOKEN_QUERY | TOKEN_DUPLICATE
+    if not ctypes.windll.advapi32.OpenProcessToken(process, access, ctypes.byref(token)):
+        raise Hold(f"Cannot identify the Windows account (error {kernel.GetLastError()}).")
     buf = ctypes.create_unicode_buffer(32768)
-    require(ctypes.windll.shell32.SHGetFolderPathW(None, 28, None, 0, buf) == 0, "local-appdata")
-    return Path(buf.value) / "KazT3" / "trials"
+    try:
+        expand = ctypes.windll.userenv.ExpandEnvironmentStringsForUserW
+        if not expand(token, "%LOCALAPPDATA%", buf, len(buf)):
+            raise Hold(f"Cannot resolve the account's Local AppData (Windows error {kernel.GetLastError()}).")
+    finally:
+        kernel.CloseHandle(token)
+    folder = Path(buf.value)
+    require(folder.is_absolute() and folder.is_dir(),
+            "Windows Local AppData is unavailable. Check the signed-in account's profile folder.")
+    return folder
+
+
+def control_dir():
+    return local_appdata() / "KazT3" / "trials"
 
 
 def claude_settings(path):
