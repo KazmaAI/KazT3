@@ -13,7 +13,9 @@ from gate import git
 from trial_policy import control_dir
 
 FIELDS="id title kind order rev state file criteria expect depends audit value impact effort".split()
-HOME=control_dir().parent/"desk"
+def home():
+    return control_dir().parent/"desk"
+
 WORKERS={
     "haiku":{"instanceId":"claudeAgent","model":"claude-haiku-4-5"},
     "luna":{"instanceId":"codex","model":"gpt-6-luna","options":[{"id":"reasoningEffort","value":"low"}]},
@@ -36,7 +38,7 @@ def read(path):
 
 
 def settings():
-    path=HOME/"settings.json"
+    path=home()/"settings.json"
     return read(path) if path.exists() else DEFAULT.copy()
 
 

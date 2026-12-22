@@ -52,14 +52,14 @@ def init(folder,source=None):
 def connect(cfg):
     b.project(cfg)
     b.load(cfg["list"])
-    b.save(b.HOME/"settings.json",cfg)
+    b.save(b.home()/"settings.json",cfg)
 
 
 @contextmanager
 def exclusive():
     import msvcrt
-    b.HOME.mkdir(parents=True,exist_ok=True)
-    with (b.HOME/"active.lock").open("a+b") as file:
+    b.home().mkdir(parents=True,exist_ok=True)
+    with (b.home()/"active.lock").open("a+b") as file:
         file.seek(0)
         try:
             msvcrt.locking(file.fileno(),msvcrt.LK_NBLCK,1)
@@ -70,14 +70,14 @@ def exclusive():
 
 def session(cfg,key,limit,**payload):
     b.validate(cfg)
-    require(not (b.HOME/"paused").exists(),"Paused")
+    require(not (b.home()/"paused").exists(),"Paused")
     require(2<=limit<=24,"Insufficient start allowance")
-    directory=b.HOME/"runs"/key
+    directory=b.home()/"runs"/key
     directory.mkdir(parents=True,exist_ok=False)
     profile=control_dir()/"profile"
     roles={r:b.WORKERS[cfg[r]] for r in ("build","check","audit")}
     roles["migrate"]=b.WORKERS["luna"]
-    grant=dict(home=str(b.HOME),key=key,limit=limit,profile=str(profile),inventory=inventory(profile),
+    grant=dict(home=str(b.home()),key=key,limit=limit,profile=str(profile),inventory=inventory(profile),
                roles=roles,**payload)
     b.save(directory/"permit.json",grant)
     sp.run([sys.executable,"-I","-B",str(SRC/"lab_session.py"),str(directory)],cwd=SRC,check=True,timeout=1650)
@@ -93,7 +93,7 @@ def suggest(titles):
 
 
 def show(cfg):
-    print("Paused" if (b.HOME/"paused").exists() else "Enabled")
+    print("Paused" if (b.home()/"paused").exists() else "Enabled")
     for task,state,reason in b.rows(cfg):
         print(task["id"],task["title"],"|",state,"|",reason)
 
@@ -107,7 +107,7 @@ def dispatch(cfg):
         snapshot={x["id"]:b.signature(x) for x in b.load(cfg["list"]) if x["state"]=="ready"}
         left=cfg["budget"]
         while True:
-            require(not (b.HOME/"paused").exists(),"Paused")
+            require(not (b.home()/"paused").exists(),"Paused")
             tasks=b.rows(cfg)
             for old,state,reason in tasks:
                 if state in ("running","unresolved","stale"):
@@ -138,7 +138,7 @@ def dispatch(cfg):
                 params=dict(repo=str(repo),list=cfg["list"],base=base,task=t,old=original,need_audit=need_audit)
                 result=session(cfg,key,left,**params)
                 left-=result["usage"]["used"]
-                current(dict(home=str(b.HOME),**params))
+                current(dict(home=str(b.home()),**params))
                 oid=result["finish"]
                 require(git(repo,"show","-s","--format=%P",oid)==base and
                         git(repo,"diff","--name-only",base,oid)==t["file"],"Unexpected candidate")
@@ -175,7 +175,7 @@ def main():
     imp.add_argument("--assist",action="store_true")
     args=p.parse_args()
     cfg=b.settings()
-    flag=b.HOME/"paused"
+    flag=b.home()/"paused"
     if args.cmd=="init":
         init(args.folder,args.source)
     elif args.cmd=="use":

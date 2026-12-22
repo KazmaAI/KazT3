@@ -20,7 +20,7 @@ class Lab(unittest.TestCase):
         temp=tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder=Path(temp.name)
-        p=patch.object(b,"HOME",self.folder/"settings")
+        p=patch.object(b,"home",return_value=self.folder/"settings")
         p.start()
         self.addCleanup(p.stop)
         self.source=desk.SRC/"examples/list.csv"
