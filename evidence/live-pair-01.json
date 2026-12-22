@@ -1,0 +1,133 @@
+{
+  "disposition": "Supervised recovery PASS. Automatic handoff HOLD.",
+  "workerTurns": 2,
+  "auxiliary": 0,
+  "limit": 4,
+  "fixtures": [
+    {
+      "fixture": "6hggvewh",
+      "revision": "62083ea4f55b2733d5f184828f561ee6cae55326",
+      "mode": "pair",
+      "usage": {
+        "attempts": 0,
+        "turns": 0,
+        "auxiliary": 0,
+        "used": 0
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "outcome": "profile-drift before dispatch"
+    },
+    {
+      "fixture": "66wv2ipn",
+      "revision": "f7691cd52719ccfd7d6a246644552c3e5f2fa79b",
+      "mode": "pair",
+      "usage": {
+        "attempts": 0,
+        "turns": 0,
+        "auxiliary": 0,
+        "used": 0
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "outcome": "profile-drift before dispatch"
+    },
+    {
+      "fixture": "ygxpv1ir",
+      "revision": "f7691cd52719ccfd7d6a246644552c3e5f2fa79b",
+      "mode": "pair",
+      "usage": {
+        "attempts": 0,
+        "turns": 0,
+        "auxiliary": 0,
+        "used": 0
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "outcome": "profile-drift before dispatch"
+    },
+    {
+      "fixture": "3uloikg9",
+      "revision": "f7691cd52719ccfd7d6a246644552c3e5f2fa79b",
+      "mode": "pair",
+      "usage": {
+        "attempts": 1,
+        "turns": 1,
+        "auxiliary": 0,
+        "used": 1
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "run": "b64503b7ed8322da01c300c779b3b831",
+      "thread": "workflow:827fe4f5b4714851ebd5f9a93e0ce26fb70bd831522236f38f53688bb01d9568",
+      "role": "build",
+      "requested": {
+        "instanceId": "claudeAgent",
+        "model": "claude-opus-5-5"
+      },
+      "started": "2026-12-22T01:27:11.132Z",
+      "finished": "2026-12-22T01:27:19.710Z",
+      "response": {
+        "submit": "maths.py",
+        "base": "1e6948248f176437442c962ab41d3398bf24b8fe",
+        "run": "b64503b7ed8322da01c300c779b3b831"
+      },
+      "outcome": "submitted, automatic gate held on profile drift",
+      "fileSha256": "f4c93cc612d05cb7132648a92ea35c2fc37cd824ec6eedc81087f7649a84f7e3"
+    },
+    {
+      "fixture": "n6keucv0",
+      "revision": "f7691cd52719ccfd7d6a246644552c3e5f2fa79b",
+      "mode": "review",
+      "usage": {
+        "attempts": 0,
+        "turns": 0,
+        "auxiliary": 0,
+        "used": 0
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "outcome": "profile-drift before dispatch"
+    },
+    {
+      "fixture": "b5oxb9rx",
+      "revision": "fc4ee504e037d3255575ef6357ae4bb3ddd45923",
+      "mode": "review",
+      "usage": {
+        "attempts": 1,
+        "turns": 1,
+        "auxiliary": 0,
+        "used": 1
+      },
+      "remainingChildren": 0,
+      "targetUnchanged": true,
+      "run": "0fa4e88025bcdae3db27ca75bb83bc98",
+      "thread": "workflow:e3998a05a51626bb6942bd3863b157ea137a9f31a32f75983c32c5a369d40dee",
+      "role": "check",
+      "requested": {
+        "instanceId": "codex",
+        "model": "gpt-6.3-astra",
+        "options": [
+          {
+            "id": "reasoningEffort",
+            "value": "medium"
+          }
+        ]
+      },
+      "started": "2026-12-22T01:28:55.717Z",
+      "finished": "2026-12-22T01:29:13.000Z",
+      "response": {
+        "verdict": "PASS",
+        "commit": "34159fe5f8ce81516e868e5675634a439c5a184a",
+        "findings": []
+      },
+      "outcome": "supervised PASS, hold-only question canceled",
+      "fileSha256": "f4c93cc612d05cb7132648a92ea35c2fc37cd824ec6eedc81087f7649a84f7e3",
+      "verified": {
+        "candidate": "34159fe5f8ce81516e868e5675634a439c5a184a",
+        "merge": "d14081fc19889dcb3ac089f1967ed192552a18dc",
+        "base": "dd52885baa8056d64ba65536f403553562412072"
+      }
+    }
+  ]
+}

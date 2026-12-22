@@ -13,6 +13,8 @@ Keep this repository private. KazLoop stays parked. No runtime dependency, autom
 
 ## Offline repair verification
 
+The [dedicated-profile live trial](evidence/LIVE-PAIR-01.md) reached the decision through supervised recovery. Automatic handoff remains on hold.
+
 See the [Opus follow-up and offline verification](evidence/OPUS-04-RECHECK.md) for the exact revisions, test results and remaining limits.
 
 On Windows, run `py -3.14 -I -B test_repairs.py` for the gate regressions, `py -3.14 -I -B trial.py` for the synthetic refusal and `py -3.14 -I -B test_trial.py` for the interrupted preparation test. Repeat with Python 3.15. The simulated adapter supplies independent SQLite evidence in a separate directory. It never edits the gate or T3's database.
