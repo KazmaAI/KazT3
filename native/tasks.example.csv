@@ -1,0 +1,2 @@
+id,title,kind,order,rev,state,areas,criteria,depends,risk,value,impact,effort
+T001,Free shipping must apply at exactly the threshold,fix,10,1,draft,shop/,Orders at exactly the free shipping threshold ship free. Orders below it still pay the fee.,,normal,High,Stops incorrect shipping fees,XS

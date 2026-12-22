@@ -1,0 +1,26 @@
+{
+  "project": "C:/path/to/your/project",
+  "target": "main",
+  "tasks": "C:/path/to/your/tasks.csv",
+  "work_dir": "C:/path/to/a/private/work/folder",
+
+  "roles": {
+    "build": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-6", "runtimeMode": "auto", "timeout": "45 minutes"},
+    "check": {"instanceId": "codex", "model": "gpt-6-luna", "options": [{"id": "reasoningEffort", "value": "medium"}],
+              "runtimeMode": "auto", "timeout": "20 minutes"}
+  },
+
+  "checks": [
+    {"name": "tests", "argv": ["{python}", "-m", "pytest", "-q"], "timeout": 1800}
+  ],
+  "regression": {"argv": ["{python}", "-m", "pytest", "-q", "{tests}"], "timeout": 600},
+  "test_paths": ["tests/", "**/test_*.py"],
+  "require_regression_for": ["fix"],
+
+  "protected": [".github/", "**/*.lock"],
+  "never_publish": [],
+  "max_changed_lines": 800,
+  "limits": {"repairs": 3, "starts": 10},
+
+  "build_notes": "Describe here how to run this project's tests locally."
+}
