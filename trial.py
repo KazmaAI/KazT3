@@ -17,7 +17,7 @@ live=review or sys.argv[1:]==["--pair"]
 if not live and len(sys.argv)!=1:
     raise SystemExit("Unsupported arguments")
 from checks import Hold, Job, require
-from trial_policy import claim, control_dir, counts, display_counts, inventory
+from trial_policy import claim, control_dir, counts, display_counts, inventory, sonar_clear
 
 if live:
     try:
@@ -66,12 +66,14 @@ def configure(base):
         require(inventory(home)==grant["profile"],"profile-drift")
         f.env["USERPROFILE"]=f.env["HOME"]=str(home)
         report["grant"]=grant["id"]
-        f.env["PATH"]+=";"+str(Path(shutil.which("sonar")).parent)
-        check(sp.run(["sonar","hook","claude-prompt-submit"],**f.kw,capture_output=True,
-            input=json.dumps(dict(prompt="Fix addition in disposable maths fixture",cwd=str(root))).encode(),
-            timeout=15).returncode==0,"Sonar prompt hook unavailable")
+        sonar=shutil.which("sonar")
+        require(sonar,"sonar-unavailable")
+        f.env["PATH"]+=";"+str(Path(sonar).parent)
         for key in ("HTTPS_PROXY","HTTP_PROXY"):
             f.env.pop(key,None)
+        sonar_clear(sp.run([sonar,"hook","claude-prompt-submit"],**f.kw,capture_output=True,
+            input=json.dumps(dict(prompt="Fix addition in disposable maths fixture",cwd=str(root))).encode(),
+            timeout=15))
         for instance,binary,subdir in [("claudeAgent","claude",".claude"),("codex","codex",".codex")]:
             exe=shutil.which(binary)
             check(exe,"missing provider")

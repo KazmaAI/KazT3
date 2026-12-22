@@ -19,7 +19,7 @@ import gate
 import phase0 as f
 import test_support as fake
 import trial_gate as tg
-from trial_policy import claim, counts, display_counts, inventory
+from trial_policy import claim, counts, display_counts, inventory, sonar_clear
 
 py = [sys.executable, "-I", "-B"]
 run = "run001"
@@ -51,6 +51,12 @@ class Fixture(unittest.TestCase):
 
 
 class PolicyTests(Fixture):
+    def test_sonar_hook_decision(self):
+        sonar_clear(sp.CompletedProcess([],0,b"",b""))
+        for rc,out,err in ((0,b'{"decision":"block"}',b""),(0,b"",b"error"),
+                           (1,b"",b""),(0,b"bad response",b"")):
+            self.reject("sonar-not-clear",sonar_clear,sp.CompletedProcess([],rc,out,err))
+
     def grant(self):
         grant=dict(mode="pair",revision="r",id="b"*32,limit=4,profile=inventory(self.profile))
         (self.root/"grant.json").write_text(json.dumps(grant))

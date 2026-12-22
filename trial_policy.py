@@ -92,6 +92,12 @@ def display_counts(root):
         return "usage unknown"
 
 
+def sonar_clear(result):
+    """This hook can report a JSON block with exit code zero. Silence means allow."""
+    require(result.returncode == 0 and not result.stdout.strip() and not result.stderr.strip(),
+            "sonar-not-clear")
+
+
 def counts(root, *, run=None, expected=None):
     """Require an exact match of completed T3 steps, replies, threads, attempts and turns."""
     try:
