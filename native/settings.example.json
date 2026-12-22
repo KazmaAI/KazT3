@@ -13,7 +13,7 @@
   "checks": [
     {"name": "tests", "argv": ["{python}", "-m", "pytest", "-q"], "timeout": 1800}
   ],
-  "regression": {"argv": ["{python}", "-m", "pytest", "-q", "{tests}"], "timeout": 600},
+  "regression": {"argv": ["{python}", "-m", "pytest", "-q", "{tests}"], "match": ["*.py"], "timeout": 600},
   "test_paths": ["tests/", "**/test_*.py"],
   "require_regression_for": ["fix"],
 

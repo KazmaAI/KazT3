@@ -215,6 +215,22 @@ class Native(unittest.TestCase):
         with self.assertRaisesRegex(kaz.Hold, "already handled"):
             self.gate(out, json.dumps({"blocked": "This case is already handled in the code."}))
 
+    def test_only_runnable_regression_files_reach_the_command(self):
+        self.write_settings(regression={"argv": ["{python}", "-m", "unittest", "{tests}"], "match": ["*.py"]})
+        out = self.start()
+        self.fix()
+        self.edit("tests/extra_case.js", "// run by another tool\n")
+        reply = {"summary": "s", "regression_tests": ["tests/extra_case.js", "tests/test_boundary.py"], "blocked": ""}
+        self.assertEqual(self.gate(out, reply)["agent"]["role"], "check")
+
+    def test_interrupted_work_can_be_continued_by_a_new_run(self):
+        self.start()
+        self.fix()
+        out = kaz.prepare(self.settings, {"task": "T001", "run": "run0002zzzzzz", "reuse": self.run_id})
+        self.assertIn("earlier, interrupted attempt", out["agent"]["brief"])
+        self.assertNotEqual(out["agent"]["project"], str(self.build))
+        self.assertEqual(kaz.gate(self.settings, {"ctx": out["ctx"], "reply": GOOD})["agent"]["role"], "check")
+
     def test_repeated_attempt_and_repair_limit(self):
         out = self.start()
         self.edit("README.md", "Shop, edited\n")

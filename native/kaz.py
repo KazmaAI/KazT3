@@ -257,6 +257,8 @@ def expand(argv, tests=()):
 
 def parse_reply(text):
     """Accept one JSON object, alone or in one ```json fence. Anything else is not a reply."""
+    if isinstance(text, dict):
+        return text
     if not isinstance(text, str):
         return None
     body = text.strip()
@@ -301,12 +303,15 @@ def build_brief(settings, ctx):
     if settings["build_notes"]:
         parts.append("How to work in this project:\n" + settings["build_notes"])
     if ctx.get("feedback"):
-        parts.append("Your earlier attempt is still in this folder. It was not accepted. Resolve every point:\n"
+        parts.append("Earlier work is in this folder. Points to resolve:\n"
                      + "\n".join("- " + f for f in ctx["feedback"]))
-    parts.append('When you are finished, reply with only this JSON object and nothing else:\n'
-                 '{"summary": "what you changed and why", "regression_tests": ["relative/path/of/test/file"]}')
-    parts.append('If the task is already done, cannot be done within these rules, or needs a decision from the '
-                 'owner, change nothing and reply with only:\n{"blocked": "the reason, and what you recommend"}')
+    parts.append("Submit your result with the t3_submit_output tool only when all work is complete and every test "
+                 "you started has finished. Do not submit while something is still running.\n"
+                 "- summary: what you changed and why\n"
+                 "- regression_tests: relative paths of the test files you added or changed\n"
+                 "- blocked: empty text")
+    parts.append("If the task is already done, cannot be done within these rules, or needs a decision from the "
+                 "owner, change nothing and submit with blocked set to the reason and what you recommend.")
     return "\n\n".join(parts)
 
 
@@ -323,17 +328,32 @@ def check_brief(settings, ctx, diff, evidence, changed):
         "Changed files:\n" + "\n".join(changed),
         "What the host verified:\n" + "\n".join("- " + line for line in evidence),
         "Diff from the base:\n" + shown,
-        'Reply with only this JSON object and nothing else:\n'
-        '{"commit": "' + ctx["candidate"] + '", "verdict": "PASS or FIX or HOLD", "findings": []}\n'
+        "Submit your result with the t3_submit_output tool:\n"
+        "- commit: " + ctx["candidate"] + "\n- verdict: PASS or FIX or HOLD\n- findings: list of texts\n"
         "PASS has no findings. FIX lists concrete problems the builder can repair. "
         "HOLD lists what needs the owner's decision.",
     ])
+
+
+def t3_project(settings, action, folder, title=None):
+    """T3 starts an agent only in a folder it knows as a project. Skipped when no T3 command is set."""
+    cli = settings.get("t3_cli")
+    if not cli:
+        return
+    argv = [*cli["argv"], "project", action, str(folder)] + (["--title", title] if title else [])
+    done = subprocess.run(argv, env={**os.environ, **cli.get("env", {})}, capture_output=True, timeout=60,
+                          creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    text = (done.stdout + done.stderr).decode("utf-8", "replace")
+    if action == "add":
+        require(done.returncode == 0 or "already" in text.lower(), "T3 could not add the working copy as a project: "
+                + text.strip()[-300:])
 
 
 def agent(settings, ctx, role, folder, brief):
     require(ctx["starts"] < settings["limits"]["starts"],
             f"Worker start limit of {settings['limits']['starts']} reached for this task")
     ctx["starts"] += 1
+    t3_project(settings, "add", folder, f"KazT3 {ctx['task']['id']} {role}")
     spec = settings["roles"][role]
     model = {"instanceId": spec["instanceId"], "model": spec["model"]}
     if spec.get("options"):
@@ -369,8 +389,19 @@ def prepare(settings, data):
     base = repo.git("rev-parse", "--verify", "refs/heads/" + settings["target"] + "^{commit}")
     workdir = Path(settings["work_dir"]) / f"{task['id']}-r{task['rev']}-{run[:12]}"
     build, marker = workdir / "build", workdir / "prepared.json"
+    reuse, feedback = data.get("reuse"), []
     if marker.exists():
         base = json.loads(marker.read_text(encoding="utf-8"))["base"]
+    elif reuse:
+        require(isinstance(reuse, str) and re.fullmatch(r"[A-Za-z0-9_-]{6,80}", reuse), "Invalid run to reuse")
+        old = Path(settings["work_dir"]) / f"{task['id']}-r{task['rev']}-{reuse[:12]}"
+        require((old / "prepared.json").exists() and (old / "build").is_dir(), "No earlier work to reuse for that run")
+        base = json.loads((old / "prepared.json").read_text(encoding="utf-8"))["base"]
+        if build.exists():
+            shutil.rmtree(build, onerror=_force_remove)
+        workdir.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(old / "build", build, symlinks=True)
+        marker.write_text(json.dumps({"base": base, "reused": reuse}), encoding="utf-8")
     else:
         if build.exists():
             shutil.rmtree(build, onerror=_force_remove)
@@ -379,8 +410,11 @@ def prepare(settings, data):
         run_git(["checkout", "--quiet", "--detach", base], cwd=str(build))
         run_git(["remote", "remove", "origin"], cwd=str(build))
         marker.write_text(json.dumps({"base": base}), encoding="utf-8")
+    if json.loads(marker.read_text(encoding="utf-8")).get("reused"):
+        feedback = ["Work from an earlier, interrupted attempt is already in this folder. Review it, complete it "
+                    "if anything is missing, run the tests, then submit."]
     ctx = {"task": task, "signature": signature(task), "base": base, "run": run, "workdir": str(workdir),
-           "repairs": 0, "starts": 0, "seen": [], "feedback": []}
+           "repairs": 0, "starts": 0, "seen": [], "feedback": feedback}
     log(settings, "start", task=task["id"], rev=task["rev"], run=run, base=base)
     return {"ctx": ctx, "title": f"{task['id']} | {task['title']}"[:120],
             "agent": agent(settings, ctx, "build", build, build_brief(settings, ctx))}
@@ -455,8 +489,13 @@ def gate(settings, data):
         clean = scratch / "candidate"
         _reset(clean)
         repo.export(candidate, clean, workdir / "verify.index")
+        spec = settings["regression"] or {}
+        if need and named and spec.get("match"):
+            named = [p for p in named if matches(p, spec["match"])]
+            if not named:
+                findings.append("List at least one regression test file the project's test command can run ("
+                                + ", ".join(spec["match"]) + ").")
         if need and named:
-            spec = settings["regression"]
             code, out = run_command(expand(spec["argv"], named), clean, spec.get("timeout", 600), settings)
             if code != 0:
                 findings.append("The regression test does not pass on your change:\n" + out)
@@ -531,6 +570,9 @@ def verdict(settings, data):
     result = {"task": task["id"], "rev": task["rev"], "status": "verified", "candidate": ctx["candidate"],
               "ref": ctx["ref"], "base": ctx["base"], "repairs": ctx["repairs"], "worker_starts": ctx["starts"],
               "evidence": ctx["evidence"]}
+    for folder in Path(ctx["workdir"]).glob("review-*"):
+        t3_project(settings, "remove", folder)
+    t3_project(settings, "remove", Path(ctx["workdir"]) / "build")
     log(settings, "verified", run=ctx["run"], **result)
     return {"done": result}
 
