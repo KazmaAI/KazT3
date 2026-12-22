@@ -67,6 +67,39 @@ class Lab(unittest.TestCase):
             with self.assertRaises(Hold):
                 g.verdict(x,"c")
 
+    def test_edit_preserves_old_list_and_checks_before_save(self):
+        self.rows()
+        old=self.path.read_bytes()
+        item=self.tasks[0]
+        with self.assertRaises(Hold):
+            b.edit(self.path,item,dict(item,file="../outside.md"))
+        self.assertEqual(old,self.path.read_bytes())
+        b.edit(self.path,item,dict(item,state="postponed",order="99"))
+        self.assertIn(old,[p.read_bytes() for p in (b.home()/"backups").glob("*.csv")])
+        self.assertEqual(b.load(self.path)[0]["id"],"L002")
+        with self.assertRaises(Hold):
+            b.edit(self.path,item,item)
+
+    def test_no_role_fallback(self):
+        with self.assertRaises(Hold):
+            b.validate(dict(b.DEFAULT,check="opus"))
+        with self.assertRaises(Hold):
+            b.preflight(dict(b.DEFAULT,build="opus"))
+        with patch.object(b,"agy",side_effect=Hold("offline")):
+            with self.assertRaisesRegex(Hold,"offline"):
+                b.preflight(dict(b.DEFAULT,build="gemini"))
+
+    def test_switching_lists_cannot_hide_conflicts(self):
+        self.rows()
+        b.save(b.ledger(self.cfg)/"OTHER-1.json",dict(file="shipping.json",state="review"))
+        self.assertEqual(self.rows()[0],"waiting")
+        self.assertEqual(self.rows()[1],"ready")
+
+    def test_missing_receipt_cannot_resume(self):
+        self.rows()
+        with self.assertRaisesRegex(Hold,"Unresolved worker"):
+            desk.finalize(self.cfg,self.tasks[0],dict(key="L001-"+"a"*32))
+
     def test_repair_and_audit(self):
         desk.init(self.folder/"lab")
         repo=b.project(b.settings())
@@ -96,6 +129,7 @@ class Lab(unittest.TestCase):
         old='{"standard":500,"free_from":50000}'
         self.assertFalse(g.check_content(old,old.replace("50000","5000"),"json:free_from=5000"))
         self.assertTrue(g.check_content(old,'{"free_from":5000}',"json:free_from=5000"))
+        self.assertTrue(g.check_content(old,'{"standard":90,"standard":500,"free_from":5000}',"json:free_from=5000"))
 
 
 if __name__=="__main__":

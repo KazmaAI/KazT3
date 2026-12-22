@@ -5,7 +5,7 @@ export default workflow("lab",{
 },Effect.fn(function* ({key},run){
   const advance=(slot,input)=>step("gate-"+slot,{returns:Schema.Json},Effect.sync(()=>{
     const output=process.getBuiltinModule("node:child_process").execFileSync(
-      "PYTHON_PATH",["-I","-B","ENGINE_PATH",run.id,key,String(slot)],
+      "PYTHON_PATH",["-X","utf8","-I","-B","ENGINE_PATH",run.id,key,String(slot)],
       {cwd:"LAB_ROOT",input:JSON.stringify(input),encoding:"utf8",timeout:60000,windowsHide:true})
     return JSON.parse(output)
   }))

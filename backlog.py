@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import shutil
+import subprocess
 
 from checks import Hold, require
 from gate import git
@@ -17,11 +19,44 @@ def home():
     return control_dir().parent/"desk"
 
 WORKERS={
+    "gemini":{"instanceId":"antigravity","model":"gemini-3.8-flash-low"},
+    "opus":{"instanceId":"claudeAgent","model":"claude-opus-5-6"},
+    "astra":{"instanceId":"codex","model":"gpt-6.3-astra","options":[{"id":"reasoningEffort","value":"medium"}]},
     "haiku":{"instanceId":"claudeAgent","model":"claude-haiku-4-5"},
     "luna":{"instanceId":"codex","model":"gpt-6-luna","options":[{"id":"reasoningEffort","value":"low"}]},
     "luna5":{"instanceId":"codex","model":"gpt-5.6-luna","options":[{"id":"reasoningEffort","value":"low"}]},
 }
 DEFAULT={"build":"haiku","check":"luna","audit":"luna5","budget":12}
+LABELS={"haiku":"Haiku 4.5","luna":"Luna 6 Low","luna5":"Luna 5.6 Low",
+        "opus":"Opus 5.6 *","astra":"Astra 6.3 Medium *","gemini":"Gemini Flash Low"}
+
+
+def gemini_home():
+    return control_dir().parent/"gemini"
+
+
+def agy(login=False):
+    """Explicit interactive login or a metadata-only check. No API credentials inherited."""
+    where=gemini_home()
+    where.mkdir(parents=True,exist_ok=True)
+    binary=shutil.which("agy")
+    require(binary,"Install the Antigravity CLI before choosing Gemini")
+    env={k:os.environ[k] for k in ("SystemRoot","WINDIR","SystemDrive","PATHEXT","COMSPEC","PATH","TEMP","TMP")}
+    env.update(USERPROFILE=str(where),HOME=str(where),APPDATA=str(where/"AppData/Roaming"),
+               LOCALAPPDATA=str(where/"AppData/Local"))
+    if login:
+        subprocess.run([binary,"login"],env=env,cwd=where,check=True)
+    probe=subprocess.run([binary,"models"],env=env,cwd=where,capture_output=True,timeout=15)
+    require(probe.returncode==0,"Gemini needs an isolated sign-in. Run kazt3.cmd login-gemini")
+    require(WORKERS["gemini"]["model"].encode() in probe.stdout,"Gemini Flash Low unavailable on this profile")
+
+
+def preflight(config,premium=False):
+    validate(config)
+    names={config[k] for k in ("build","check","audit")}
+    require(premium or not names.intersection({"astra","opus"}),"Premium roles selected. Use --premium explicitly.")
+    if "gemini" in names:
+        agy()
 
 
 def save(path,data):
@@ -60,6 +95,29 @@ def csv_text(rows):
 
 def digest(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
+
+
+def edit(path,previous,values):
+    """Validate the complete replacement before swapping, keeping a private backup."""
+    original=path.read_bytes()
+    tasks=load(path)
+    require(previous in tasks,"The list changed. Refresh and edit again.")
+    require(values["id"]==previous["id"],"Task ID is immutable")
+    tasks[tasks.index(previous)]=values
+    with tempfile.NamedTemporaryFile("w",encoding="utf-8-sig",dir=path.parent,delete=False,newline="") as out:
+        out.write(csv_text(tasks))
+    tmp=Path(out.name)
+    try:
+        load(tmp)
+        require(path.read_bytes()==original,"List changed during editing")
+        backup=home()/"backups"/(hashlib.sha256(original).hexdigest()+".csv")
+        backup.parent.mkdir(parents=True,exist_ok=True)
+        if not backup.exists():
+            with backup.open("xb") as copy:
+                copy.write(original)
+        os.replace(tmp,path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def load(path):
@@ -123,6 +181,16 @@ def rows(config):
     tasks=load(config["list"])
     folder=ledger(config)
     blocked=set()
+    # Reordering or connecting a second CSV must not hide pending work on this file.
+    revisions={t["id"]:t for t in tasks}
+    for record in folder.glob("*.json"):
+        prior=read(record)
+        task_id,rev=record.stem.rsplit("-",1)
+        row=revisions.get(task_id)
+        if row and (int(row["rev"])>int(rev) or row["state"]=="done"):
+            continue
+        if prior["state"] in ("running","review","unresolved"):
+            blocked.add(prior["file"].casefold())
     first=False
     done={t["id"] for t in tasks if t["state"]=="done"}
     result=[]

@@ -98,7 +98,56 @@ def show(cfg):
         print(task["id"],task["title"],"|",state,"|",reason)
 
 
-def dispatch(cfg):
+def refname(t):
+    return "refs/heads/kazt3/"+t["id"]+"-r"+t["rev"]
+
+
+def finalize(cfg,t,info):
+    """Finish a verified receipt even if the dispatcher died after the T3 server exited."""
+    from trial_policy import counts
+    from trial_gate import parse
+    from lab_gate import verdict
+    import re
+    repo=b.project(cfg)
+    key=info["key"]
+    require(re.fullmatch(t["id"]+"-[0-9a-f]{32}",key),"Invalid receipt key")
+    folder=b.home()/"runs"/key
+    require((folder/"result.json").exists(),"Unresolved worker. Check the session before a new revision.")
+    result=b.read(folder/"result.json")
+    grant=b.read(folder/"permit.json")
+    require(result["ok"] and result["children"]==0 and grant["key"]==key
+            and grant["repo"]==str(repo) and grant["list"]==cfg["list"]
+            and info["signature"]==b.signature(t)==b.signature(grant["task"]),"Unconfirmed or stale result")
+    root=Path(result["home"])
+    require((folder/"claimed").read_text()==str(root),"Session mismatch")
+    state=b.read(root/"session.json")
+    oid=result["finish"]
+    base=grant["base"]
+    require(result["run"]==state["run"] and state["key"]==key and state["oid"]==oid
+            and info["base"]==base and state["finish"]=={"finish":oid},"Receipt mismatch")
+    expected=state["expected"]
+    require(counts(root,run=state["run"],expected=expected)==result["usage"],"Worker usage mismatch")
+    suffix="-"+str(result["repairs"])
+    for name in (["check","audit"] if grant["need_audit"] else ["check"]):
+        provider,raw=expected[name+suffix]
+        require(provider==grant["roles"][name]["instanceId"] and verdict(parse(raw),oid)[0]=="PASS",
+                "Review mismatch")
+    require(git(repo,"show","-s","--format=%P",oid)==base and
+            git(repo,"diff","--name-only",base,oid)==t["file"],"Unexpected candidate")
+    content=git(repo,"show",oid+":"+t["file"],raw=True)
+    require(content==state["text"] and not check_content(grant["old"],content,t["expect"]),"Check failed")
+    current(grant)
+    branch=refname(t)
+    prior=git(repo,"for-each-ref","--format=%(objectname)",branch)
+    require(not prior or prior==oid,"Review branch diverged")
+    if not prior:
+        git(repo,"update-ref",branch,oid,"0"*len(base))
+    info.update(state="review",reason="Review "+branch+" before any merge",branch=branch,
+                candidate=oid,repairs=result["repairs"],events=result["events"])
+    b.save(b.receipt(cfg,t),info)
+
+
+def dispatch(cfg,premium=False):
     with exclusive():
         repo=b.project(cfg)
         base=git(repo,"rev-parse","HEAD")
@@ -106,24 +155,34 @@ def dispatch(cfg):
         require(not git(repo,"remote"),"Remove remotes from the lab clone first")
         snapshot={x["id"]:b.signature(x) for x in b.load(cfg["list"]) if x["state"]=="ready"}
         left=cfg["budget"]
+        checked=False
         while True:
             require(not (b.home()/"paused").exists(),"Paused")
             tasks=b.rows(cfg)
             for old,state,reason in tasks:
-                if state in ("running","unresolved","stale"):
+                if state=="running":
+                    finalize(cfg,old,b.read(b.receipt(cfg,old)))
+                    print("Recovered",old["id"],"without dispatch")
+                    break
+                if state in ("unresolved","stale"):
                     raise Hold(old["id"]+" "+reason)
+            if any(state=="running" for _,state,_ in tasks):
+                continue
             selected=next((t for t,state,_ in tasks if state=="ready"),None)
             if not selected:
                 print("BLOCKED" if any(r[1] not in ("postponed","done","draft") for r in tasks) else "Idle")
                 show(cfg)
                 return
             t=selected
+            if not checked:
+                b.preflight(cfg,premium)
+                checked=True
             require(snapshot.get(t["id"])==b.signature(t),"Scope changed. Review the list and start again.")
             clean(repo,base)
             need_audit=t["audit"]=="yes" or t["file"].endswith(".json")
             require(left>=3+int(need_audit),"Not enough worker starts left for "+t["id"])
             path=b.receipt(cfg,t)
-            branch="refs/heads/kazt3/"+t["id"]+"-r"+t["rev"]
+            branch=refname(t)
             require(not git(repo,"for-each-ref","--format=%(refname)",branch),"Branch already exists. Reconcile it.")
             require(git(repo,"ls-tree",base,"--",t["file"]).startswith("100644 blob "),"Missing or unsupported file "+t["file"])
             original=git(repo,"show",base+":"+t["file"],raw=True)
@@ -138,16 +197,8 @@ def dispatch(cfg):
                 params=dict(repo=str(repo),list=cfg["list"],base=base,task=t,old=original,need_audit=need_audit)
                 result=session(cfg,key,left,**params)
                 left-=result["usage"]["used"]
-                current(dict(home=str(b.home()),**params))
-                oid=result["finish"]
-                require(git(repo,"show","-s","--format=%P",oid)==base and
-                        git(repo,"diff","--name-only",base,oid)==t["file"],"Unexpected candidate")
-                require(not check_content(original,git(repo,"show",oid+":"+t["file"],raw=True),t["expect"]),"Check failed")
-                git(repo,"update-ref",branch,oid,"0"*len(base))
-                info.update(state="review",reason="Review "+branch+" before any merge",branch=branch,
-                            candidate=oid,repairs=result["repairs"],events=result["events"])
-                b.save(path,info)
-                print("REVIEW",t["id"],oid,"starts left",left,flush=True)
+                finalize(cfg,t,info)
+                print("REVIEW",t["id"],info["candidate"],"starts left",left,flush=True)
             except Exception as exc:
                 reason=str(exc) if isinstance(exc,Hold) else type(exc).__name__
                 info.update(state="unresolved",reason=reason+". Inspect "+key+" before rescoping.")
@@ -161,7 +212,8 @@ def main():
     initcmd=commands.add_parser("init")
     initcmd.add_argument("folder",type=Path)
     initcmd.add_argument("--source",type=Path)
-    for cmd in ("run","status","pause","resume","gui"):
+    commands.add_parser("run").add_argument("--premium",action="store_true")
+    for cmd in ("status","pause","resume","gui","login-gemini"):
         commands.add_parser(cmd)
     conf=commands.add_parser("use")
     conf.add_argument("--project",type=Path)
@@ -187,7 +239,9 @@ def main():
     elif args.cmd=="status":
         show(cfg)
     elif args.cmd=="run":
-        dispatch(cfg)
+        dispatch(cfg,args.premium)
+    elif args.cmd=="login-gemini":
+        b.agy(login=True)
     elif args.cmd=="pause":
         flag.parent.mkdir(parents=True,exist_ok=True)
         flag.touch()

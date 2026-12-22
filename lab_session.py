@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import json
 import time
+import shutil
 import subprocess as sp
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 
@@ -28,6 +29,19 @@ def session(folder):
         require(s["profile"]==str(home/"profile") and inventory(home/"profile")==s["inventory"],"Profile changed")
         t.configure_providers(True,home,dict(profile=s["inventory"],id=s["key"]),"migration" in s,
                               "Review a small offline lab task and reply in JSON.")
+        if "migration" not in s:
+            ids={s["roles"][k]["instanceId"] for k in ("build","check","audit")}
+            cfg=root/"userdata/settings.json"
+            settings=b.read(cfg)
+            providers=settings["providerInstances"]
+            for k in ("codex","claudeAgent"):
+                providers[k]["enabled"]=k in ids
+            if "antigravity" in ids:
+                b.agy()
+                f.env["HOME"]=f.env["USERPROFILE"]=str(b.gemini_home())
+                providers["antigravity"]=dict(driver="antigravity",enabled=True,
+                                              config=dict(binaryPath=shutil.which("agy")))
+            b.save(cfg,settings)
         worker=root/"worker"
         worker.mkdir()
         f.git("init","-q","-b","main",repo=worker)

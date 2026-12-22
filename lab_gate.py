@@ -15,15 +15,25 @@ from trial_gate import parse
 from trial_policy import counts, inventory
 
 
+def unique_json(text):
+    def unique(pairs):
+        if len(dict(pairs))!=len(pairs):
+            raise ValueError("Duplicate JSON key")
+        return dict(pairs)
+    def invalid(_):
+        raise ValueError("Non-finite number")
+    return json.loads(text,object_pairs_hook=unique,parse_constant=invalid)
+
+
 def check_content(old,new,expect):
     if expect.startswith("json:"):
         key,sep,raw=expect[5:].partition("=")
         require(sep and key,"Use json:key=value")
-        baseline=json.loads(old)
+        baseline=unique_json(old)
         require(isinstance(baseline,dict) and key in baseline,"Check the JSON key")
-        baseline[key]=json.loads(raw)
+        baseline[key]=unique_json(raw)
         try:
-            obj=json.loads(new)
+            obj=unique_json(new)
         except ValueError:
             return "Return valid JSON file content"
         if json.dumps(obj,sort_keys=True)!=json.dumps(baseline,sort_keys=True):
