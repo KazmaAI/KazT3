@@ -50,6 +50,9 @@ def simulate(op,run,raw):
     tg.git(tg.worker,"worktree","add","-b",raw["branch"],str(work),raw["baseRef"])
     if op=="build":
         (work/"maths.py").write_text(tg.source)
+        if json.loads((tg.root/"permit.json").read_text()).get("interruptWriter"):
+            import time
+            time.sleep(2)
         reply=dict(submit="maths.py",base=raw["baseRef"],run=run)
     else:
         reply=dict(verdict="PASS",commit=tg.git(work,"rev-parse","HEAD"),findings=[])

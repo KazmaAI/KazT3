@@ -43,7 +43,7 @@ export default workflow("trial", {
       runtimeMode:launch.builder.instanceId==="codex"?"auto":"auto-accept-edits", interactionMode:"default",
       brief:'Disposable math fixture. Read and edit only maths.py here. Change the minus sign in add(a,b) to a plus. No shell, Git, tests, delegation or network. The gate will commit and test your submitted file. Reply only with this exact JSON after the edit '+JSON.stringify(launch.submission)+' or {"hold":"reason"} if blocked.'
     })
-    if (build.outcome!=="done") return yield* stop("build-unresolved-preserve-edits")
+    if (launch.interruptWriter || build.outcome!=="done") return yield* stop("build-unresolved-preserve-edits")
     frozen=yield* gate("freeze",build.value)
   }
   const review=yield* agent.try("check", {

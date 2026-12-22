@@ -5,6 +5,8 @@ import struct
 import json
 import os
 import shutil
+import sqlite3
+from contextlib import closing
 import subprocess as sp
 import sys
 import time
@@ -27,8 +29,10 @@ sys.path.insert(0,str(src))
 defect=sys.argv[1:]==["--defect"]
 review=defect or (len(sys.argv)==4 and sys.argv[1]=="--review")
 experiment=sys.argv[1][2:] if len(sys.argv)==2 and sys.argv[1].startswith("--") else ""
-live=review or experiment in ("pair","reverse","reverse-both","reverse-prepare","pair-freeze","reverse-freeze")
+live=review or experiment in ("pair","reverse","reverse-both","reverse-prepare","pair-freeze","reverse-freeze",
+                             "pair-dirty","reverse-dirty")
 selection,_,crash=experiment.partition("-")
+single=review or crash=="dirty"
 if review:
     selection="pair"
 if not live and len(sys.argv)!=1:
@@ -49,7 +53,7 @@ import phase0 as f
 
 root=f.root
 check=f.check
-report={"live":live,"limit":(2 if review else 4) if live else 0,"runs":[]}
+report={"live":live,"limit":(2 if single else 4) if live else 0,"runs":[]}
 
 
 def guard():
@@ -126,6 +130,58 @@ def configure(base,interrupt=""):
     (root/"workflows/trial.ts").write_text(code)
 
 
+def restart_gate(job,rid):
+    """Admit only a stopped server at a gate checkpoint. No native replay of unsubmitted edits."""
+    require(f.server.poll() is not None and job.active()==1,"unresolved-children")
+    with closing(sqlite3.connect((root/"userdata/statev2.sqlite").as_uri()+"?mode=ro",uri=True)) as db:
+        rows=db.execute("SELECT name,status FROM workflow_steps WHERE run_id=?",(rid,)).fetchall()
+        require(("build","completed") in rows and
+                [k for k,v in rows if v=="running"] in (["freeze"],["prepare"]),"unresolved-writer")
+    require(json.loads((root/"candidate.json").read_text())["run"]==rid,"wrong-candidate")
+    f.start()
+
+
+def interrupt_writer(job,rid,base):
+    # The dirty-only workflow stops before freeze even if this observer misses the edit.
+    from trial_gate import source
+    deadline=time.monotonic()+105
+    while time.monotonic()<deadline:
+        paths=list((root/"worktrees/worker").glob("*/maths.py")) if live else [root/"build/maths.py"]
+        try:
+            raw=paths[0].read_bytes() if len(paths)==1 else b""
+        except OSError:
+            raw=b""
+        if raw.replace(b"\r\n",b"\n")==source.encode():
+            break
+        time.sleep(.025)
+    else:
+        raise Hold("edit-not-observed")
+    f.kill()
+    for _ in range(100):
+        if job.active()==1:
+            break
+        time.sleep(.1)
+    try:
+        restart_gate(job,rid)
+    except Hold as exc:
+        if str(exc)!="unresolved-writer":
+            raise
+    else:
+        raise Hold("unexpected-restart")
+    with closing(sqlite3.connect((root/"userdata/statev2.sqlite").as_uri()+"?mode=ro",uri=True)) as db:
+        steps=db.execute("SELECT name,status FROM workflow_steps WHERE run_id=? ORDER BY rowid",(rid,)).fetchall()
+    report["runs"].append(dict(id=rid,status="interrupted",steps=steps))
+    require(steps==[("reserve","completed"),("build","running")],"missed-interruption")
+    path=paths[0]
+    require(path.read_bytes()==raw and f.git("rev-parse","HEAD",repo=path.parent)==base
+            and f.git("status","--porcelain","-uall","--ignored",repo=path.parent)=="M maths.py"
+            and not f.git("diff","--cached","--name-only",repo=path.parent),"lost-edit")
+    require(not any((root/name).exists() for name in ("submission.json","candidate.json","review.json"))
+            and f.git("rev-parse","HEAD")==base,"unexpected-effect")
+    report["preserved"]=dict(hold="unresolved-writer",sha256=hashlib.sha256(raw).hexdigest(),base=base)
+    return dict(status="interrupted")
+
+
 def interrupt_gate(job, rid, steps, op):
     check((root/("block."+op+".ready")).read_text()==rid,"foreign crash marker")
     check(steps[-1]["name"]==op and steps[-1]["status"]=="running","wrong crash point")
@@ -144,13 +200,15 @@ def interrupt_gate(job, rid, steps, op):
     report.setdefault("interruptions",{})[op]=snapshot
     check(not snapshot["remainingChildren"] and db_counts()==snapshot["usage"],"unresolved children or usage")
     (root/("block."+op)).unlink()
-    f.start()
+    restart_gate(job,rid)
 
 
 def launch(mode,base,job=None,interrupt=""):
     row=f.cli("start","trial","--key",mode+"/1","--input",json.dumps(dict(mode=mode,base=base)))["run"]
     rid=row["runId"]
     print("Started",mode,rid,flush=True)
+    if interrupt=="dirty":
+        return interrupt_writer(job,rid,base)
     last=None
     deadline=time.monotonic()+(30 if mode=="refusal" else 400)
     while time.monotonic()<deadline:
@@ -188,7 +246,7 @@ def main():
     job=guard()
     try:
         base=f.setup()
-        configure(base,crash)
+        configure(base,"" if single else crash)
         f.start()
         result=launch("refusal",base)
         check(result["status"]=="completed" and result["result"]==dict(fallback="synthetic",repairs=0),
@@ -201,6 +259,8 @@ def main():
             check(not any(db_counts().values()), "unexpected project activity")
             builder,checker=pairings[selection]
             policy=dict(base=base,builder=builder,checker=checker)
+            if crash=="dirty":
+                policy["interruptWriter"]=True
             report["selection"]=grant["mode"]
             require(inventory(directory/"profile")==grant["profile"],"profile-drift")
             policy["profile"]=grant["profile"]
@@ -223,7 +283,9 @@ def main():
                 report["supervisedSourceSha256"]=hashlib.sha256(data).hexdigest()
             (root/"permit.json").write_text(json.dumps(policy))
             result=launch("review" if review else "pair",base,job,crash)
-            if defect:
+            if crash=="dirty":
+                check(result["status"]=="interrupted" and report["preserved"],"dirty hold not verified")
+            elif defect:
                 check(result["status"]=="stopped" and result["detail"]=="review-fix","defect missed or inconclusive")
                 found=json.loads((root/"review.json").read_text())
                 check(found["verdict"]=="FIX" and found["commit"]==policy["handoff"]
@@ -268,7 +330,7 @@ def main():
                 (root/"trial.json").write_text(json.dumps(report,indent=2))
                 print(report,flush=True)
     check(report["remainingChildren"]==0,"worker termination unconfirmed")
-    check(report["counts"]["used"]==((1 if review else 2) if live else 0),"unreconciled usage")
+    check(report["counts"]["used"]==((1 if single else 2) if live else 0),"unreconciled usage")
     check(report["unchanged"],"P5 changed")
 
 

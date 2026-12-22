@@ -64,9 +64,16 @@ def simulate(base,job,op):
     synthetic.init(root/"synthetic")
     for name in (".codex",".claude"):
         (root/"profile"/name).mkdir()
-    (root/"permit.json").write_text(json.dumps(synthetic.policy(base,root/"profile")))
+    policy=synthetic.policy(base,root/"profile")
+    if op=="dirty":
+        policy["interruptWriter"]=True
+    (root/"permit.json").write_text(json.dumps(policy))
     f.start()
     row=t.launch("pair",base,job,op)
+    if op=="dirty":
+        check(row["status"]=="interrupted" and t.report["preserved"]["hold"]=="unresolved-writer"
+              and not any(t.db_counts().values()),"unsafe dirty recovery")
+        return
     check(row["status"]=="waiting" and row["detail"]=="decision","no question")
     check(f.git("rev-parse","HEAD")==base and not any(t.db_counts().values()),"unexpected effect")
     print(row["runId"],t.report["interruptions"],t.report["attempts"])
@@ -79,7 +86,7 @@ if __name__=="__main__":
     initial=f.snapshot()
     try:
         base=f.setup()
-        t.configure(base,op)
+        t.configure(base,"" if op=="dirty" else op)
         negatives(base)
         simulate(base,job,op)
     finally:
