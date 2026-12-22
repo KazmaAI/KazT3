@@ -13,3 +13,8 @@ The target is one owner action, **Run until blocked**, on a separate clone using
 | 7 | Local settings and queue window plus CLI. Select workers, project and list, migrate, pause, resume and inspect outcomes. | All settings persist separately from project files. Unsupported providers cannot silently substitute another model. |
 
 Use isolated subscription profiles and low-cost models for this run. Limit starts, count native retries from T3 evidence and stop on missing or unexpected usage. No automatic paid fallback. Keep untrusted list content separate from instructions. Never run a shell command from an imported list. No push, merge, publishing or deployment. Document actual results, limitations and the next decision here or in linked evidence.
+
+
+## Delivery
+
+[Measured results and outstanding limits](evidence/LAB.md) cover the separate Pocket Cart clone, all six live turns, the review branches, the blocked task and the recovery policy. The [desktop and CLI guide](README.md) and [list migration instructions](MIGRATE.md) describe the delivered scope.

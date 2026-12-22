@@ -1,0 +1,90 @@
+[
+  {
+    "ok": true,
+    "run": "174fdc0457c790c2d5bf2ab6d02f5ff9",
+    "events": [
+      {
+        "name": "migrate-0",
+        "model": "gpt-6-luna",
+        "thread": "workflow:f04d1adb4fb78bfc41a3b7f406409ce9bfebee576fde20dced20332c47ed6f5b"
+      }
+    ],
+    "repairs": 0,
+    "finish": "draft",
+    "children": 0,
+    "usage": {
+      "attempts": 1,
+      "turns": 1,
+      "auxiliary": 0,
+      "used": 1
+    }
+  },
+  {
+    "ok": true,
+    "run": "736cae30b6cf744d379756f650ee65d7",
+    "events": [
+      {
+        "name": "build-0",
+        "model": "claude-haiku-4-5",
+        "thread": "workflow:d622a341d01c4bc022ce81727a03686080249721511155a456cf426be9968a2a"
+      },
+      {
+        "name": "check-0",
+        "model": "gpt-6-luna",
+        "thread": "workflow:32a378d117fd6788c3117816670cd3c7cd9bbbcb1a43f57aa5b5ae9ee8b65311"
+      },
+      {
+        "name": "audit-0",
+        "model": "gpt-5.6-luna",
+        "thread": "workflow:74918838f2fa8d9fd087e68b38e65bcddbd8ec56b83a9ad30ea7f7151eeec9c1"
+      }
+    ],
+    "repairs": 0,
+    "finish": "9fffd274f38be3290ae7de30984ab52d41d4515f",
+    "children": 0,
+    "usage": {
+      "attempts": 3,
+      "turns": 3,
+      "auxiliary": 0,
+      "used": 3
+    }
+  },
+  {
+    "ok": false,
+    "run": "1ce0b3c24dfd2f01f4a251bc069ce9bc",
+    "events": [],
+    "repairs": 0,
+    "children": 0,
+    "usage": {
+      "attempts": 0,
+      "turns": 0,
+      "auxiliary": 0,
+      "used": 0
+    }
+  },
+  {
+    "ok": true,
+    "run": "d26f6ca4c5c05c8542a8a019b3ba50a4",
+    "events": [
+      {
+        "name": "build-0",
+        "model": "claude-haiku-4-5",
+        "thread": "workflow:cc1f22f7bfb93c51c4dad5540b32f11c0450035d9090e11b8506353d841b4621"
+      },
+      {
+        "name": "check-0",
+        "model": "gpt-6-luna",
+        "thread": "workflow:13d7d6e1d79da30038cee744ae29f713ebd7e5d10b33f46dca09550d2a1e56aa"
+      }
+    ],
+    "repairs": 0,
+    "finish": "1fd1dda2d0268c89b09c8d4fb0e7db172111b67b",
+    "children": 0,
+    "usage": {
+      "attempts": 2,
+      "turns": 2,
+      "auxiliary": 0,
+      "used": 2
+    }
+  }
+]

@@ -1,0 +1,4 @@
+id,title,kind,order,rev,state,file,criteria,expect,depends,audit,value,impact,effort
+T001,Correct the free shipping rule,fix,10,1,draft,shipping.json,Set the threshold to 5000 cents and keep other settings unchanged,json:free_from=5000,,yes,High,Stops incorrect shipping fees,XS
+T002,Finish the guide,finish,20,1,draft,guide.md,Replace the TODO with a sentence explaining the total,including shipping,,no,Medium,Clarifies the displayed units,XS
+T003,Describe gift wrapping,new,10,1,draft,notes.txt,Explain gift wrapping once pricing is approved,Gift wrapping,T001 T002,no,Low,Helps customers decide,S

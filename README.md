@@ -1,6 +1,38 @@
 # KazT3
 
-Run approved Kazma maintenance tasks in T3 until work genuinely needs the owner. One workflow per task, a Git and test gate, and short Markdown role instructions. The Coordinator helps the owner plan. Routine routing should require no AI coordinator.
+Run a small CSV backlog in a private Git clone with fresh T3 worker threads. The local dispatcher selects work and waits for each native workflow. No AI coordinator is needed. [Roadmap](ROADMAP.md) · [Migration guide](MIGRATE.md) · [Template](templates/tasks.csv) · [Results](evidence/LAB.md).
+
+## Open the desktop window
+
+```powershell
+cd G:\GitHubRepos\KazT3
+.\kazt3.cmd gui
+```
+
+Select **New clone** to copy a trusted local Git project into a new directory or **Browse** to select an existing KazT3 lab clone. **Migrate…** imports an old list as a separate draft CSV. Double-click a row to edit it, postpone work or change order. Save settings before running. Pause and Resume control the dispatcher. The application never pushes, merges or deploys.
+
+The lab is connected to the separate Pocket Cart clone. To inspect it without starting workers use `.\kazt3.cmd status`. The example owner decision is intentionally open. To repeat the demo from a clean base use a new folder.
+
+```powershell
+.\kazt3.cmd init G:\Scratch\FreshLab
+.\kazt3.cmd use --build haiku --check luna --audit luna5 --budget 12
+.\kazt3.cmd status
+.\kazt3.cmd run
+```
+
+Run starts live workers. The budget applies per invocation. The runner reserves headroom for a native retry at each role and checks observed turns and auxiliary generation. It cannot impose an external billing limit. Reopening an unresolved assignment with a bumped revision is a new authorization. Check for old workers and completed work first.
+
+## Requirements and worker choices
+
+- Windows, Git, Python 3.14 with Tk, T3 Code Beta 0.1.17 with its pinned retry module, Sonar CLI and the dedicated Claude and Codex subscription profiles from Phase 0. No automatic credentials import. A fresh machine needs its own setup.
+- The lab defaults to Claude Haiku 4.5 BUILD, Codex GPT-6 Luna Low CHECK and GPT-5.6 Luna Low AUDIT. Reviews have independent threads and cannot use the builder's provider. JSON changes always require AUDIT. For Astra and Opus 5.6 select the models explicitly and confirm premium usage in the window or pass `--premium` to run.
+- Gemini Flash Low uses T3's Antigravity driver and a separate home. The command `.\kazt3.cmd login-gemini` is interactive. The CLI checks for the exact model before live work. This connection is unverified pending sign-in. The tested defaults remain selected.
+- There is one active dispatcher per Windows account. Status and settings live under LocalAppData in KazT3/desk. The selected list is the source of task intent. Each project keeps private per-revision receipts locally. Review-only branches appear under kazt3/. Run `git diff main kazt3/L001-r2` inside the current example clone to see the shipping fix.
+- The supported scope is a single small Markdown, TXT or JSON file. The host verifies the candidate through a declarative check, then creates a local review branch only after all required verdicts match. It never executes code supplied by the list. Do not connect secrets or a production project.
+
+## Earlier experiments
+
+The following Phase 0 commands operate on the original arithmetic fixture. Its roles and grant format are independent of the desk.
 
 **Automatic handoff passed in both directions on disposable fixtures.** See [live defect and recovery results](evidence/LIVE-PAIR-02.md) and [offline controls](evidence/PHASE-0A.md). No workflow is installed in the normal T3 home.
 
@@ -11,7 +43,7 @@ Run approved Kazma maintenance tasks in T3 until work genuinely needs the owner.
 
 Keep this repository private. KazLoop stays parked. No runtime dependency, automatic import or shared execution state.
 
-## Select a worker pair
+## Select a Phase 0 worker pair
 
 From PowerShell in this folder, run `.\roles.cmd menu` to choose the pair. All settings commands run locally without calling a provider.
 

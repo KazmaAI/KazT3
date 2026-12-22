@@ -36,9 +36,7 @@ Keep custom code to a workflow, a gate and eventually a backlog parser. Use Mark
 
 ## Milestones
 
-**Next up is Stage 1.** The owner deferred abandoned-session reconciliation until the basic workflow has handled real work. Keep refusing to reopen unsubmitted edits. No additional live fixture rounds are planned.
-
-Start with a single approved fix. K024 is a candidate if the current main branch and K009 leave a genuine guide spelling issue. Reconcile the joined PR first and respect the product pause. Limit the first run to one outstanding page plus its required change note. Replace the hard-coded arithmetic submission and checks with the pinned task, allowed files and trusted documentation checks. Use the saved worker pair, separate threads, and a fresh independent verdict on the exact candidate. Stop at the owner decision. If the issue is already fixed, skip it.
+**Current scope** follows the [lab roadmap](ROADMAP.md). The owner replaced the proposed product pilot with a separate light clone and a fake CSV list. The milestones below record the original longer-term plan. No production pilot has been authorized.
 
 | Stage | Exit criterion |
 |---|---|
