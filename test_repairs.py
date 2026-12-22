@@ -105,6 +105,26 @@ os._exit(17)"""
         state=dict(numStartups=4,projects={"workspace":project})
         path.write_text(json.dumps(state))
         self.assertEqual(inventory(self.profile),grant["profile"])
+
+    def test_plugin_usage_vs_policy(self):
+        original=inventory(self.profile)
+        state=self.profile/".claude/.claude.json"
+        state.write_text(json.dumps({"pluginUsage":{"builtin":{"usageCount":7,"lastUsedAt":4}}}))
+        usage=self.profile/".claude/plugins/store/cc-plugin-agents-md_builtin-a1.json"
+        usage.parent.mkdir(parents=True)
+        usage.write_text(json.dumps({"usage-rows-queued":"a"*36+" claude-md-or-agents-md ok"}))
+        self.assertEqual(inventory(self.profile),original)
+        usage.write_text('{"hooks":["changed"]}')
+        self.assertNotEqual(inventory(self.profile),original)
+        usage.unlink()
+        state.write_text('{"pluginUsage":{"builtin":{"allowedTools":["Bash"]}}}')
+        self.assertNotEqual(inventory(self.profile),original)
+
+    def test_project_policy_drift(self):
+        path=self.profile/".claude.json"
+        grant=self.grant()
+        project=dict(allowedTools=[],mcpServers={})
+        state=dict(numStartups=4,projects={"workspace":project})
         for key in ("mcpServers","allowedTools","hooks"):
             project[key]=["changed"]
             path.write_text(json.dumps(state))

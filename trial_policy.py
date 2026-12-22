@@ -26,8 +26,13 @@ def claude_settings(path):
         state = json.loads(path.read_text(encoding="utf-8-sig"))
         def controls(obj):
             require(isinstance(obj,dict), "profile-format")
+            def counters(key, value):
+                return (key=="pluginUsage" and isinstance(value,dict)
+                        and all(isinstance(row,dict) and set(row)<={"lastUsedAt","lastUsedNumStartups","usageCount"}
+                                and all(isinstance(v,(int,str)) for v in row.values())
+                                for row in value.values()))
             return {k:v for k,v in obj.items()
-                    if v not in (None, {}, [], "") and re.search(
+                    if not counters(k,v) and v not in (None, {}, [], "") and re.search(
                         "mcp|tool|hook|permission|trust|allowed|denied|agent|plugin|model|setting|env|policy|command|instruction|sandbox",
                         k,re.I)}
         settings=controls(state)
@@ -56,6 +61,14 @@ def inventory(home):
                 "claude.md",".claude.json",".mcp.json","mcp.json","managed-settings.json"
             } or {"hooks","skills","plugins","agents","rules","commands"} & set(rel.as_posix().lower().split("/"))):
             data = claude_settings(item) if item.name.lower()==".claude.json" else item.read_bytes()
+            if re.fullmatch(r"\.claude/plugins/store/cc-plugin-agents-md_builtin-[0-9a-f]+\.json",rel.as_posix()):
+                try:
+                    row=json.loads(data)
+                    if (isinstance(row,dict) and set(row)=={"usage-rows-queued"} and
+                        re.fullmatch(r"[0-9a-f-]{36} claude-md-or-agents-md ok",str(row["usage-rows-queued"]))):
+                        continue
+                except ValueError:
+                    pass  # Hash unrecognized files in full.
             if data or item.name.lower()!=".claude.json":
                 digest.update(rel.as_posix().encode()+b"\0"+hashlib.sha256(data).digest())
     return digest.hexdigest()
