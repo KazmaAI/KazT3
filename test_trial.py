@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 import sys
-import time
+import os
 import shutil
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -46,7 +46,7 @@ def negatives(base):
     f.git("branch","-D","fixture/build",repo=root/"worker")
 
 
-def simulate(base):
+def simulate(base,job,op):
     # Inject only in this disposable copy. Providers stay disabled throughout.
     workflow=root/"workflows/trial.ts"
     code=workflow.read_text()
@@ -59,52 +59,30 @@ def simulate(base):
   })
 """
     code=code.replace("  let frozen",mock+"  let frozen")
-    code=code.replace('Effect.sync(() => {','Effect.gen(function* () {').replace(
-        'return JSON.parse(data)','if(op==="prepare" && JSON.parse(data).value && process.getBuiltinModule("node:fs").existsSync("BARRIER")) yield* Effect.sleep("30 seconds"); return JSON.parse(data)')
-    workflow.write_text(code.replace("BARRIER",(root/"block").as_posix()).replace("/trial_gate.py","/test_support.py"))
+    workflow.write_text(code.replace("/trial_gate.py","/test_support.py"))
     shutil.copyfile(Path(__file__).with_name("test_support.py"),root/"test_support.py")
     synthetic.init(root/"synthetic")
     for name in (".codex",".claude"):
         (root/"profile"/name).mkdir()
     (root/"permit.json").write_text(json.dumps(synthetic.policy(base,root/"profile")))
-    (root/"block").touch()
     f.start()
-    rid=f.cli("start","trial","--key","offline/1","--input",json.dumps(dict(mode="pair",base=base)))["run"]["runId"]
-    ref=root/"integration/.git/refs/phase0/prepared/trial"
-    for _ in range(180):
-        if ref.exists():
-            break
-        time.sleep(.1)
-    before=f.cli("show",rid)
-    check(ref.exists() and before["steps"][-1]["name"]=="prepare" and before["steps"][-1]["status"]=="running",
-          str([(s["name"],s["status"]) for s in before["steps"]]))
-    original=ref.read_text().strip()
-    f.kill()
-    (root/"block").unlink()
-    f.start()
-    for _ in range(25):
-        after=f.cli("show",rid)
-        if after["run"]["detail"]=="decision":
-            break
-        time.sleep(.25)
-    check(after["run"]["status"]=="waiting" and after["run"]["detail"]=="decision","no question")
-    check(ref.read_text().strip()==original and f.git("rev-parse","HEAD")==base,"moved")
-    attempts={s["name"]:s["attempts"] for s in after["steps"]}
-    check(attempts["build"]==attempts["check"]==1 and attempts["prepare"]==2,"repeated worker")
-    check(not any(t.db_counts().values()),"unexpected provider")
-    print(rid,original,attempts)
-    f.cli("cancel",rid)
+    row=t.launch("pair",base,job,op)
+    check(row["status"]=="waiting" and row["detail"]=="decision","no question")
+    check(f.git("rev-parse","HEAD")==base and not any(t.db_counts().values()),"unexpected effect")
+    print(row["runId"],t.report["interruption"])
+    f.cli("cancel",row["runId"])
 
 
 if __name__=="__main__":
-    t.guard()
+    job=t.guard()
+    op=os.environ.get("KAZT3_OFFLINE_BARRIER","prepare")
     initial=f.snapshot()
     try:
         base=f.setup()
-        t.configure(base)
+        t.configure(base,op)
         negatives(base)
-        simulate(base)
+        simulate(base,job,op)
     finally:
         f.kill()
     check(initial==f.snapshot(),"P5 changed")
-    print("PASS offline submissions and interrupted prepare. Zero workers.")
+    print("PASS offline submissions and interrupted",op,". Zero workers.")

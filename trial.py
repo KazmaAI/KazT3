@@ -25,9 +25,11 @@ src=Path(__file__).resolve().parent
 sys.path.insert(0,str(src))
 defect=sys.argv[1:]==["--defect"]
 review=defect or (len(sys.argv)==4 and sys.argv[1]=="--review")
-reverse=sys.argv[1:]==["--reverse"]
-live=review or reverse or sys.argv[1:]==["--pair"]
-selection="reverse" if reverse else "pair"
+experiment=sys.argv[1][2:] if len(sys.argv)==2 and sys.argv[1].startswith("--") else ""
+live=review or experiment in ("pair","reverse","reverse-prepare","pair-freeze","reverse-freeze")
+selection,_,crash=experiment.partition("-")
+if review:
+    selection="pair"
 if not live and len(sys.argv)!=1:
     raise SystemExit("Unsupported arguments")
 from checks import Hold, Job, require
@@ -38,7 +40,7 @@ if live:
         rev=sp.check_output(["git","rev-parse","HEAD"],cwd=src,text=True).strip()
         require(not sp.check_output(["git","status","--porcelain","-uall"],cwd=src),"dirty-runner")
         directory=control_dir()
-        grant=claim(directory,"defect" if defect else "review" if review else selection,rev)
+        grant=claim(directory,"defect" if defect else "review" if review else experiment,rev)
     except Hold as exc:
         raise SystemExit("HOLD: "+str(exc)) from None
 
@@ -69,7 +71,7 @@ def db_counts():
     return counts(root)
 
 
-def configure(base):
+def configure(base,interrupt=""):
     config=root/"userdata/settings.json"
     settings=json.loads(config.read_text())
     settings.update(continueThreadsAfterServerUpdate=False,autoResumeLimitedThreads=False,
@@ -109,10 +111,35 @@ def configure(base):
     shutil.copyfile(src/"trial_gate.py",root/"trial_gate.py")
     code=(src/"trial.ts").read_text().replace("PYTHON_PATH",Path(sys.executable).as_posix()).replace(
         "TRIAL_PATH",(root/"trial_gate.py").as_posix()).replace("WORKER_PATH",str(root/"worker").replace("\\","\\\\"))
+    if interrupt:
+        check(interrupt in ("freeze","prepare"),"unknown barrier")
+        (root/"block").touch(exist_ok=False)
+        code=code.replace("CRASH_OP",interrupt).replace("BARRIER_PATH",(root/"block").as_posix())
     (root/"workflows/trial.ts").write_text(code)
 
 
-def launch(mode,base):
+def interrupt_gate(job, rid, steps, op):
+    check((root/"block.ready").read_text()==rid,"foreign crash marker")
+    check(steps[-1]["name"]==op and steps[-1]["status"]=="running","wrong crash point")
+    candidate=json.loads((root/"candidate.json").read_text())
+    check(candidate["run"]==rid,"wrong candidate")
+    snapshot=dict(step=op,candidate=candidate["commit"],usage=db_counts())
+    if op=="prepare":
+        snapshot["merge"]=f.git("rev-parse","refs/phase0/prepared/trial")
+    check(snapshot["usage"]["used"]==((1 if op=="freeze" else 2) if live else 0),"unexpected start")
+    f.kill()
+    for _ in range(100):
+        if job.active()==1:
+            break
+        time.sleep(.1)
+    snapshot["remainingChildren"]=job.active()-1
+    report["interruption"]=snapshot
+    check(not snapshot["remainingChildren"] and db_counts()==snapshot["usage"],"unresolved children or usage")
+    (root/"block").unlink()
+    f.start()
+
+
+def launch(mode,base,job=None,interrupt=""):
     row=f.cli("start","trial","--key",mode+"/1","--input",json.dumps(dict(mode=mode,base=base)))["run"]
     rid=row["runId"]
     print("Started",mode,rid,flush=True)
@@ -122,12 +149,24 @@ def launch(mode,base):
         data=f.cli("show",rid)
         row=data["run"]
         status=row["status"]
+        if interrupt and (root/"block").exists() and (root/"block.ready").exists():
+            interrupt_gate(job,rid,f.cli("show",rid)["steps"],interrupt)
+            continue
         summary=(status,[(s["name"],s["status"]) for s in data["steps"]])
         if summary!=last:
             print(summary,display_counts(root),flush=True)
             last=summary
         if status in ("stopped","completed","failed","paused") or (status=="waiting" and row["detail"]=="decision"):
             report["runs"].append(dict(id=rid,status=status,steps=summary[1],updatedAt=row["updatedAt"]))
+            if interrupt and status=="waiting":
+                snap=report["interruption"]
+                tries={s["name"]:s["attempts"] for s in data["steps"]}
+                check(all(tries[k]==1+int(k==interrupt) for k in ("reserve","build","check","prepare","freeze")),
+                      "unexpected replay")
+                check(snap["candidate"]==json.loads((root/"candidate.json").read_text())["commit"],"new candidate")
+                if interrupt=="prepare":
+                    check(snap["merge"]==f.git("rev-parse","refs/phase0/prepared/trial"),"new merge")
+                snap["attempts"]=tries
             return row
         time.sleep(1)
     raise TimeoutError("fixture deadline")
@@ -138,7 +177,7 @@ def main():
     job=guard()
     try:
         base=f.setup()
-        configure(base)
+        configure(base,crash)
         f.start()
         result=launch("refusal",base)
         check(result["status"]=="completed" and result["result"]==dict(fallback="synthetic",repairs=0),
@@ -172,7 +211,7 @@ def main():
                 policy["handoff"]=f.git("rev-parse","HEAD",repo=copy)
                 report["supervisedSourceSha256"]=hashlib.sha256(data).hexdigest()
             (root/"permit.json").write_text(json.dumps(policy))
-            result=launch("review" if review else "pair",base)
+            result=launch("review" if review else "pair",base,job,crash)
             if defect:
                 check(result["status"]=="stopped" and result["detail"]=="review-fix","defect missed or inconclusive")
                 found=json.loads((root/"review.json").read_text())

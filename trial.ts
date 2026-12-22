@@ -4,11 +4,20 @@ export default workflow("trial", {
   version: 2, resumeAfter: [], payload: Schema.Struct({mode: Schema.String, base: Schema.String})
 }, Effect.fn(function* ({mode, base}, run) {
   const gate = (op, value=null) => Effect.gen(function* () {
-    const result = yield* step(op, {returns:Schema.Json}, Effect.sync(() => {
+    const result = yield* step(op, {returns:Schema.Json}, Effect.gen(function* () {
       const data = process.getBuiltinModule("node:child_process").execFileSync(
         "PYTHON_PATH", ["-I", "-B", "TRIAL_PATH", op, run.id],
         {input:JSON.stringify(value), encoding:"utf8", windowsHide:true, timeout:90000})
-      return JSON.parse(data)
+      const reply=JSON.parse(data)
+      if (op==="CRASH_OP" && reply.value) {
+        const fs=process.getBuiltinModule("node:fs")
+        if (fs.existsSync("BARRIER_PATH")) {
+          fs.writeFileSync("BARRIER_PATH.ready",run.id,{flag:"wx"})
+          yield* Effect.sleep("60 seconds")
+          throw new Error("server interruption missed")
+        }
+      }
+      return reply
     }))
     if (result.hold) return yield* stop(result.hold)
     return result.value
