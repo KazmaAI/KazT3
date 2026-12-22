@@ -1,5 +1,7 @@
 # Historical evidence
 
+- [Opus 5.6 follow-up audit](OPUS-04.md) and [repair verification](../evidence/OPUS-04-RECHECK.md) cover the offline changes after the first full sweep.
+
 - [Opus 5.6 full audit of the Phase 0B1 checkpoint](OPUS-03.md) and [Codex offline recheck](../evidence/OPUS-03-RECHECK.md) hold further live confirmation.
 
 - [Opus independent architecture assessment](OPUS-01.md) recommended T3 with a small gate.

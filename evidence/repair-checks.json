@@ -1,0 +1,252 @@
+{
+  "auditTarget": {
+    "revision": "35371979d3e28fbf883bed9ec03542d3b5934bc3",
+    "files": {
+      "checks.py": "c5614e34a20eed6476f0458e4215595d9fcbeab99dbde8e9351b622eefb750cc",
+      "fixture.py": "ef2038e8522ae5c512a82dc1a9d32c7bad7bc6f92c13f0ad51924ca7b3b8636d",
+      "gate.py": "28e36e28c73ba4c70235daa2f364a94c18959940b5f0033af95d5fd8b26158b8",
+      "phase0.py": "26518c29ead4e60fbd9c788ac105292535d3ed47f6a167d157cd3dec79b734db",
+      "phase0.ts": "688a08579065a971d4e52841ace376d071b5d4533cab4a435f821fbc18b33717",
+      "test_repairs.py": "ff49a02f8209dd141eec0e9f8cbfed71d07edc26e662e65caf2c4052ab501b6d",
+      "test_support.py": "92c6be56ff71286e03b945a93d38e84e7f16f5213d146af8ca9a739a5d33cd07",
+      "test_trial.py": "1c183587bb9aa63ce1de1949aae77a65d9c98fb58bb02cfab20e223877812823",
+      "trial.py": "7888f79e56fe069f99545918db35c9a67d06239601e9791b9f8122819a47156b",
+      "trial.ts": "b21610acd6980c5b7e74674c6f9db9e17a24fb88fd9d7b3c9afcb313ef8ceea2",
+      "trial_gate.py": "4d8ca722521c78b94b11472b9800b177f8d4fca17d54ed87bf86650883de957d",
+      "trial_policy.py": "5ced8870456ef1f43364ff717ae1beeb9b61f38f71cbe22b85f8c50228875a4f"
+    },
+    "suites": {
+      "3.14.10": {
+        "replication": {
+          "phase0": "x2gclkfl",
+          "trial": "jphx__ui",
+          "test_trial": "sv3ai19d"
+        },
+        "repairTestsSeconds": 34.47,
+        "phase0Runs": 20,
+        "replays": {
+          "crash1": [
+            "pause",
+            "add correctly",
+            "already-integrated"
+          ],
+          "crash2": [
+            "run",
+            "changed",
+            "already-integrated"
+          ]
+        },
+        "stepAttempts": {
+          "reserve": 1,
+          "build": 1,
+          "freeze": 1,
+          "check": 1,
+          "prepare": 2,
+          "decision": 1
+        },
+        "usage": {
+          "phase0": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          },
+          "trial": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          },
+          "test_trial": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          }
+        },
+        "remainingTrialChildren": 0,
+        "refusal": "completed",
+        "version": "t3 v0.1.17",
+        "repairTestsPassed": 20
+      },
+      "3.15.2": {
+        "replication": {
+          "phase0": "j01x__tp",
+          "trial": "m9pqkso_",
+          "test_trial": "akcgza2u"
+        },
+        "repairTestsSeconds": 34.14,
+        "phase0Runs": 20,
+        "replays": {
+          "crash1": [
+            "pause",
+            "add correctly",
+            "already-integrated"
+          ],
+          "crash2": [
+            "run",
+            "changed",
+            "already-integrated"
+          ]
+        },
+        "stepAttempts": {
+          "reserve": 1,
+          "build": 1,
+          "freeze": 1,
+          "check": 1,
+          "prepare": 2,
+          "decision": 1
+        },
+        "usage": {
+          "phase0": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          },
+          "trial": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          },
+          "test_trial": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          }
+        },
+        "remainingTrialChildren": 0,
+        "refusal": "completed",
+        "version": "t3 v0.1.17",
+        "repairTestsPassed": 20
+      }
+    }
+  },
+  "followup": {
+    "revision": "2239cc6521ea328d05ae3efa47e1cc5874022f6e",
+    "files": {
+      "checks.py": "762198c405db8d68a4feaad34ad1a1111f3be1edb706d22eb3bab5bd5deedb75",
+      "fixture.py": "ef2038e8522ae5c512a82dc1a9d32c7bad7bc6f92c13f0ad51924ca7b3b8636d",
+      "gate.py": "28e36e28c73ba4c70235daa2f364a94c18959940b5f0033af95d5fd8b26158b8",
+      "phase0.py": "4e7a45a74ec017deeec966bff0de8a03a84e40d1815c0667f7ebeced66773099",
+      "phase0.ts": "688a08579065a971d4e52841ace376d071b5d4533cab4a435f821fbc18b33717",
+      "test_repairs.py": "a1a697b9fbc37118e211f9a033cb65a2d4690b2c222e21603c50cb1bd1a242ba",
+      "test_support.py": "92c6be56ff71286e03b945a93d38e84e7f16f5213d146af8ca9a739a5d33cd07",
+      "test_trial.py": "1c183587bb9aa63ce1de1949aae77a65d9c98fb58bb02cfab20e223877812823",
+      "trial.py": "4bfb6bb8b09c7a1cbe4710ebad628176fa2a3b9d861549d2a3c4b0bc612f45c8",
+      "trial.ts": "b21610acd6980c5b7e74674c6f9db9e17a24fb88fd9d7b3c9afcb313ef8ceea2",
+      "trial_gate.py": "4d8ca722521c78b94b11472b9800b177f8d4fca17d54ed87bf86650883de957d",
+      "trial_policy.py": "313e6bc44531f802d1501388ad5c85b5d18c53a98eff34450f6ea4dc36decdfb"
+    },
+    "suites": {
+      "3.14.10": {
+        "replication": {
+          "phase0": "thr1iqqg",
+          "trial": "w6ufm1jy",
+          "test_trial": "_f2yhcsu"
+        },
+        "repairTestsSeconds": 42.298,
+        "phase0Runs": 20,
+        "replays": {
+          "crash1": [
+            "pause",
+            "add correctly",
+            "already-integrated"
+          ],
+          "crash2": [
+            "run",
+            "changed",
+            "already-integrated"
+          ]
+        },
+        "stepAttempts": {
+          "reserve": 1,
+          "build": 1,
+          "freeze": 1,
+          "check": 1,
+          "prepare": 2,
+          "decision": 1
+        },
+        "usage": {
+          "phase0": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          },
+          "trial": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          },
+          "test_trial": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          }
+        },
+        "remainingTrialChildren": 0,
+        "refusal": "completed",
+        "version": "t3 v0.1.17",
+        "repairTestsPassed": 25
+      },
+      "3.15.2": {
+        "replication": {
+          "phase0": "0zxuiwa6",
+          "trial": "kqsfl6tr",
+          "test_trial": "5snwc05q"
+        },
+        "repairTestsSeconds": 41.871,
+        "phase0Runs": 20,
+        "replays": {
+          "crash1": [
+            "pause",
+            "add correctly",
+            "already-integrated"
+          ],
+          "crash2": [
+            "run",
+            "changed",
+            "already-integrated"
+          ]
+        },
+        "stepAttempts": {
+          "reserve": 1,
+          "build": 1,
+          "freeze": 1,
+          "check": 1,
+          "prepare": 2,
+          "decision": 1
+        },
+        "usage": {
+          "phase0": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          },
+          "trial": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          },
+          "test_trial": {
+            "attempts": 0,
+            "turns": 0,
+            "auxiliary": 0,
+            "used": 0
+          }
+        },
+        "remainingTrialChildren": 0,
+        "refusal": "completed",
+        "version": "t3 v0.1.17",
+        "repairTestsPassed": 25
+      }
+    }
+  }
+}

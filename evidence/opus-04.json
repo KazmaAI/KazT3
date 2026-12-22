@@ -1,0 +1,34 @@
+{
+  "revision": "35371979d3e28fbf883bed9ec03542d3b5934bc3",
+  "turns": 1,
+  "models": [
+    "claude-opus-5-6"
+  ],
+  "seconds": 147.801,
+  "files": [
+    ".gitignore",
+    "EXECUTION.md",
+    "PHASE-0.md",
+    "PLAN.md",
+    "README.md",
+    "checks.py",
+    "evidence/OPUS-03-RECHECK.md",
+    "evidence/PHASE-0A.md",
+    "evidence/PHASE-0B1.md",
+    "evidence/phase0b1.json",
+    "fixture.py",
+    "gate.py",
+    "phase0.py",
+    "phase0.ts",
+    "reviews/OPUS-03.md",
+    "reviews/README.md",
+    "test_repairs.py",
+    "test_support.py",
+    "test_trial.py",
+    "trial.py",
+    "trial.ts",
+    "trial_gate.py",
+    "trial_policy.py"
+  ],
+  "prompt_sha256": "7e6af54c01d87cfa6c7c30925c3f18ee0b296a52d349029b90cefc68bc9b812e"
+}

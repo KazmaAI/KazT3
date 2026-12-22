@@ -13,6 +13,8 @@ Keep this repository private. KazLoop stays parked. No runtime dependency, autom
 
 ## Offline repair verification
 
+See the [Opus follow-up and offline verification](evidence/OPUS-04-RECHECK.md) for the exact revisions, test results and remaining limits.
+
 On Windows, run `py -3.14 -I -B test_repairs.py` for the gate regressions, `py -3.14 -I -B trial.py` for the synthetic refusal and `py -3.14 -I -B test_trial.py` for the interrupted preparation test. Repeat with Python 3.15. The simulated adapter supplies independent SQLite evidence in a separate directory. It never edits the gate or T3's database.
 
 The historical 0B1 allowance is closed. A future trial would need an external, revision-bound grant and dedicated sign-ins. This repository ships neither. See [Phase 0](PHASE-0.md).
