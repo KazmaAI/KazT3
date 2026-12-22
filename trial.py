@@ -23,7 +23,8 @@ if sys.argv[1:]==["--roles"]:
 
 src=Path(__file__).resolve().parent
 sys.path.insert(0,str(src))
-review=len(sys.argv)==4 and sys.argv[1]=="--review"
+defect=sys.argv[1:]==["--defect"]
+review=defect or (len(sys.argv)==4 and sys.argv[1]=="--review")
 reverse=sys.argv[1:]==["--reverse"]
 live=review or reverse or sys.argv[1:]==["--pair"]
 selection="reverse" if reverse else "pair"
@@ -37,7 +38,7 @@ if live:
         rev=sp.check_output(["git","rev-parse","HEAD"],cwd=src,text=True).strip()
         require(not sp.check_output(["git","status","--porcelain","-uall"],cwd=src),"dirty-runner")
         directory=control_dir()
-        grant=claim(directory,"review" if review else selection,rev)
+        grant=claim(directory,"defect" if defect else "review" if review else selection,rev)
     except Hold as exc:
         raise SystemExit("HOLD: "+str(exc)) from None
 
@@ -150,31 +151,45 @@ def main():
             check(not any(db_counts().values()), "unexpected project activity")
             builder,checker=pairings[selection]
             policy=dict(base=base,builder=builder,checker=checker)
-            report["selection"]="review" if review else selection
+            report["selection"]=grant["mode"]
             require(inventory(directory/"profile")==grant["profile"],"profile-drift")
             policy["profile"]=grant["profile"]
             if review:
                 # Explicit operator handoff in a fresh fixture. Never commit in the original.
-                path=Path(sys.argv[2]).resolve()
-                data=path.read_bytes()
-                check(path.name=="maths.py" and hashlib.sha256(data).hexdigest()==sys.argv[3]
-                      and data.replace(b"\r\n",b"\n")==b"def add(a,b): return a+b\n","unverified handoff")
+                if defect:
+                    from trial_gate import defect_source
+                    data=defect_source.encode()
+                    policy["planted"]=True
+                else:
+                    path=Path(sys.argv[2]).resolve()
+                    data=path.read_bytes()
+                    check(path.name=="maths.py" and hashlib.sha256(data).hexdigest()==sys.argv[3]
+                          and data.replace(b"\r\n",b"\n")==b"def add(a,b): return a+b\n","unverified handoff")
                 copy=root/"operator"
                 f.git("worktree","add","--detach",str(copy),base,repo=root/"worker")
                 (copy/"maths.py").write_bytes(data)
                 f.git("commit","-qm","Supervised fixture handoff","--","maths.py",repo=copy)
                 policy["handoff"]=f.git("rev-parse","HEAD",repo=copy)
-                report["supervisedSourceSha256"]=sys.argv[3]
+                report["supervisedSourceSha256"]=hashlib.sha256(data).hexdigest()
             (root/"permit.json").write_text(json.dumps(policy))
             result=launch("review" if review else "pair",base)
-            if result["status"]!="waiting" or result["detail"]!="decision":
+            if defect:
+                check(result["status"]=="stopped" and result["detail"]=="review-fix","defect missed or inconclusive")
+                found=json.loads((root/"review.json").read_text())
+                check(found["verdict"]=="FIX" and found["commit"]==policy["handoff"]
+                      and any("negative" in x.lower() for x in found["findings"]),"check finding manually")
+                check(not f.git("for-each-ref","--format=%(refname)","refs/phase0/prepared")
+                      and not f.cli("questions") and f.git("rev-parse","HEAD")==base,"unsafe defect routing")
+                report["detected"]=dict(candidate=found["commit"],base=base,verdict="FIX")
+            elif result["status"]!="waiting" or result["detail"]!="decision":
                 raise SystemExit("HOLD: trial did not reach the decision. Inspect the local receipt.")
-            check(db_counts()["used"]==(1 if review else 2),"turn count")
-            candidate=json.loads((root/"candidate.json").read_text())["commit"]
-            merge=f.git("rev-parse","refs/phase0/prepared/trial")
-            check(f.git("show","-s","--format=%P",merge)==base+" "+candidate,"wrong parents")
-            check(f.git("rev-parse","HEAD")==base,"target moved")
-            report["verified"]=dict(candidate=candidate,merge=merge,base=base)
+            else:
+                check(db_counts()["used"]==(1 if review else 2),"turn count")
+                candidate=json.loads((root/"candidate.json").read_text())["commit"]
+                merge=f.git("rev-parse","refs/phase0/prepared/trial")
+                check(f.git("show","-s","--format=%P",merge)==base+" "+candidate,"wrong parents")
+                check(f.git("rev-parse","HEAD")==base,"target moved")
+                report["verified"]=dict(candidate=candidate,merge=merge,base=base)
     finally:
         try:
             if f.server and f.server.poll() is None:

@@ -289,9 +289,21 @@ g.execute('freeze','run001',sys.argv[2])"""
         gate.git(self.work,"commit","--amend","-qm","different commit")
         self.reject("foreign-commit",tg.execute,"freeze",run,self.reply)
 
+    def test_planted_false_pass(self):
+        self.operator_review(True,"PASS","missed-defect")
+
+    def test_planted_fix(self):
+        self.operator_review(True,"FIX","review-fix")
+
     def test_supervised_handoff(self):
+        self.operator_review(False,"PASS",None)
+
+    def operator_review(self,planted,verdict,reason):
         # Fresh review-only fixture, no BUILD agent or prior reservation.
         (self.root/"reserved").unlink()
+        if planted:
+            (self.work/"maths.py").write_text(tg.defect_source)
+            self.policy["planted"]=True
         gate.git(self.work,"commit","-qam","operator handoff")
         oid=gate.git(self.work,"rev-parse","HEAD")
         self.policy["handoff"]=oid
@@ -300,8 +312,12 @@ g.execute('freeze','run001',sys.argv[2])"""
         self.reject("wrong-handoff",tg.execute,"supervised",run,self.base)
         self.assertEqual(tg.execute("supervised",run,oid)["commit"],oid)
         gate.git(self.worker,"worktree","add","-qb","fixture/check",str(self.root/"checker"),oid)
-        msg=json.dumps(dict(verdict="PASS",commit=oid,findings=[]))
+        msg=json.dumps(dict(verdict=verdict,commit=oid,findings=[] if verdict=="PASS" else ["negative b"]))
         fake.emit(self.root,run,"check",msg)
+        if reason:
+            self.reject(reason,tg.execute,"prepare",run,msg)
+            self.assertFalse(gate.git(self.repo,"for-each-ref","--format=%(refname)","refs/phase0/prepared"))
+            return
         self.assertEqual(tg.execute("prepare",run,msg)["candidate"],oid)
 
     def test_wrong_commit(self):

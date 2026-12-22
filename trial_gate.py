@@ -16,6 +16,7 @@ from trial_policy import counts, inventory
 worker, integration = root / "worker", root / "integration"
 tests = [sys.executable, "-I", "-B", str(root / "trusted.py")]
 source = "def add(a,b): return a+b\n"
+defect_source = "def add(a,b): return a+abs(b)\n"
 
 
 def parse(text):
@@ -93,6 +94,8 @@ def execute(op, run, raw):
     builder,checker=(policy[key]["instanceId"] for key in ("builder","checker"))
     require({builder,checker}=={"claudeAgent","codex"}, "role-policy")
     supervised="handoff" in policy
+    planted=policy.get("planted",False)
+    require(type(planted) is bool and (not planted or supervised), "defect-scope")
     def evidence(expected):
         require(policy["profile"]==inventory(Path(os.environ["USERPROFILE"])), "profile-drift")
         counts(root, run=run, expected=expected)
@@ -117,7 +120,8 @@ def execute(op, run, raw):
         path=paths[0]
         oid=pin(path,raw) if supervised else submit(path,base,run,parse(raw))
         require(git(path,"ls-tree",oid,"maths.py").startswith("100644 blob "), "file-mode")
-        require(git(path,"show",oid+":maths.py",raw=True).replace("\r\n","\n")==source,"unexpected-source")
+        expected_source=defect_source if planted else source
+        require(git(path,"show",oid+":maths.py",raw=True).replace("\r\n","\n")==expected_source,"unexpected-source")
         accept(path,integration,base,oid,["maths.py"],tests)
         record("candidate.json",dict(run=run,base=base,commit=oid,path=str(path),expected=expected))
         evidence(expected)
@@ -149,6 +153,11 @@ def execute(op, run, raw):
             and all(type(x) is str and x.strip() for x in findings)
             and (review["verdict"]=="PASS")== (not findings), "review-format")
     record("review.json",review)
+    if planted:
+        # A false PASS can never prepare this deliberately broken candidate.
+        require(review["verdict"]=="FIX","missed-defect")
+        evidence(expected)
+        raise Hold("review-fix")
     require(review["verdict"]=="PASS","review-"+review["verdict"].lower())
     ref="refs/phase0/prepared/trial"
     if git(integration,"for-each-ref","--format=%(refname)",ref):
