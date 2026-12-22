@@ -10,6 +10,7 @@ from contextlib import closing
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import backlog as b
+from worker_models import reported_ids
 from gate import Hold, require, git, clean
 from trial_gate import parse
 from trial_policy import counts, inventory
@@ -161,10 +162,7 @@ def execute(root,rid,key,slot,raw):
                 JOIN orchestration_v2_projection_provider_turns t ON w.thread_id=t.thread_id
                 WHERE w.run_id=? AND w.name=?""",(rid,name)).fetchone()
         actual=json.loads(payload).get("model")
-        allowed=[model["model"]]
-        if model["model"]=="claude-haiku-4-5":
-            allowed.append("claude-haiku-4-5-20251001")
-        require(actual in allowed,"Unexpected or unreported worker model")
+        require(actual in reported_ids(model),"Unexpected or unreported worker model")
         s["events"].append(dict(name=name,model=actual,thread=thread))
     response=advance(s,raw)
     s["slot"]+=1

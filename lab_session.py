@@ -37,7 +37,8 @@ def session(folder):
             for k in ("codex","claudeAgent"):
                 providers[k]["enabled"]=k in ids
             if "antigravity" in ids:
-                b.agy()
+                b.agy(requested=[s["roles"][k]["model"] for k in b.ROLES
+                                 if s["roles"][k]["instanceId"]=="antigravity"])
                 f.env["HOME"]=f.env["USERPROFILE"]=str(b.gemini_home())
                 providers["antigravity"]=dict(driver="antigravity",enabled=True,
                                               config=dict(binaryPath=shutil.which("agy")))

@@ -13,29 +13,20 @@ import subprocess
 from checks import Hold, require
 from gate import git
 from trial_policy import control_dir
+from worker_models import DEFAULT, FAMILY, ROLES, WORKERS, needs_opt_in
 
 FIELDS="id title kind order rev state file criteria expect depends audit value impact effort".split()
 def home():
     return control_dir().parent/"desk"
 
-WORKERS={
-    "gemini":{"instanceId":"antigravity","model":"gemini-3.8-flash-low"},
-    "opus":{"instanceId":"claudeAgent","model":"claude-opus-5-6"},
-    "astra":{"instanceId":"codex","model":"gpt-6.3-astra","options":[{"id":"reasoningEffort","value":"medium"}]},
-    "haiku":{"instanceId":"claudeAgent","model":"claude-haiku-4-5"},
-    "luna":{"instanceId":"codex","model":"gpt-6-luna","options":[{"id":"reasoningEffort","value":"low"}]},
-    "luna5":{"instanceId":"codex","model":"gpt-5.6-luna","options":[{"id":"reasoningEffort","value":"low"}]},
-}
-DEFAULT={"build":"haiku","check":"luna","audit":"luna5","budget":12}
-LABELS={"haiku":"Haiku 4.5","luna":"Luna 6 Low","luna5":"Luna 5.6 Low",
-        "opus":"Opus 5.6 *","astra":"Astra 6.3 Medium *","gemini":"Gemini Flash Low"}
+
 
 
 def gemini_home():
     return control_dir().parent/"gemini"
 
 
-def agy(login=False):
+def agy(login=False, requested=()):
     """Explicit interactive login or a metadata-only check. No API credentials inherited."""
     where=gemini_home()
     where.mkdir(parents=True,exist_ok=True)
@@ -48,15 +39,17 @@ def agy(login=False):
         subprocess.run([binary,"login"],env=env,cwd=where,check=True)
     probe=subprocess.run([binary,"models"],env=env,cwd=where,capture_output=True,timeout=15)
     require(probe.returncode==0,"Gemini needs an isolated sign-in. Run kazt3.cmd login-gemini")
-    require(WORKERS["gemini"]["model"].encode() in probe.stdout,"Gemini Flash Low unavailable on this profile")
+    available={line.split()[0] for line in probe.stdout.decode("utf8",errors="replace").splitlines() if line.strip()}
+    for model in requested:
+        require(model in available,model+" unavailable on the isolated Gemini profile")
 
 
 def preflight(config,premium=False):
     validate(config)
-    names={config[k] for k in ("build","check","audit")}
-    require(premium or not names.intersection({"astra","opus"}),"Premium roles selected. Use --premium explicitly.")
-    if "gemini" in names:
-        agy()
+    require(premium or not needs_opt_in(config),"Opt-in models selected. Use --premium explicitly.")
+    gemini=[WORKERS[config[k]]["model"] for k in ROLES if WORKERS[config[k]]["instanceId"]=="antigravity"]
+    if gemini:
+        agy(requested=gemini)
 
 
 def save(path,data):
@@ -79,7 +72,7 @@ def settings():
 
 def validate(config):
     require(all(config.get(k) in WORKERS for k in ("build","check","audit")),"Unknown worker")
-    require(len({config[k] for k in ("build","check","audit")})==3,"Use a different model for each role")
+    require(len({FAMILY[config[k]] for k in ROLES})==3,"Use three different models. Changing effort alone does not count.")
     require(all(WORKERS[config["build"]]["instanceId"]!=WORKERS[config[k]]["instanceId"]
                 for k in ("check","audit")),"BUILD and reviewers must use different providers")
     require(type(config["budget"])==int and 2<=config["budget"]<=24,"Choose 2 to 24 worker starts")

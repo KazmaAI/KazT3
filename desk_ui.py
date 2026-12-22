@@ -6,6 +6,8 @@ import sys
 import tkinter as tk
 from tkinter import ttk, filedialog as files, messagebox
 import backlog as b
+import worker_models as models
+from model_picker import Picker
 from desk import connect, SRC
 
 
@@ -47,16 +49,14 @@ class Desk:
             ttk.Button(row,text="Browse",command=lambda k=key:self.browse(k)).pack(side="right")
         row=ttk.Frame(shell)
         row.pack(fill="x",pady=(14,5))
-        for key in ("build","check","audit","budget"):
-            ttk.Label(row,text=key.upper() if key!="budget" else "Starts").pack(side="left",padx=(0,5))
-            self.vars[key]=tk.StringVar()
-            if key=="budget":
-                field=ttk.Spinbox(row,textvariable=self.vars[key],from_=2,to=24,width=3)
-            else:
-                field=ttk.Combobox(row,values=list(b.LABELS.values()),textvariable=self.vars[key],state="readonly",width=18)
-            field.pack(side="left",padx=(0,12))
+        ttk.Button(row,text="Models...",command=self.models).pack(side="left",padx=(0,10))
+        self.selection=ttk.Label(row,wraplength=565)
+        self.selection.pack(side="left",fill="x",expand=True)
+        self.vars["budget"]=tk.StringVar()
+        ttk.Label(row,text="Starts").pack(side="left",padx=5)
+        ttk.Spinbox(row,textvariable=self.vars["budget"],from_=2,to=24,width=3).pack(side="left",padx=(0,12))
         ttk.Button(row,text="Save",command=self.save).pack(side="right")
-        ttk.Label(shell,text="* Premium models require explicit opt-in. BUILD must use a separate provider from CHECK and AUDIT.",
+        ttk.Label(shell,text="* Requires explicit opt-in at run time. Select Models to edit each role and effort.",
                   foreground="#4a6376",font=("Segoe UI",9)).pack(anchor="w")
         bar=ttk.Frame(shell)
         bar.pack(fill="x",pady=(16,8))
@@ -95,10 +95,28 @@ class Desk:
         self.log.configure(state="disabled")
 
     def load(self):
-        for key,value in b.settings().items():
-            if key in self.vars:
-                self.vars[key].set(b.LABELS.get(value,value))
+        cfg=b.settings()
+        self.roles={k:cfg[k] for k in models.ROLES}
+        self.selection.config(text=models.summary(self.roles))
+        for key,var in self.vars.items():
+            var.set(cfg.get(key,""))
         self.refresh()
+
+    def models(self):
+        if self.busy:
+            self.note("Wait for the current run to finish.")
+            return
+        def save_roles(roles):
+            cfg=dict(b.settings(),**roles)
+            b.validate(cfg)
+            b.save(b.home()/"settings.json",cfg)
+            self.roles=roles
+            self.selection.config(text=models.summary(roles))
+            self.note("Models saved. No workers started.")
+        pop=tk.Toplevel(self.window)
+        pop.transient(self.window)
+        Picker(pop,dict(b.settings(),**self.roles),save_roles)
+        pop.grab_set()
 
     def browse(self,key):
         value=files.askdirectory(title="Choose a lab clone") if key=="repo" else files.askopenfilename(
@@ -109,8 +127,7 @@ class Desk:
     def save(self):
         try:
             cfg={k:v.get() for k,v in self.vars.items()}
-            for k in ("build","check","audit"):
-                cfg[k]=next(x for x,v in b.LABELS.items() if v==cfg[k])
+            cfg.update(self.roles)
             cfg["budget"]=int(cfg["budget"])
             for k in ("repo","list"):
                 cfg[k]=str(Path(cfg[k]).resolve())
@@ -187,8 +204,8 @@ class Desk:
     def start(self):
         if not self.save():
             return
-        premium=any(self.vars[k].get().endswith("*") for k in ("build","check","audit"))
-        if premium and not messagebox.askyesno("Premium workers","Use the selected premium workers for this run?"):
+        premium=models.needs_opt_in(self.roles)
+        if premium and not messagebox.askyesno("Confirm worker models",models.summary(self.roles)+"\n\nUse these models for this run?"):
             return
         self.launch(["run"]+(["--premium"] if premium else []))
 

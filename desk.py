@@ -213,7 +213,7 @@ def main():
     initcmd.add_argument("folder",type=Path)
     initcmd.add_argument("--source",type=Path)
     commands.add_parser("run").add_argument("--premium",action="store_true")
-    for cmd in ("status","pause","resume","gui","login-gemini"):
+    for cmd in ("status","pause","resume","gui","login-gemini","models"):
         commands.add_parser(cmd)
     conf=commands.add_parser("use")
     conf.add_argument("--project",type=Path)
@@ -236,6 +236,9 @@ def main():
                 cfg["repo" if k=="project" else k]=str(v.resolve()) if isinstance(v,Path) else v
         connect(cfg)
         show(cfg)
+    elif args.cmd=="models":
+        import worker_models
+        worker_models.show(cfg)
     elif args.cmd=="status":
         show(cfg)
     elif args.cmd=="run":
