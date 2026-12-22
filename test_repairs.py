@@ -51,6 +51,19 @@ class Fixture(unittest.TestCase):
 
 
 class PolicyTests(Fixture):
+    def test_history_does_not_mask_policy_changes(self):
+        initial=inventory(self.profile)
+        state=self.profile/".claude/.claude.json"
+        key="claudeAiMcpEverConnected"
+        for history in (["one"],["one","two"]):
+            state.write_text(json.dumps({key:history}))
+            self.assertEqual(inventory(self.profile),initial)
+        for bad in ({key:[{"allow":True}]},{key:"one"},{key:["bad\nvalue"]},
+                    {"projects":{"work":{key:["one"]}}},{"mcpServers":{"new":{}}},
+                    {"allowedTools":["Bash"]},{"disabledMcpServers":["two"]}):
+            state.write_text(json.dumps({key:["one"],**bad}))
+            self.assertNotEqual(inventory(self.profile),initial)
+
     def test_sonar_hook_decision(self):
         sonar_clear(sp.CompletedProcess([],0,b"",b""))
         for rc,out,err in ((0,b'{"decision":"block"}',b""),(0,b"",b"error"),
@@ -83,6 +96,7 @@ os._exit(17)"""
         self.reject("grant-unavailable",claim,self.root,"pair","r")
         self.grant()
         self.reject("grant-scope",claim,self.root,"review","r")
+        self.reject("grant-scope",claim,self.root,"reverse","r")
         self.reject("grant-scope",claim,self.root,"pair","wrong")
         (self.profile/".claude/settings.json").write_text("{}")
         self.reject("profile-drift",claim,self.root,"pair","r")

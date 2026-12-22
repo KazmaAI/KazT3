@@ -24,6 +24,15 @@ def claude_settings(path):
     """Exclude session bookkeeping, retain effective project and global controls."""
     try:
         state = json.loads(path.read_text(encoding="utf-8-sig"))
+        # Claude appends connection history on first use. Only the top-level
+        # string list is bookkeeping. Pin project settings and all other MCP keys.
+        if path.parent.name == ".claude" and isinstance(state, dict):
+            history = state.get("claudeAiMcpEverConnected")
+            if isinstance(history, list) and all(
+                isinstance(item, str) and 0 < len(item) <= 256 and item.isprintable()
+                for item in history
+            ):
+                del state["claudeAiMcpEverConnected"]
         def controls(obj):
             require(isinstance(obj,dict), "profile-format")
             def counters(key, value):
@@ -81,8 +90,8 @@ def claim(directory, mode, revision):
         require(isinstance(grant,dict) and isinstance(grant.get("id"),str)
                 and re.fullmatch("[0-9a-f]{32}",grant["id"]),
                 "invalid-grant")
-        require(grant.get("mode")==mode and mode in ("pair","review") and
-                grant.get("revision")==revision and grant.get("limit")== (4 if mode=="pair" else 2),
+        require(grant.get("mode")==mode and mode in ("pair","reverse","review") and
+                grant.get("revision")==revision and grant.get("limit")== (2 if mode=="review" else 4),
                 "grant-scope")
         require(directory.resolve()==directory.absolute(), "grant-location")
         require(grant.get("profile")==inventory(directory/"profile"), "profile-drift")

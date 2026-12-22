@@ -10,10 +10,23 @@ import sys
 import time
 from pathlib import Path
 
+claude=dict(instanceId="claudeAgent",model="claude-opus-5-5")
+codex=dict(instanceId="codex",model="gpt-6.3-astra",
+           options=[dict(id="reasoningEffort",value="medium")])
+pairings={"pair":(claude,codex),"reverse":(codex,claude)}
+if sys.argv[1:]==["--roles"]:
+    print("Disposable T3 fixture | automatic fresh threads | one-use grants required")
+    for name,(builder,checker) in pairings.items():
+        print("--"+name," BUILD",builder["model"]," CHECK",checker["model"])
+    print("Codex effort medium. No existing chats are reused. No live calls made.")
+    sys.exit(0)
+
 src=Path(__file__).resolve().parent
 sys.path.insert(0,str(src))
 review=len(sys.argv)==4 and sys.argv[1]=="--review"
-live=review or sys.argv[1:]==["--pair"]
+reverse=sys.argv[1:]==["--reverse"]
+live=review or reverse or sys.argv[1:]==["--pair"]
+selection="reverse" if reverse else "pair"
 if not live and len(sys.argv)!=1:
     raise SystemExit("Unsupported arguments")
 from checks import Hold, Job, require
@@ -24,7 +37,7 @@ if live:
         rev=sp.check_output(["git","rev-parse","HEAD"],cwd=src,text=True).strip()
         require(not sp.check_output(["git","status","--porcelain","-uall"],cwd=src),"dirty-runner")
         directory=control_dir()
-        grant=claim(directory,"review" if review else "pair",rev)
+        grant=claim(directory,"review" if review else selection,rev)
     except Hold as exc:
         raise SystemExit("HOLD: "+str(exc)) from None
 
@@ -135,9 +148,9 @@ def main():
             sp.run([*f.cmd,"project","add",root/"worker","--base-dir",root,"--title","Fixture"],
                    **f.kw,capture_output=True,check=True,timeout=25)
             check(not any(db_counts().values()), "unexpected project activity")
-            policy=dict(base=base,builder=dict(instanceId="claudeAgent",model="claude-opus-5-5"),
-                        checker=dict(instanceId="codex",model="gpt-6.3-astra",
-                                     options=[dict(id="reasoningEffort",value="medium")]))
+            builder,checker=pairings[selection]
+            policy=dict(base=base,builder=builder,checker=checker)
+            report["selection"]="review" if review else selection
             require(inventory(directory/"profile")==grant["profile"],"profile-drift")
             policy["profile"]=grant["profile"]
             if review:
