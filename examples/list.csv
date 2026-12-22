@@ -1,0 +1,5 @@
+id,title,kind,order,rev,state,file,criteria,expect,depends,audit,value,impact,effort
+L004,Add gift wrapping note,new,1,1,ready,notes.txt,Describe gift wrapping after the returns decision,Gift wrapping,L003,no,Low,Explains an optional service,S
+L003,Choose the returns window,finish,30,1,decision,returns.txt,Should returns be accepted for 14 or 30 days?,,,no,High,Sets the deadline customers see,XS
+L002,Finish the command guide,finish,20,1,ready,guide.md,Replace only the TODO line with exactly The output is the total in cents including shipping.,The output is the total in cents including shipping.,,no,Medium,Removes ambiguity about units,XS
+L001,Fix the free shipping threshold,fix,10,1,ready,shipping.json,Set free_from to 5000 cents and leave the standard charge unchanged.,json:free_from=5000,,yes,High,Prevents overcharging eligible orders,XS

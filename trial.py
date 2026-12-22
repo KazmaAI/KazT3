@@ -25,14 +25,15 @@ if sys.argv[1:2]==["--roles"]:
         raise SystemExit("HOLD: "+str(exc)) from None
     sys.exit(0)
 
-defect=sys.argv[1:]==["--defect"]
-review=defect or (len(sys.argv)==4 and sys.argv[1]=="--review")
-experiment=sys.argv[1][2:] if len(sys.argv)==2 and sys.argv[1].startswith("--") else ""
+args=sys.argv[1:] if __name__=="__main__" else []
+defect=args==["--defect"]
+review=defect or (len(args)==3 and sys.argv[1]=="--review")
+experiment=sys.argv[1][2:] if len(args)==1 and sys.argv[1].startswith("--") else ""
 live=review or experiment in ("pair","reverse","reverse-both","reverse-prepare","pair-freeze","reverse-freeze",
                              "pair-dirty","reverse-dirty","pair-timeout")
 crash=experiment.partition("-")[2]
 single=review or crash in ("dirty","timeout")
-if not live and len(sys.argv)!=1:
+if not live and args:
     raise SystemExit("Unsupported arguments")
 
 if live:
@@ -79,12 +80,12 @@ def barriers(interrupt):
     return ("freeze","prepare") if interrupt=="both" else (interrupt,)
 
 
-def configure(base,interrupt=""):
+def configure_providers(enabled,directory,grant,review,prompt="Fix addition in disposable maths fixture"):
     config=root/"userdata/settings.json"
     settings=json.loads(config.read_text())
     settings.update(continueThreadsAfterServerUpdate=False,autoResumeLimitedThreads=False,
                     autoUpdateProviders=False,agentFeedbackMode="off")
-    if live:
+    if enabled:
         check("0.1.17" in f.report["version"],"recheck T3 version")
         home=directory/"profile"
         require(inventory(home)==grant["profile"],"profile-drift")
@@ -96,7 +97,7 @@ def configure(base,interrupt=""):
         for key in ("HTTPS_PROXY","HTTP_PROXY"):
             f.env.pop(key,None)
         sonar_clear(sp.run([sonar,"hook","claude-prompt-submit"],**f.kw,capture_output=True,
-            input=json.dumps(dict(prompt="Fix addition in disposable maths fixture",cwd=str(root))).encode(),
+            input=json.dumps(dict(prompt=prompt,cwd=str(root))).encode(),
             timeout=15))
         for instance,binary,subdir in [("claudeAgent","claude",".claude"),("codex","codex",".codex")]:
             exe=shutil.which(binary)
@@ -116,6 +117,10 @@ def configure(base,interrupt=""):
         require(inventory(home)==grant["profile"],"profile-drift")
         report["subscriptionStatus"]="signed-in"
     config.write_text(json.dumps(settings))
+
+
+def configure(base,interrupt=""):
+    configure_providers(live,directory if live else None,grant if live else None,review)
     shutil.copyfile(src/"trial_gate.py",root/"trial_gate.py")
     code=(src/"trial.ts").read_text().replace("PYTHON_PATH",Path(sys.executable).as_posix()).replace(
         "TRIAL_PATH",(root/"trial_gate.py").as_posix()).replace("WORKER_PATH",str(root/"worker").replace("\\","\\\\"))

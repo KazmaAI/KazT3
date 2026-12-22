@@ -81,7 +81,7 @@ def kill():
 def git(*args,repo=None):
     return sp.check_output(["git",*args],**{**kw,"cwd":repo or root/"integration"},text=True).strip()
 
-def setup():
+def setup(*, shell_only=False):
     for name in ("profile","workflows","userdata"):
         (root/name).mkdir()
     for name in ("gate.py","fixture.py","checks.py","trial_policy.py"):
@@ -94,6 +94,8 @@ def setup():
         workflowsEnabled=True, continueThreadsAfterServerUpdate=True,
         providerInstances={k:dict(driver=k,enabled=False,config={})
                            for k in "codex claudeAgent antigravity opencode grok".split()})))
+    if shell_only:
+        return
     (root/"workflows/phase0.ts").write_text((src/"phase0.ts").read_text().replace(
         "PYTHON_PATH",Path(sys.executable).as_posix()).replace("FIXTURE_PATH",(root/"fixture.py").as_posix()))
     return sp.check_output([sys.executable,"-I","-B",root/"fixture.py"],**kw,text=True).strip()
