@@ -1,0 +1,33 @@
+{
+  "revision": "4a6c99554d8807730ac4cfca1b79d5939fb5d39c",
+  "turns": 1,
+  "models": [
+    "claude-opus-5-6"
+  ],
+  "seconds": 177.707,
+  "files": [
+    ".gitignore",
+    "EXECUTION.md",
+    "PHASE-0.md",
+    "PLAN.md",
+    "README.md",
+    "evidence/PHASE-0A.md",
+    "evidence/PHASE-0B1.md",
+    "evidence/phase0a.json",
+    "evidence/phase0b1.json",
+    "fixture.py",
+    "gate.py",
+    "phase0.py",
+    "phase0.ts",
+    "reviews/OPUS-01.md",
+    "reviews/OPUS-02.md",
+    "reviews/ORIGINAL-PHASE-0.md",
+    "reviews/PILOT.md",
+    "reviews/README.md",
+    "test_trial.py",
+    "trial.py",
+    "trial.ts",
+    "trial_gate.py"
+  ],
+  "prompt_sha256": "a12668c6f650a6aaf3e3098e268494706248eb8d104fd67150fb2c2878695150"
+}
