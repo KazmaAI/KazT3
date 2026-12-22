@@ -55,6 +55,17 @@ class Lab(unittest.TestCase):
         (self.folder/".git/kazt3-lab").touch()
         return [x[1] for x in b.rows(self.cfg)]
 
+    def test_disconnected_status_keeps_worker_preferences(self):
+        cfg=dict(b.DEFAULT,build="sonnet")
+        b.save(b.home()/"settings.json",cfg)
+        with patch("builtins.print") as output, patch.object(desk,"session") as worker:
+            desk.show(b.settings())
+        self.assertIn("No project connected",output.call_args.args[0])
+        worker.assert_not_called()
+        self.assertEqual(b.settings(),cfg)
+        with self.assertRaises(Hold):
+            desk.dispatch(cfg)
+
     def test_queue(self):
         self.assertEqual([x["id"] for x in self.tasks],["L001","L002","L003","L004"])
         self.assertEqual(self.rows(),["ready","ready","decision","waiting"])

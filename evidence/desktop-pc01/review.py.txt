@@ -1,0 +1,147 @@
+"""One fixed Pocket Cart change. Only locally generated source reaches Git or Python."""
+import json
+from pathlib import Path
+import subprocess as sp
+import sys
+import tempfile
+
+ROOT = Path("<PROJECT>")
+HERE = Path(__file__).resolve().parent
+REPO = "Mubder/pocket-cart-t3"
+URL = "https://github.com/" + REPO
+BASE = "858ad85edb9c58612a3601d7cfa071bef4158d98"
+BRANCH = "codex/free-shipping-at-threshold"
+GIT = "C:/Program Files/Git/cmd/git.exe"
+GH = "C:/Program Files/GitHub CLI/gh.exe"
+TITLE = "Honor free shipping at exactly $50"
+FILES = ("shipping.py", "test_shipping.py")
+
+
+def need(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def call(exe, *args, cwd=ROOT, rc=0):
+    res = sp.run([exe, *args], cwd=cwd, capture_output=True, timeout=45,
+                 creationflags=sp.CREATE_NO_WINDOW)
+    if res.returncode != rc:
+        raise RuntimeError(f"{Path(exe).name} {args[0]} exited {res.returncode}")
+    return (res.stdout + (res.stderr if exe == sys.executable else b"")).decode().replace("\r\n", "\n")
+
+
+def git(*args):
+    return call(GIT, "--no-replace-objects", *args).strip()
+
+
+def gh(*args):
+    return call(GH, *args).strip()
+
+
+def source(oid, name):
+    return call(GIT, "--no-replace-objects", "show", oid + ":" + name)
+
+
+def remote():
+    need(git("remote", "get-url", "--push", "--all", "origin") == URL + ".git", "Unexpected origin")
+    data = json.loads(gh("repo", "view", REPO, "--json", "visibility,nameWithOwner,defaultBranchRef"))
+    need(data["visibility"] == "PRIVATE" and data["nameWithOwner"] == REPO
+         and data["defaultBranchRef"]["name"] == "main", "Unexpected repository")
+    refs = dict(line.split()[::-1] for line in git("ls-remote", "origin", "refs/heads/main", "refs/heads/"+BRANCH).splitlines())
+    need(refs.get("refs/heads/main") == BASE, "Review the changed main branch")
+    return refs.get("refs/heads/"+BRANCH)
+
+
+def tests(src, suite, failed=False):
+    with tempfile.TemporaryDirectory() as folder:
+        for name, content in zip(FILES, (src, suite)):
+            (Path(folder)/name).write_bytes(content.encode())
+        report = call(sys.executable, "-I", "-B", "-m", "unittest", "discover", "-s", ".", "-v",
+                      cwd=folder, rc=int(failed))
+        if failed:
+            need("AssertionError: 500 != 0" in report and "failures=1" in report, "Regression not reproduced")
+        else:
+            need("OK" in report, "Test run incomplete")
+        return report.strip()
+
+
+def patch(data):
+    need(data.get("comparison") == ">=" and data.get("subtotal") == 5000 and data.get("fee") == 0,
+         "BUILD did not deliver the required boundary fix and regression case")
+    old, suite = [source(BASE, name) for name in FILES]
+    fix = old.replace("subtotal_cents > FREE_SHIPPING_CENTS", "subtotal_cents >= FREE_SHIPPING_CENTS")
+    case = "    def test_at_threshold(self):\n        self.assertEqual(shipping_fee(5_000), 0)\n\n"
+    updated = suite.replace("    def test_above_threshold", case + "    def test_above_threshold")
+    return old, fix, updated
+
+
+def verified(oid, data):
+    old, fix, updated = patch(data)
+    need(git("rev-parse", "refs/heads/"+BRANCH) == oid and git("rev-parse", "HEAD") == oid
+         and git("branch", "--show-current") == BRANCH and not git("status", "--porcelain"), "Branch drift")
+    need(git("show", "-s", "--format=%P", oid) == BASE and
+         git("diff", "--name-only", BASE, oid).splitlines() == list(FILES), "Unexpected scope")
+    for name, content in zip(FILES, (fix, updated)):
+        need(source(oid, name) == content and git("ls-tree", oid, name).startswith("100644 blob "), "File drift")
+    git("diff", "--check", BASE, oid)
+    return git("diff", "--no-ext-diff", "--no-textconv", BASE, oid)
+
+
+def execute(action, run, data):
+    claim = HERE / "owner.txt"
+    need(git("rev-parse", "--show-toplevel") == ROOT.as_posix(), "Wrong checkout")
+    if action == "inspect":
+        need(git("branch", "--show-current") == "main" and git("rev-parse", "HEAD") == BASE
+             and not git("status", "--porcelain") and not remote(), "Start from clean original main")
+        if not claim.exists():
+            with claim.open("x") as f:
+                f.write(run)
+    need(claim.read_text() == run and bool(run), "This demo belongs to a different T3 run")
+    if action == "inspect":
+        original, suite = [source(BASE, n) for n in FILES]
+        return dict(base=BASE, source=original, tests=suite, baseline=tests(original, suite))
+    old, fix, updated = patch(data["build"])
+    if action == "test":
+        return dict(before=tests(old, updated, True), after=tests(fix, updated))
+    if action == "commit":
+        if git("rev-parse", "HEAD") == BASE:
+            need(git("branch", "--show-current") == "main" and not git("status", "--porcelain"), "Dirty project")
+            git("switch", "-c", BRANCH)
+            for name, content in zip(FILES, (fix, updated)):
+                (ROOT/name).write_bytes(content.encode())
+            git("add", "--", *FILES)
+            git("diff", "--cached", "--check")
+            git("commit", "-m", TITLE, "--", *FILES)
+        oid = git("rev-parse", "HEAD")
+        return dict(commit=oid, diff=verified(oid, data["build"]))
+    oid = data["commit"]
+    verified(oid, data["build"])
+    need(all(data[role]["commit"] == oid and data[role]["verdict"] == "PASS" for role in ("check","audit")),
+         "Missing independent PASS on this commit")
+    tip = remote()
+    if action == "push":
+        if not tip:
+            git("push", "origin", oid+":refs/heads/"+BRANCH)
+        need(remote() == oid, "Remote candidate mismatch")
+        return dict(branch=BRANCH, commit=oid, url=URL+"/tree/"+BRANCH)
+    need(action == "draft" and tip == oid, "Wrong branch or action")
+    def prs():
+        return json.loads(gh("pr", "list", "-R", REPO, "--state", "all", "--head", BRANCH,
+                             "--json", "url,state,isDraft,baseRefName,headRefOid"))
+    if not prs():
+        gh("pr", "create", "-R", REPO, "--draft", "--base", "main", "--head", BRANCH, "--title", TITLE,
+           "--body", "Shipping now costs $0 at the $50 threshold. The previous calculation charged $5.\n\n"
+           "The new boundary test failed against the original implementation. All four tests pass with the fix, "
+           "including the neighboring values and rejection of negative subtotals.\n\n"
+           "The T3 workflow recorded separate CHECK and AUDIT passes for commit "+oid+". Ready for human review.")
+    [pr] = prs()
+    need(pr["state"] == "OPEN" and pr["isDraft"] and pr["baseRefName"] == "main" and pr["headRefOid"] == oid,
+         "Expected one open draft matching this commit")
+    return pr
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(execute(sys.argv[1], sys.argv[2], json.load(sys.stdin))))
+    except Exception as exc:
+        print(json.dumps({"hold": str(exc)[:220]}))

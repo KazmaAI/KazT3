@@ -94,6 +94,9 @@ def suggest(titles):
 
 def show(cfg):
     print("Paused" if (b.home()/"paused").exists() else "Enabled")
+    if not cfg.get("repo") and not cfg.get("list"):
+        print("No project connected. Choose New clone in the GUI or run kazt3.cmd init <new-folder>.")
+        return
     for task,state,reason in b.rows(cfg):
         print(task["id"],task["title"],"|",state,"|",reason)
 

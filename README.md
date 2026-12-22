@@ -11,7 +11,9 @@ cd G:\GitHubRepos\KazT3
 
 Select **New clone** to copy a trusted local Git project into a new directory or **Browse** to select an existing KazT3 lab clone. **Migrate…** imports an old list as a separate draft CSV. Double-click a row to edit it, postpone work or change order. Save settings before running. Pause and Resume control the dispatcher. The application never pushes, merges or deploys.
 
-The lab is connected to the separate Pocket Cart clone. To inspect it without starting workers use `.\kazt3.cmd status`. The example owner decision is intentionally open. To repeat the demo from a clean base use a new folder.
+Run `.\kazt3.cmd status` to inspect the connected project without starting workers. With no project selected, create a fresh lab using a new folder. The built-in example includes an unresolved owner decision.
+
+The [desktop workflow demonstration](evidence/desktop-pc01/README.md) records the separate native T3 run, its reviewed commit and merged draft PR. Its archived files are inactive.
 
 ```powershell
 .\kazt3.cmd init G:\Scratch\FreshLab

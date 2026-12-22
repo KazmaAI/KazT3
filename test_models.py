@@ -1,4 +1,5 @@
 """Offline picker, dispatch policy and provider metadata regressions."""
+import gc
 from pathlib import Path
 import sys
 import tempfile
@@ -67,6 +68,8 @@ class Models(unittest.TestCase):
             b.preflight(cfg, premium=True)
 
     def test_picker_changes_and_defaults(self):
+        # Release Tk callback cycles on the UI thread before later tests start threads.
+        self.addCleanup(gc.collect)
         root = tk.Tk()
         root.withdraw()
         try:
@@ -88,6 +91,7 @@ class Models(unittest.TestCase):
             root.destroy()
 
     def test_save_models_does_not_change_paths_or_dispatch(self):
+        self.addCleanup(gc.collect)
         with tempfile.TemporaryDirectory() as temp, patch.object(b,"home",return_value=Path(temp)):
             before=dict(b.DEFAULT,repo="lab",list="test.csv")
             b.save(b.home()/"settings.json",before)
