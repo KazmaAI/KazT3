@@ -944,20 +944,35 @@ def importance(task):
     return words[0].lower() if words[0].lower() in IMPORTANCE else ""
 
 
-def last_changes(cfg):
-    """{task id: local "YYYY-MM-DD HH:MM" of its newest record entry}. Reads the record without writing to it."""
+def _times(cfg, query):
+    """{key: local "YYYY-MM-DD HH:MM"} from one query of the record. Reads the record without writing to it."""
     path = Path(cfg.get("home") or "") / "record.db"
     if not cfg.get("home") or not path.is_file():
         return {}
     try:
         link = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)
         try:
-            found = link.execute("SELECT task, MAX(time) FROM events WHERE task IS NOT NULL GROUP BY task").fetchall()
+            found = link.execute(query).fetchall()
         finally:
             link.close()
-    except sqlite3.Error:
+        return {key: rec.local_time(stamp) for key, stamp in found if key and stamp}
+    except (sqlite3.Error, ValueError):
         return {}  # the helper may be writing, or the record is from another version: the column stays empty
-    return {task: rec.local_time(stamp) for task, stamp in found if task and stamp}
+
+
+def last_changes(cfg):
+    """{task id: when its newest record entry was written}."""
+    return _times(cfg, "SELECT task, MAX(time) FROM events WHERE task IS NOT NULL GROUP BY task")
+
+
+def batch_changes(cfg):
+    """{batch id: when it last changed}."""
+    return _times(cfg, "SELECT batch, updated FROM batches")
+
+
+def when_of(text, changed):
+    """The last change of the first task a line names, or "" when it names none."""
+    return next((changed[word] for word in re.findall(r"[A-Za-z0-9_.-]+", str(text)) if word in changed), "")
 
 
 def task_rows(cfg, answers=(), blocked=""):
@@ -1122,10 +1137,12 @@ def batch_rows(cfg, report=None, status=None):
     }
     stages = {"proposed": "Ready to publish", "published": "Published", "merged": "Merged"}
     rows = []
+    changed = batch_changes(cfg)
     for key, one in found.items():
         waiting = str(one.get("waits_for", ""))
         url = str(one.get("pull_request", ""))
-        rows.append({"batch": key, "tasks": ", ".join(str(t.get("task", "")) for t in _rows(one, "tasks")),
+        rows.append({"batch": key, "changed": changed.get(key, ""),
+                     "tasks": ", ".join(str(t.get("task", "")) for t in _rows(one, "tasks")),
                      "stage": stages.get(one.get("stage"), str(one.get("stage", ""))),
                      "waits": waits.get(waiting, waiting[:1].upper() + waiting[1:]) or "Nothing",
                      "url": url if url.startswith("https://") else ""})

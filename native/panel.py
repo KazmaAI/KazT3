@@ -7,6 +7,7 @@ Standard library only (Tk).
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import queue
@@ -1682,7 +1683,8 @@ class OpenNow(ttk.Frame):
         self.heading.pack(fill="x", pady=(8, 2))
         self.note = label(self, "", "Muted.TLabel")
         self.note.pack(fill="x")
-        self.table = Table(self, [("what", "What", 620, True)], 4, tree=("Whose move", 160), scale=app.scale)
+        self.table = Table(self, [("what", "What", 560, True), ("when", "Last change", 130, False)], 4,
+                           tree=("Whose move", 150), scale=app.scale)
         self.table.view.bind("<<TreeviewSelect>>", lambda e: self.pick())
         self.detail = label(self, "", "Muted.TLabel")
 
@@ -1699,8 +1701,10 @@ class OpenNow(ttk.Frame):
         line_or_nothing(self.late, "Late: " + " ".join(notes) if notes else "", self.heading)
         self.rows = logic.open_rows(upcoming.data, listed) if upcoming.ok else []
         self.table.clear()
+        changed = logic.last_changes(self.app.cfg)
         for index, one in enumerate(self.rows):
-            self.table.view.insert("", "end", iid=str(index), text=one["who"], values=(one["what"],))
+            self.table.view.insert("", "end", iid=str(index), text=one["who"],
+                                   values=(one["what"], logic.when_of(one["what"], changed)))
         self.detail.pack_forget()
         if self.rows:
             self.table.view.configure(height=min(len(self.rows), 5))
@@ -1749,6 +1753,8 @@ class OverviewTab(Tab):
         line = row(inner, pady=0)
         label(line, "Overview", "Title.TLabel", wrap=False).pack(side="left")
         button(line, "Refresh", self.refresh, side="right", padx=0)
+        self.read_at = label(line, "", "Muted.TLabel", wrap=False)
+        self.read_at.pack(side="right", padx=(0, 12))
         label(inner, NO_RUN_BUTTON, "Muted.TLabel").pack(fill="x", pady=(6, 2))
         self.cancels = ttk.Frame(inner)  # packed above the run mode only when there is something to stop
         self.mode = label(inner, "", "Head.TLabel")
@@ -1769,11 +1775,13 @@ class OverviewTab(Tab):
         self.batch_note.pack(side="left", padx=(12, 0))
         self.open_pr = button(line, "Open the pull request", self.open_pull_request, side="right", padx=0)
         self.batches = Table(self.batch_area, [("tasks", "Tasks", 200, True), ("stage", "Stage", 130, False),
-                                               ("waits", "Waits for", 300, True)],
+                                               ("waits", "Waits for", 240, True),
+                                               ("changed", "Last change", 130, False)],
                              3, tree=("Batch", 140), scale=self.app.scale)
         self.batches.view.bind("<<TreeviewSelect>>", lambda e: self.pick_batch())
         label(inner, "All tasks", "Head.TLabel").pack(fill="x", pady=(8, 0))
-        self.table = Table(inner, [("why", "Why", 520, True)], 10, tree=("Task", 360), scale=self.app.scale)
+        self.table = Table(inner, [("why", "Why", 460, True), ("changed", "Last change", 130, False)], 10,
+                           tree=("Task", 340), scale=self.app.scale)
         self.table.pack(fill="both", expand=True, pady=(4, 0))
         self.table.view.bind("<Double-Button-1>", lambda e: self.open_task())
         label(inner, "Double-click a task to open it on the Tasks tab.", "Muted.TLabel").pack(fill="x", pady=(2, 0))
@@ -1802,6 +1810,7 @@ class OverviewTab(Tab):
             cancels = logic.cancel_rows(*[r.data for r in (upcoming, status) if r.ok])
             self.show_cancels(cancels)
             self.open_now.show(upcoming, limits, status, cancels)
+            self.read_at.configure(text="Read at " + dt.datetime.now().strftime("%H:%M"))
             problem = first_problem(results)
             if problem and not self.note.cget("text"):
                 line_or_nothing(self.note, f"Some of this is not known. {problem}", self.open_now, "needs_you.TLabel")
@@ -1828,7 +1837,7 @@ class OverviewTab(Tab):
         self.urls = {r["batch"]: r["url"] for r in rows}
         for item in rows:
             self.batches.view.insert("", "end", iid=item["batch"], text=item["batch"],
-                                     values=(item["tasks"], item["stage"], item["waits"]))
+                                     values=(item["tasks"], item["stage"], item["waits"], item["changed"]))
         if rows:
             self.batches.view.configure(height=min(len(rows), 3))
             self.batches.pack(fill="x")
@@ -1871,13 +1880,15 @@ class OverviewTab(Tab):
             line_or_nothing(self.note, "The task list has a problem:\n" + "\n".join(exc.problems), self.open_now,
                             "error.TLabel")
             return
+        changed = logic.last_changes(self.cfg)
         for heading_text, rows in sections:
             if not rows and heading_text not in ("Can start now", "Needs you"):
                 continue
             group = self.table.view.insert("", "end", text=f"{heading_text} ({len(rows)})", tags=("group",),
                                            open=heading_text != "Done")
             for key, title, reason in rows:
-                self.table.view.insert(group, "end", iid=key, text=f"{key}  {title}", values=(reason,))
+                self.table.view.insert(group, "end", iid=key, text=f"{key}  {title}",
+                                       values=(reason, changed.get(key, "")))
 
 
 class TasksTab(Tab):
