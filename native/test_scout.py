@@ -20,6 +20,7 @@ import kaz  # noqa: E402
 import record  # noqa: E402
 import scout  # noqa: E402
 import tasks  # noqa: E402
+from test_kaz import check_advice  # noqa: E402
 
 PROJECT = {
     "README.md": "Lending library\n", "AGENTS.md": "Use four spaces.\n", ".gitignore": "*.log\n",
@@ -111,13 +112,17 @@ class Case(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(scout.main([command, "--settings", str(self.settings_path), *map(str, args)]), 0)
-        return json.loads(out.getvalue())
+        answer = json.loads(out.getvalue())
+        check_advice(self, answer)
+        return answer
 
     def kaz(self, command, *args):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             kaz.main([command, "--settings", str(self.settings_path), *args])
-        return json.loads(out.getvalue())
+        answer = json.loads(out.getvalue())
+        check_advice(self, answer)
+        return answer
 
     def prepare(self, *args):
         answer = self.scout("prepare", *args)
@@ -728,6 +733,66 @@ class OwnersText(Case):
         self.assertEqual(self.backups(), [])
 
 
+class TheWorker(Case):
+    def about_worker(self, command, *args):
+        return self.kaz(command, "--run", self.run_id, "--role", "scout", *args)
+
+    def test_a_retry_is_not_taken_for_sent(self):
+        self.prepare()
+        self.about_worker("sent", "--ref", "task-1")
+        self.assertEqual(self.prepare()["worker"]["ref"], "task-1")
+        self.result("bad")
+        self.assertEqual(self.review()["worker"]["ref"], "")
+        self.assertIn("Nobody is reading", self.scout("status")["next"])
+        self.assertIn("kaz scout-prepare", json.dumps(self.kaz("next")["open"]))
+        self.about_worker("sent", "--ref", "task-2")
+        self.assertIn("scout-review", self.scout("status")["next"])
+        rows = self.kaz("report")["worker_times"]["SCOUT"]
+        self.assertEqual([(r["role"], r["provider"], r["result"]) for r in rows],
+                         [("scout", "judge", "unusable result"), ("scout", "judge", "still out")])
+
+    def test_a_failed_scout_starts_again_until_the_limit(self):
+        self.write_settings(limits={"starts": 2})
+        self.prepare()
+        self.about_worker("sent", "--ref", "task-1")
+        answer = self.about_worker("failed", "--reason", "window closed")
+        self.assertEqual((answer["stage"], answer["worker"]["ref"]), ("scout", ""))
+        self.assertIn("window closed", answer["outcome"])
+        self.assertEqual(self.about_worker("failed", "--reason", "again")["stage"], "failed")
+        self.assertEqual(self.about_worker("failed", "--reason", "again")["stage"], "hold")
+        self.assertEqual(self.kaz("report")["worker_starts"]["total"], 2)
+
+    def test_what_it_left_is_judged_first(self):
+        self.prepare()
+        self.result(GOOD)
+        self.assertIn("kaz scout-review", self.about_worker("failed", "--reason", "closed")["next"])
+
+    def test_a_provider_limit_closes_the_run_and_is_remembered(self):
+        self.prepare()
+        answer = self.about_worker("failed", "--reason", "You've hit your usage limit")
+        self.assertEqual((answer["stage"], answer["who_next"]), ("failed", "owner"))
+        self.assertIn("kaz limit --provider judge --clear", answer["next"])
+        self.assertFalse(self.copy.parent.exists())
+        self.assertEqual(self.kaz("next")["provider_limits"], ["judge"])
+        self.assertNotIn("kaz scout-prepare", [one["next"] for one in self.kaz("next")["open"]])
+        answer = self.prepare()
+        self.assertEqual((answer["stage"], answer["who_next"]), ("not_started", "owner"))
+        self.kaz("limit", "--provider", "judge", "--clear")
+        self.assertEqual(self.prepare()["stage"], "scout")
+
+    def test_stop_names_it_and_its_end_is_noted(self):
+        self.prepare()
+        self.about_worker("sent", "--ref", "task-1")
+        answer = self.kaz("pause", "--stop")
+        self.assertEqual(answer["cancel"], [{"task": "SCOUT", "run": self.run_id, "stage": "scout", "worker_ref": "task-1"}])
+        self.assertIn("kaz scout-status", self.about_worker("cancelled")["next"])
+        self.assertIn("Nothing was changed", self.about_worker("cancelled")["outcome"])
+        self.kaz("continue")
+        self.assertEqual(self.prepare()["worker"]["ref"], "")
+        self.about_worker("sent", "--ref", "task-2")
+        self.assertEqual(self.kaz("report")["worker_starts"]["total"], 2)
+
+
 class StatusAndHelper(Case):
     def test_status_follows_the_runs(self):
         self.assertEqual(self.scout("status")["left_to_scout"], 3)
@@ -738,6 +803,7 @@ class StatusAndHelper(Case):
         answer = self.scout("status")
         self.assertEqual((answer["runs"][0]["proposed"], answer["runs"][0]["accepted"], answer["left_to_scout"]),
                          (1, 0, 2))
+        self.assertTrue(Path(answer["runs"][0]["proposal"]).is_file())
         self.accept()
         self.assertEqual(self.scout("status")["runs"][0]["accepted"], 1)
         self.assertEqual(self.scout("status"), self.scout("status"))
@@ -808,6 +874,7 @@ class Entries(Case):
                                    "check": {"instanceId": "judge", "model": "m-check"}, "scout": {"model": "m"}})
         self.assertIn("roles.scout", self.kaz("check")["outcome"])
         self.assertIn("roles.scout", self.scout("prepare")["outcome"])
+        self.assertIn("roles.scout", json.dumps(self.kaz("next")["open"]))  # and the other tasks go on
 
     def test_standalone_command_line(self):
         def run(*args):

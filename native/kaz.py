@@ -14,14 +14,15 @@ Commands
   prepare   start a task: private working copy and instructions for BUILD
   sent      remember which worker received the instructions
   failed    a worker could not do its work: start it again, or park the task
+  cancelled a worker that an answer asked to cancel has ended
   overdue   workers that are over their time
   gate      turn BUILD's work into a candidate commit and verify it
-  verdict   read the reviewer's result and decide what happens next
+  verdict   read the result of CHECK or AUDIT and decide what happens next
   decide    record a decision of the owner and make it effective
   status    where the runs stand now
   report    what was achieved, what waits for the owner, how many workers were started
   history   the story of one task, or the latest events of all
-  postpone, resume, move, skip, done    change the task list for the owner
+  postpone, resume, move, skip, done    change the task list for the owner (add and edit: listing.py)
   pause     start nothing new; with --stop, nothing moves until the owner continues
   continue  lift a pause or a stop
   mode      whether to keep starting tasks without asking the owner
@@ -33,8 +34,10 @@ Commands
 Every command answers with one JSON object and exit code 0, also when it stops for a reason.
 
 Command modules
-  More commands live in sibling modules: cleanup (clean), delivery (batch, publish, ci, ...) and
-  scout. A missing module is fine. A broken one costs only its own commands, and doctor names it.
+  More commands live in sibling modules: cleanup (clean), delivery (batch, publish, ci, ...),
+  scout, listing (add, edit) and workers (limit). A missing module is fine, except workers. A broken
+  one costs only its own commands, and doctor names it. audit and guidance are parts of this file
+  that stand on their own: when and how AUDIT looks, and what an answer recommends as next step.
   A module offers:
 
     COMMANDS   {name: (add_arguments(parser), handler(settings, args) -> dict)}
@@ -45,8 +48,13 @@ Command modules
                report, which gives the stored time its period starts with ("" = the beginning)
     keep_folder(settings, record, name)     optional; about a folder under <home>/work that belongs
                to no run: None = not this module's, "" = clean may delete it, a text = why it stays
+    open_items(settings, record, tasks, waiting, idle) -> [guidance.item(...)]    optional; what of the
+               module's is open, for next. `waiting` are the verified tasks that can be published;
+               `idle`: no task can start and no worker is at work
+    notes(settings) -> [text]               optional; what the owner should know, for check and doctor
+    failed(settings, record, run id, reason, limited) -> dict    for a module with a worker of its own
 
-  A module with a worker of its own (roles scout and audit) keeps its runs as events whose `run`
+  A module with a worker of its own (role scout) keeps its runs as events whose `run`
   is empty and whose data has {ROLE: run id, "state": {"stage", "worker", ...}}; the latest one
   counts and stage "out" means the worker is out. `kaz sent --role ROLE` then adds ref and sent_at to
   state["worker"], and status and overdue show it.
@@ -98,10 +106,14 @@ if minimum.problem():  # before anything that an older Python could not even loa
                       "next": "Install it, then run the same command again."}))
     sys.exit(0)
 
+import audit  # noqa: E402  (these three use this file, so they only look at it when they are called)
+import guidance  # noqa: E402
 import record as rec  # noqa: E402
 import tasks as task_list  # noqa: E402
+import workers  # noqa: E402
 
-MODULES = ("cleanup", "delivery", "scout")
+MODULES = ("cleanup", "delivery", "scout", "listing", "workers")
+OWN_FILES = ("kaz", "record", "tasks", "audit", "guidance", *MODULES)
 SECRET_NAMES = r"(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL)"
 DEFAULTS = {
     "target": "main",
@@ -113,6 +125,7 @@ DEFAULTS = {
     "never_publish": [],
     "max_changed_lines": 800,
     "limits": {"repairs": 3, "starts": 10},
+    "audit": "risk",
     "build_notes": "",
     "env_drop": SECRET_NAMES,
     "diff_in_brief": 60000,
@@ -121,10 +134,13 @@ DESK = ".kaz"  # the folder in a working copy where instructions and results are
 BRIEF, RESULT = "brief.md", "result.json"
 RESULT_LIMIT = 200_000  # bytes
 NOTES_IN_BRIEF = 12_000  # characters
-WORKING = ("build", "check")  # stages of a run; the others are "parked" and:
-MODULE_ROLES = ("scout", "audit")  # optional workers whose runs a command module keeps, as events
+FINDING_SHOWN = 4000  # characters of one finding in an answer; the record always has all of it
+REVIEWS = ("check", "audit")
+WORKING = ("build", *REVIEWS)  # stages of a run; the others are "parked" and:
 FINISHED = ("verified", "dropped", "superseded")
-AFTER = {"build": "gate", "check": "verdict"}  # the command that reads each worker's result
+MODULE_ROLES = ("scout",)  # workers whose runs a command module keeps, as events
+AFTER = {"build": "gate", "check": "verdict", "audit": "verdict"}  # the command that reads each worker's result
+REVIEWED = {"review": "The reviewer", "audit": "The auditor"}  # where findings come from that the owner may accept
 LOCKS = ".locks"
 MODES = {"run_until_blocked": "Keep starting tasks without asking, until nothing can start.",
          "single": "Ask the owner before each new task."}
@@ -170,8 +186,9 @@ def load_settings(path):
             "\"home\" must be outside the project folder, so the project itself is never touched")
     roles = s.get("roles")
     require(isinstance(roles, dict) and {"build", "check"} <= set(roles), "Settings need roles.build and roles.check")
-    # scout and audit are optional; one without a provider counts as not wanted.
-    for name in ("build", "check", *(n for n in MODULE_ROLES if (roles.get(n) or {}).get("instanceId"))):
+    require(s["audit"] in audit.WHEN, f"\"audit\" must be one of: {', '.join(audit.WHEN)}")
+    # scout and audit are optional; one without a provider counts as not given.
+    for name in ("build", "check", *(n for n in ("scout", "audit") if (roles.get(n) or {}).get("instanceId"))):
         role = roles[name]
         require(isinstance(role, dict) and role.get("instanceId") and role.get("model"),
                 f"roles.{name} needs instanceId and model")
@@ -180,6 +197,8 @@ def load_settings(path):
         require(seconds(role["timeout"]), f"roles.{name}.timeout must look like \"45 minutes\"")
     require(not provider_names(roles["build"]) & provider_names(roles["check"]),
             "BUILD and CHECK must use different providers")
+    require(s["audit"] == "never" or not provider_names(roles["build"]) & provider_names(role_spec(s, "audit")),
+            "BUILD and AUDIT must use different providers")
     for item in s["checks"]:
         require(isinstance(item, dict) and item.get("name") and isinstance(item.get("argv"), list) and item["argv"],
                 "Each check needs a name and an argv list")
@@ -187,6 +206,12 @@ def load_settings(path):
         require(isinstance(s["regression"].get("argv"), list) and "{tests}" in s["regression"]["argv"],
                 "regression.argv must be a list containing \"{tests}\"")
     return s
+
+
+def role_spec(settings, role):
+    """The settings of a role. AUDIT without its own is done by another worker with CHECK's."""
+    own = settings["roles"].get(role) or {}
+    return own if own.get("instanceId") else settings["roles"]["check"]
 
 
 def provider_names(role):
@@ -419,10 +444,15 @@ def read_result(folder, problem_with):
         return dict(pairs)
 
     try:
-        value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        return None, (f"it is not UTF-8 text: byte 0x{raw[exc.start]:02x} at position {exc.start} cannot be read. "
+                      "Save the file as UTF-8, not in the code page of the console")
+    try:
+        value = json.loads(text, object_pairs_hook=unique)
         json.dumps(value, ensure_ascii=False).encode("utf-8")  # refuses broken characters that JSON lets through
-    except UnicodeError:
-        return None, "it is not valid UTF-8 text"
+    except UnicodeEncodeError:
+        return None, "it is not valid UTF-8 text: it has half of a character written as \\ud800 or similar"
     except (ValueError, RecursionError) as exc:
         return None, f"it is not valid JSON ({exc})"
     if not isinstance(value, dict):
@@ -437,12 +467,14 @@ def _is_text_list(value, count, size):
 
 
 def build_result_problem(value):
-    if set(value) != {"summary", "regression_tests", "blocked"}:
-        return "it must have exactly the fields summary, regression_tests and blocked"
+    if set(value) - {"not_proven"} != {"summary", "regression_tests", "blocked"}:
+        return "it must have exactly the fields summary, regression_tests and blocked, and may have not_proven"
     if not isinstance(value["summary"], str) or not isinstance(value["blocked"], str):
         return "summary and blocked must be texts"
     if not _is_text_list(value["regression_tests"], 200, 500):
         return "regression_tests must be a list of file paths"
+    if not _is_text_list(value.get("not_proven", []), 20, 500):
+        return "not_proven must be a list of at most 20 texts, each at most 500 characters"
     return None
 
 
@@ -454,8 +486,8 @@ def check_result_problem(value, candidate):
         return f"it is about a different commit; the one to review is {candidate}"
     if value["verdict"] not in ("PASS", "FIX", "HOLD"):
         return "verdict must be PASS, FIX or HOLD"
-    if not _is_text_list(value["findings"], 50, 4000):
-        return "findings must be a list of at most 50 texts, each at most 4000 characters"
+    if not _is_text_list(value["findings"], 50, RESULT_LIMIT):
+        return "findings must be a list of at most 50 texts, none of them empty"
     if (value["verdict"] == "PASS") != (not value["findings"]):
         return "PASS must have no findings; FIX and HOLD need at least one"
     return None
@@ -501,15 +533,26 @@ def read_notes(settings):
     return text if len(text) <= NOTES_IN_BRIEF else "[older notes left out]\n" + text[-NOTES_IN_BRIEF:]
 
 
+def regression_rules(settings):
+    """What the gate will ask of a fix, said before the work and not after it."""
+    where, runnable = ", ".join(settings["test_paths"]), settings["regression"].get("match")
+    rules = ["This is a fix: add a regression test that fails before your change and passes after it."
+             + (f" Test files are those that fit: {where}" if where else "")]
+    if runnable:
+        rules.append(f"The host proves the fix with a command that can run only these test files: {', '.join(runnable)}. At least one "
+                     "file you add or change must be such a file, and regression_tests must list it.")
+    else:
+        rules.append("regression_tests must list at least one test file you added or changed.")
+    return rules
+
+
 def build_brief(settings, repo, state, folder, correction=""):
-    needs_test = state["task"]["kind"] in settings["require_regression_for"] and settings["regression"]
     rules = [
         "Follow the project's conventions.",
         "Change only what the task needs, inside the allowed areas. Test files may be added or changed.",
         "Do not commit, push, create branches or change Git settings. The host creates the commit.",
         "Do not weaken, skip or delete existing tests.",
-        *(["This is a fix: add a regression test that fails before your change and passes after it."]
-          if needs_test else []),
+        *(regression_rules(settings) if needs_regression(settings, state["task"]) else []),
         "Run the relevant tests yourself before you finish.",
         "Do not hand the work to other agents.",
         f"The {DESK} folder holds only these instructions and your result. Nothing in it becomes part of the change.",
@@ -529,35 +572,55 @@ def build_brief(settings, repo, state, folder, correction=""):
         "Points to resolve in the earlier work:\n" + bullets(findings) if findings else "",
         result_section(folder, '{"summary": "what you changed and why",\n'
                                ' "regression_tests": ["relative paths of the test files you added or changed"],\n'
+                               ' "not_proven": ["what you could not test, if anything"],\n'
                                ' "blocked": ""}', correction),
+        "not_proven is a list of short, honest sentences for the reviewer and the owner. Leave it empty ([]) when you saw "
+        "everything work.",
         "If the task is already done, cannot be done within these rules, or needs a decision from the owner, "
         "change nothing and set blocked to the reason and what you recommend.",
     ]
     return "\n\n".join(filter(None, sections)) + "\n"
 
 
-def check_brief(settings, repo, state, folder, correction=""):
-    """Holds what the host knows for certain. BUILD's own account is left out on purpose."""
+def copy_section(state):
+    return (f"It is a private copy of the project at candidate commit {state['candidate']}. You may read and run anything "
+            "in it. Whatever you change is discarded; do not try to fix the code. Do not hand the review to other agents.")
+
+
+def review_facts(settings, repo, state):
+    """What the host knows for certain about a candidate, and what BUILD admits. BUILD's own account of its
+    work is left out on purpose."""
     diff = repo.git("diff", "--no-ext-diff", "--no-textconv", state["base"], state["candidate"], raw=True)
     limit = settings["diff_in_brief"]
     shown = diff if len(diff) <= limit else diff[:limit] + "\n[diff cut here; read the files in the working copy]"
-    sections = [
-        "You are CHECK, an independent reviewer in an automated pipeline.",
-        place_section(repo, folder, state["candidate"]),
-        f"It is a private copy of the project at candidate commit {state['candidate']}. You may read and run anything "
-        "in it. Whatever you change is discarded; do not try to fix the code. Do not hand the review to other agents.",
-        "Decide whether the candidate meets the acceptance criteria, is correct, stays within the task, and "
-        "introduces no regression. Judge the code and the evidence yourself. Passing tests alone are not proof.",
-        "Task, in the owner's words (JSON):\n" + task_view(state),
+    open_claims = (state["last_result"] or {}).get("not_proven") or []
+    return [
         "Allowed areas: " + ", ".join(allowed_areas(state)),
         "Decisions by the owner, not open for review:\n" + bullets(state["decisions"]) if state["decisions"] else "",
         "Changed files:\n" + "\n".join(state["changed"]),
         "What the host verified:\n" + bullets(state["evidence"]),
-        "Diff from the base:\n" + shown,
-        result_section(folder, f'{{"commit": "{state["candidate"]}",\n "verdict": "PASS or FIX or HOLD",\n'
-                               ' "findings": ["one text per finding"]}', correction),
-        "PASS has no findings. FIX lists concrete problems the builder can repair. "
-        "HOLD lists what needs the owner's decision.",
+        "What BUILD says it could not prove. Check these yourself:\n" + bullets(open_claims) if open_claims else "",
+        "Diff from the base:\n" + shown]
+
+
+def review_result_section(state, folder, correction):
+    shape = (f'{{"commit": "{state["candidate"]}",\n "verdict": "PASS or FIX or HOLD",\n'
+             ' "findings": ["one text per finding"]}')
+    return (result_section(folder, shape, correction) + "\n\nPASS has no findings. FIX lists concrete problems the builder can "
+            "repair. HOLD lists what needs the owner's decision.")
+
+
+def check_brief(settings, repo, state, folder, correction=""):
+    sections = [
+        "You are CHECK, an independent reviewer in an automated pipeline.",
+        place_section(repo, folder, state["candidate"]),
+        copy_section(state),
+        "Decide whether the candidate meets the acceptance criteria, is correct, stays within the task, and "
+        "introduces no regression. Judge the code and the evidence yourself. Passing tests alone are not proof.",
+        "When you find a gap, look for every other place with the same gap and name them all in one finding.",
+        "Task, in the owner's words (JSON):\n" + task_view(state),
+        *review_facts(settings, repo, state),
+        review_result_section(state, folder, correction),
     ]
     return "\n\n".join(filter(None, sections)) + "\n"
 
@@ -590,6 +653,10 @@ def new_state(settings, task, run_id, base, *, reuse=None, restore=None, forced=
         "builders": [],         # providers that worked on the code, so none of them reviews it
         "seen": [],             # trees already rejected
         "findings": [], "findings_from": "", "accepted": [],  # open points, their source, numbers the owner accepted
+        "owner_accepted": [],   # the texts of those accepted for the current candidate, from any review of it
+        "rounds": [],           # what each repair was about, to recommend something when they are used up
+        "audit_asked": "", "audit_why": "", "audited": "",  # the owner's wish, the reason, the commit that passed
+        "late": "",             # a note when the worker that reported last was over its time
         "outside": [],          # changed paths outside the allowed areas at the last gate
         "extra_areas": [], "decisions": [],
         "last_result": None,    # BUILD's last usable result, for checking the same work again
@@ -613,8 +680,7 @@ def fingerprints(settings):
     def digest(*paths):
         return hashlib.sha256(b"".join(Path(p).read_bytes() for p in paths)).hexdigest()
     return {"the settings file": digest(settings["file"]),
-            "the helper": digest(*(HERE / f"{name}.py" for name in ("kaz", "record", "tasks", *MODULES)
-                                   if (HERE / f"{name}.py").is_file()))}
+            "the helper": digest(*(HERE / f"{name}.py" for name in OWN_FILES if (HERE / f"{name}.py").is_file()))}
 
 
 def tool_changes(settings, state):
@@ -662,7 +728,7 @@ class Run:
         worker = state["worker"]
         folder = Path(worker["folder"])
         fresh = state["todo"] == "handoff"
-        if fresh and worker["role"] == "check":
+        if fresh and worker["role"] in REVIEWS:
             private_copy(self.settings["project"], folder, state["candidate"], state["ref"])
         elif fresh and not state["copied"]:
             restore = state.get("restore")  # runs started by an earlier version do not have it
@@ -688,12 +754,13 @@ class Run:
         require(task_list.signature(task) == self.state["signature"],
                 f"{key} changed in the list while it was running. Undo the change, or raise rev and prepare it again.")
         held = held_by_list(self.state, task)
-        require(not held, held)
+        require(not held, held, held_step(self.state["run"], task), "orchestrator")
 
-    def require_independent_reviewer(self):
-        role = self.settings["roles"]["check"]
-        require(not provider_names(role) & set(self.state["builders"]),
-                f"{role['instanceId']} worked on this code, so it cannot review it. Choose another provider for CHECK.")
+    def require_independent_reviewer(self, role="check"):
+        spec = role_spec(self.settings, role)
+        require(not provider_names(spec) & set(self.state["builders"]),
+                f"{spec['instanceId']} worked on this code, so it cannot review it. Choose another provider for {role.upper()}.",
+                "The owner changes the role in the settings. Then run the same command again.")
 
     def require_candidate_in_place(self):
         require(self.repo.resolve(self.state["ref"]) == self.state["candidate"],
@@ -701,18 +768,22 @@ class Run:
 
     # ------------------------------------------------------------ moves
 
-    def hand_off(self, role, outcome, correction=""):
-        state, limit = self.state, self.settings["limits"]["starts"]
+    def hand_off(self, role, outcome, correction="", *, despite_limit=False):
+        """Give the work to a fresh worker, unless its provider is known to refuse work now."""
+        state, limit, spec = self.state, self.settings["limits"]["starts"], role_spec(self.settings, role)
+        provider = spec["instanceId"]
+        if not despite_limit and provider in workers.limited(self.record):
+            return self.park(f"{outcome} {role.upper()} waits, because {provider} is at its limit.", resume=role, provider=provider)
         if state["starts"] >= limit:
-            return self.park(f"The limit of {limit} worker starts for one task was reached.", resume=role)
+            return self.park(f"The limit of {limit} worker starts for one task was reached.", resume=role, why="starts")
         state["starts"] += 1
-        spec = self.settings["roles"][role]
-        if role == "check":
+        if role in REVIEWS:
             state["reviews"] += 1
-            folder, write_brief = self.folder / f"review-{state['reviews']}", check_brief
+            folder = self.folder / f"{'review' if role == 'check' else role}-{state['reviews']}"
         else:
-            folder, write_brief = self.folder / "build", build_brief
+            folder = self.folder / "build"
             state["builders"] = sorted({*state["builders"], *provider_names(spec)})
+        write_brief = {"build": build_brief, "check": check_brief, "audit": audit.brief}[role]
         worker = {"role": role, "providerInstanceId": spec["instanceId"], "model": spec["model"],
                   "options": spec.get("options", []), "runtimeMode": spec["runtimeMode"], "timeout": spec["timeout"],
                   "folder": str(folder), "worker_message": worker_message(state, role, folder), "ref": "",
@@ -720,9 +791,15 @@ class Run:
         state.update(stage=role, outcome=outcome, worker=worker, todo="handoff", unanswered=0, recheck=False, hold=None)
         self.tell("sent", "helper", f"Instructions for {role.upper()} on {spec['instanceId']} / {spec['model']}", **worker)
 
+    def received(self, role, summary, **data):
+        """A worker has ended and left something. Notes who it was and how long it took."""
+        worker = self.state["worker"]
+        self.state["late"] = workers.late_report(role, worker) if worker else ""
+        self.tell("received", role, summary, **(workers.report_of(role, worker) if worker else {}), **data)
+
     def ask_again(self, role, problem):
         """The result file is unusable. The work itself was not judged, so this is not a repair."""
-        self.tell("received", role, f"Unusable result file: {problem}")
+        self.received(role, f"Unusable result file: {problem}", problem=problem)
         self.hand_off(role, f"{role.upper()}'s result file could not be used: {problem}.", correction=problem)
 
     def no_result(self):
@@ -731,7 +808,7 @@ class Run:
         state["unanswered"] += 1
         self.tell("received", role, f"No result file from {role.upper()} yet")
         if state["unanswered"] >= self.settings["limits"]["starts"]:
-            self.park(f"{role.upper()} left no result file, asked {state['unanswered']} times.", resume=role)
+            self.park(f"{role.upper()} left no result file, asked {state['unanswered']} times.", resume=role, why="silent")
         self.commit()
         note = (f"{role.upper()} has not written {DESK}/{RESULT}. If it is still working, wait. If it has ended, "
                 "start it again with the same message.")
@@ -743,25 +820,69 @@ class Run:
     def repair(self, findings, source):
         state, limit = self.state, self.settings["limits"]["repairs"]
         self.set_findings(findings, source)
+        state.setdefault("rounds", []).append({"source": source, "files": self.files_named_in(findings)})
         if state["repairs"] >= limit:
-            return self.park(f"All {limit} repairs were used and points are still open.", resume="build")
+            return self.park(f"All {limit} repairs were used and points are still open.", resume="build", why="repairs")
         state["repairs"] += 1
         self.tell("repair", "helper", f"Repair {state['repairs']} of {limit}", findings=findings, source=source)
-        who = {"gate": "The gate", "review": "The reviewer"}.get(source, "Delivery")
+        who = {"gate": "The gate", **REVIEWED}.get(source, "Delivery")
         self.hand_off("build", f"{who} found {len(findings)} point(s). Back to BUILD, repair {state['repairs']} of {limit}.")
 
-    def park(self, reason, *, resume, work=True, provider=""):
-        """Wait for the owner. `resume` is where a decision continues: build, check or gate.
-        `provider` is named when it is the one that cannot work now."""
+    def correct(self, findings):
+        """Only the result's list is wrong, not the work, so this costs a worker start but no repair."""
+        self.set_findings(findings, "gate")
+        self.hand_off("build", "The gate could not use BUILD's list of regression tests. The work was not judged, so no repair "
+                               "was used. Back to BUILD.")
+
+    def files_named_in(self, findings):
+        names = self.repo.git("ls-tree", "-r", "--name-only", self.state["candidate"] or self.state["base"]).splitlines()
+        return guidance.named_files(findings, {*names, *self.state["changed"]})
+
+    def park(self, reason, *, resume, work=True, provider="", why=""):
+        """Wait for the owner. `resume` is where a decision continues: a role or gate. `provider` is named
+        when it is the one that cannot work now. `why` is the kind of reason, for the recommendation."""
         self.state.update(stage="parked", outcome=reason, worker=None, todo="", recheck=False,
-                          hold={"resume": resume, "work": work, "provider": provider})
+                          hold={"resume": resume, "work": work, "provider": provider, "why": why})
         self.tell("parked", "helper", reason, findings=self.state["findings"], resume=resume)
 
     def check_same_work_again(self, outcome):
         self.state.update(stage="build", outcome=outcome, worker=None, todo="", recheck=True, seen=[], hold=None)
 
+    def forget_worker(self, *, to_cancel):
+        """Nobody is on the instructions any more. Returns the name of the worker that was, if there was one."""
+        worker = self.state["worker"]
+        ref = worker["ref"] if worker else ""
+        if ref:
+            if to_cancel:
+                self.state["cancel"] = {"role": worker["role"], "worker_ref": ref}
+            worker.update(ref="", cancelled=True)
+            worker.pop("sent_at", None)
+        return ref
+
+    def give_up(self, outcome, reason):
+        self.finish("dropped", outcome)
+        self.tell("decision", "owner", outcome, reason=reason, dropped=True)
+
     def finish(self, stage, outcome):
         self.state.update(stage=stage, outcome=outcome, worker=None, todo="", recheck=False, hold=None)
+
+    def review_passed(self, role, accepted=False):
+        """A review found nothing, or the owner accepted what it found. Risky work is audited after CHECK."""
+        state = self.state
+        if role == "audit":
+            state["audited"] = state["candidate"]
+            passed = "the gate and the independent review" if accepted else "the gate, the independent review and the audit all"
+        else:
+            why = audit.why_needed(self.settings, self.repo, state)
+            if why:
+                return self.start_audit(why, "The owner accepted every point of the review." if accepted else "The review passed.")
+            passed = "the gate" if accepted else "the gate and the independent review both"
+        self.verify(f"Verified: {passed} passed{' and the owner accepted every point the reviewer raised' if accepted else ''}.")
+
+    def start_audit(self, why, outcome):
+        self.require_independent_reviewer("audit")
+        self.state["audit_why"] = why
+        self.hand_off("audit", f"{outcome} It also needs an audit, because {why}.")
 
     def verify(self, outcome):
         state = self.state
@@ -777,35 +898,59 @@ def short(text, limit=300):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def card(state, mode="running"):
-    """The short answer about a run. Built from saved state only, so asking again answers the same."""
+def in_full(text):
+    """A finding as it was written. It is prose for the owner; only an extreme length is cut, and that is said."""
+    text = text.strip()
+    if len(text) <= FINDING_SHOWN:
+        return text
+    return f"{text[:FINDING_SHOWN]}… [cut here: {FINDING_SHOWN} of {len(text)} characters; the record has all of it]"
+
+
+def shown_findings(state, full):
+    """Numbered open points. In a short answer the end of a long one is replaced by where to read it."""
+    points, whole = open_findings(state), f"kaz status --task {state['task']['id']}"
+    if full:
+        return [f"{n}. {in_full(text)}" for n, text in points]
+    lines = [f"{n}. {short(text)}" + (f" (in full: {whole})" if len(" ".join(text.split())) > 300 else "") for n, text in points]
+    return lines[:12] + ([f"and {len(lines) - 12} more, see: {whole}"] if len(lines) > 12 else [])
+
+
+def card(state, mode="running", full=False):
+    """The answer about a run. Built from saved state only, so asking again answers the same."""
     task, stage = state["task"], state["stage"]
     answer = {"task": task["id"], "title": task["title"], "rev": task["rev"], "run": state["run"], "stage": stage,
-              "outcome": short(state["outcome"], 700)}
-    findings = [f"{n}. {short(text)}" for n, text in open_findings(state)]
+              "outcome": in_full(state["outcome"]) if full else short(state["outcome"], 700)}
+    findings = shown_findings(state, full)
     if findings and stage in ("build", "parked"):
-        answer["findings"] = findings[:12] + ([f"and {len(findings) - 12} more in history"] if len(findings) > 12 else [])
+        answer["findings"] = findings
+    if state.get("late"):
+        answer["late"] = state["late"]
     if stage == "verified":
         answer |= {"candidate": state["candidate"], "ref": state["ref"]}
     if stage == "parked" and state["hold"].get("provider"):
         answer["provider_limit"] = state["hold"]["provider"]
+    if stage == "parked":
+        answer |= {"recommend": guidance.recommend(state)[1], "options": guidance.options(state)}
     answer |= next_step(state, mode, bool(findings))
-    cancel = state.get("cancel")
-    if cancel:
-        named = f" ({cancel['worker_ref']})" if cancel["worker_ref"] else ", if one was started"
+    cancel = state.get("cancel") or {}
+    if cancel.get("worker_ref"):  # without a name nobody started one
         answer |= {"cancel_worker": cancel, "worker_ref": cancel["worker_ref"],
-                   "next": f"Cancel this worker first: the {cancel['role'].upper()} worker of this run{named}. "
-                           "It must have ended before the next step. Then: " + answer["next"]}
+                   "next": f"Cancel this worker first: the {cancel['role'].upper()} worker of this run ({cancel['worker_ref']}). When it "
+                           f"has ended, run: {cancelled_command(state['run'], cancel['role'])}. Then: " + answer["next"]}
     return answer
+
+
+def cancelled_command(run_id, role):
+    return f"kaz cancelled --run {run_id} --role {role}"
 
 
 def next_step(state, mode, has_findings):
     stage, run_id, worker = state["stage"], state["run"], state["worker"]
     if stage == "verified":
-        return {"who_next": "orchestrator", "next": "Continue with the next task. When enough tasks are verified, or "
-                                                    "nothing else can start, publish them together. Run: kaz batch"}
+        return {"who_next": "orchestrator", "next": "Run: kaz next. It starts the next task, and says when to publish what "
+                                                    "is verified with: kaz batch"}
     if stage in FINISHED:
-        return {"who_next": "orchestrator", "next": "Nothing more happens in this run. Continue with the next task."}
+        return {"who_next": "orchestrator", "next": "Nothing more happens in this run. Run: kaz next"}
     if stage == "parked":
         provider = state["hold"].get("provider")
         if provider:
@@ -813,7 +958,7 @@ def next_step(state, mode, has_findings):
                                                  "again, or the owner chose another provider in the settings, run: "
                                                  f"kaz decide --run {run_id} --continue --reason TEXT"}
         choices = ["--continue (try again with the owner's answer)", '--criteria "NEW TEXT"', "--allow-area PATH", "--drop"]
-        if state["findings_from"] == "review" and has_findings:
+        if state["findings_from"] in REVIEWED and has_findings:
             choices.insert(1, "--accept-finding N (it is fine as it is)")
         return {"who_next": "owner", "next": f"The owner decides, then run: kaz decide --run {run_id} --reason TEXT "
                                              f"with one of {', '.join(choices)}. Other tasks continue."}
@@ -823,18 +968,18 @@ def next_step(state, mode, has_findings):
                         "Nothing moves until the owner says so and you run: kaz continue"}
     if state["todo"]:
         return {"who_next": "orchestrator",
-                "next": f"The last command was interrupted. Run it again, or: kaz gate --run {run_id}"}
+                "next": f"The last command was interrupted. Run it again, or: kaz {AFTER[stage]} --run {run_id}"}
     if state["recheck"]:
         return {"who_next": "orchestrator",
                 "next": f"Run: kaz gate --run {run_id}. It checks the work that is already there; start no worker."}
     return {"who_next": stage,
             "next": f"Send worker_message to {stage.upper()}. When it has ended, run: kaz {AFTER[stage]} --run {run_id}",
-            "worker": {k: v for k, v in worker.items() if k not in ("brief", "sent_at")}}
+            "worker": {k: v for k, v in worker.items() if k not in ("brief", "sent_at", "cancelled")}}
 
 
 def brief_list(cards):
     """One line per run, for answers about many."""
-    keys = ("task", "title", "rev", "run", "stage", "outcome", "who_next", "stopped_by_owner", "provider_limit")
+    keys = ("task", "title", "rev", "run", "stage", "outcome", "who_next", "stopped_by_owner", "provider_limit", "late")
     return [{k: c[k] for k in keys if k in c} | {"worker_ref": c.get("worker_ref") or c.get("worker", {}).get("ref", "")}
             for c in cards]
 
@@ -876,15 +1021,24 @@ def pause(record, stop=False):
                 "who_next": "orchestrator", "next": "Finish the running tasks. To lift it, run: kaz continue",
                 "running": working_runs(record, mode)}
     return {"mode": mode, "outcome": "Stopped. Nothing moves.", "who_next": "orchestrator",
-            "next": "Cancel the workers of these runs. To lift it, run: kaz continue", "cancel": working_runs(record, mode)}
+            "next": "Cancel the worker of every run in `cancel`, and for each run: kaz cancelled --run RUN --role STAGE. "
+                    "When the owner wants to go on, run: kaz continue",
+            "cancel": working_runs(record, mode) + module_worker_rows(record)}
+
+
+def module_worker_rows(record):
+    """Workers of command modules in the form of brief_list."""
+    return [{"task": role.upper(), "run": run_id, "stage": role, "worker_ref": worker.get("ref", "")}
+            for (role, run_id), worker in module_workers(record).items()]
 
 
 def lift_pause(record):
     if owner_mode(record) != "running":
         record.write([rec.event("continued", "owner", "Continued by the owner")])
     return {"mode": "running", "outcome": "Nothing is paused.", "who_next": "orchestrator",
-            "next": "For each running task whose worker is no longer working, run kaz gate (stage build) or kaz verdict "
-                    "(stage check) and follow the answer. Then: kaz next", "running": working_runs(record, "running")}
+            "next": "For each run in `running`: if its worker is still working, leave it; otherwise run kaz status --task TASK "
+                    "(for SCOUT: kaz scout-status) and start the worker it names. Then: kaz next",
+            "running": working_runs(record, "running") + module_worker_rows(record)}
 
 
 # ---------------------------------------------------------------- locking
@@ -966,49 +1120,78 @@ def activity(record, tasks):
         if state["run"] in held:
             facts.pop(key, None)  # the list says what it is now; it occupies no worker and no files
         elif stage in WORKING:
-            facts[key] = {"stage": "running", "areas": allowed_areas(state)}
+            facts[key] = {"stage": "running", "areas": allowed_areas(state), "reason": what_happens(state)}
         elif stage == "parked":
             facts[key] = {"stage": "parked", "areas": allowed_areas(state), "reason": short(state["outcome"], 200),
                           "work": state["hold"]["work"]}
         elif stage == "verified":
-            facts[key] = {"stage": out or "verified", "areas": allowed_areas(state)}
+            facts[key] = {"stage": out or "verified", "areas": allowed_areas(state),
+                          "set_aside": key in tasks and bool(held_by_list(state, tasks[key]))}
         elif stage == "dropped":
             # Still ready in the list, but the owner gave it up: it must not come back on its own.
-            facts[key] = {"stage": "parked", "work": False,
+            facts[key] = {"stage": "parked", "work": False, "dropped": True,
                           "reason": "you dropped its last run. Postpone it, or start it again with prepare --force."}
     return facts
+
+
+def what_happens(state):
+    """Where a running task stands, so that nobody waits for a worker that was never started."""
+    role, worker = state["stage"].upper(), state["worker"]
+    if state["recheck"] or state["todo"] or not worker:
+        return f"It waits for: kaz {AFTER[state['stage']]} --run {state['run']}."
+    if worker["ref"]:
+        return "A worker is on it now."
+    return f"Its {role} worker has not been started. See: kaz status --task {state['task']['id']}."
+
+
+def to_publish(tasks, facts):
+    """Verified tasks that a batch may take, in list order."""
+    return [task["id"] for task in task_list.ordered(tasks) if task["state"] != "done"
+            and facts.get(task["id"], {}).get("stage") == "verified" and not facts[task["id"]]["set_aside"]]
+
+
+def publishing(settings, waiting):
+    """The rules by which verified work leaves this computer, so the Orchestrator knows when to propose a batch."""
+    answer = {"parallel": settings.get("parallel", 2), "verified_waiting": len(waiting)}
+    delivery = command_modules()[0].get("delivery")
+    if hasattr(delivery, "options"):
+        try:
+            chosen = delivery.options(settings)
+        except Hold as exc:  # wrong settings for publishing must not hide where the work stands
+            return answer | {"publishing_problem": str(exc)}
+        answer |= {name: chosen[name] for name in ("batch_size", "publish", "auto_merge")}
+    return answer
 
 
 def next_tasks(settings, record, limit=30):
     tasks, mode = task_list.load(settings["tasks"]), owner_mode(record)
     facts = activity(record, tasks)
-    picked = task_list.eligible(tasks, facts, settings)
+    picked = task_list.eligible(tasks, facts, settings, blocked=workers.why_no_build(settings, record))
+    waiting = to_publish(tasks, facts)
     rows = {key: {"task": key, "title": tasks[key]["title"], "why": result["reason"]} for key, result in picked.status.items()}
     rest = [rows[key] for key, result in picked.status.items() if result["status"] not in ("start", "done")]
-    answer = {"mode": mode, "run_mode": run_mode(record), "start": [rows[key] for key in picked.start], "not_now": rest[:limit]}
+    answer = {"mode": mode, "run_mode": run_mode(record), "start": [rows[key] for key in picked.start], "not_now": rest[:limit],
+              **publishing(settings, waiting)}
     if len(rest) > limit:
         answer["more"] = f"{len(rest) - limit} more, see: kaz list"
-    limited = sorted({r["hold"]["provider"] for r in record.runs() if r["stage"] == "parked" and r["hold"].get("provider")})
-    if limited:
-        answer["provider_limits"] = limited
-    unpublished = [key for key, result in picked.status.items() if result["status"] == "publish"]
-    if unpublished:
-        answer["to_publish"] = unpublished
+    limited, late = sorted(workers.limited(record)), workers.late_note(workers.overdue(record))
+    answer |= ({"provider_limits": limited} if limited else {}) | ({"to_publish": waiting} if waiting else {}) | (
+        {"late": late} if late else {})
     if mode != "running":
         return answer | {"start": [], "would_start": answer["start"], "who_next": "owner",
                          "next": f"The owner has {mode} the work. Start nothing until they say so and you run: kaz continue"}
-    if picked.start:
-        return answer | {"who_next": "orchestrator", "next": f"Run: kaz prepare --task {picked.start[0]}"}
-    if unpublished:
-        return answer | {"who_next": "orchestrator",
-                         "next": f"Nothing new can start. {len(unpublished)} verified task(s) can be published. Run: kaz batch"}
-    return answer | {"who_next": "owner" if not any(f["stage"] == "running" for f in facts.values()) else "orchestrator",
-                     "next": "Nothing can start now. See the reasons, and kaz status for what is running."}
+    items = guidance.open_items(settings, record, tasks, facts, picked, waiting)
+    who, step = guidance.next_step(tasks, picked.start, items)
+    shown = [{key: value for key, value in one.items() if key != "batch_full"} for one in items]
+    if len(shown) > limit:
+        answer["more_open"] = f"{len(shown) - limit} more, see: kaz status"
+    return answer | {"open": shown[:limit], "who_next": who, "next": step}
 
 
 def list_tasks(settings, record):
     tasks = task_list.load(settings["tasks"])
-    return {"mode": owner_mode(record), "text": task_list.overview(tasks, activity(record, tasks), settings)}
+    blocked = workers.why_no_build(settings, record)
+    return {"mode": owner_mode(record), "text": task_list.overview(tasks, activity(record, tasks), settings, blocked=blocked)}
 
 
 def nothing_to_change(command, tasks, args):
@@ -1050,9 +1233,80 @@ def edit_list(settings, record, args, what, edit):
     held = held_runs(record, task_list.load(settings["tasks"]))
     stopped_now = [r for r in record.runs() if r["task"]["id"] in changed and r["run"] in held]
     if stopped_now:
-        refs = [r["worker"]["ref"] or f"the {r['stage'].upper()} worker of run {r['run']}" for r in stopped_now if r["worker"]]
-        answer["cancel"] = brief_list(card(r) for r in stopped_now)
-        answer["next"] = f"Cancel these workers if they are still running: {', '.join(refs)}. Then run: kaz next"
+        answer |= cancel_answer(stopped_now)
+        for state in stopped_now:
+            release_worker(settings, record, state)
+    return answer
+
+
+def cancel_answer(states):
+    """What to cancel, for runs that were just taken out of the way."""
+    out = [r for r in states if r["worker"]]
+    names = ", ".join(r["worker"]["ref"] or f"the {r['stage'].upper()} worker of run {r['run']}, if one was started" for r in out)
+    steps = " and ".join(cancelled_command(r["run"], r["stage"]) for r in out if r["worker"]["ref"])
+    todo = [f"Cancel these workers if they are still running: {names}." if out else "",
+            f"When they have ended, run: {steps}." if steps else "", "Then run: kaz next" if out else "Run: kaz next"]
+    return {"cancel": brief_list(card(r) for r in states), "next": " ".join(filter(None, todo))}
+
+
+def release_worker(settings, record, state):
+    """The list no longer wants this now: its worker is to be cancelled, so nobody is on the task any more."""
+    with contextlib.suppress(Busy), lock(settings, state["task"]["id"]):
+        run = Run(settings, record, record.run(state["run"]))
+        if run.forget_worker(to_cancel=True):
+            run.commit()
+
+
+def resume(settings, record, args):
+    """Back into the queue. A run that was set aside goes on where it stopped, with a worker that can be started."""
+    answer = edit_list(settings, record, args, "Resumed", lambda book: book.resume(args.task))
+    tasks = task_list.load(settings["tasks"])
+    current = [r for r in record.runs(args.task) if r["stage"] in (*WORKING, "parked") and r["task"]["rev"] == tasks[args.task]["rev"]]
+    if not answer["changed"] or not current:
+        return answer
+    with lock(settings, args.task):
+        run = Run(settings, record, record.run(current[-1]["run"]))
+        run.finish_file_work()
+        state, worker, said = run.state, run.state["worker"], "Resumed."
+        if worker and (worker["ref"] or worker.get("cancelled")) and not has_result(worker):
+            run.forget_worker(to_cancel=True)
+            run.hand_off(state["stage"], f"Resumed. {state['stage'].upper()} starts again.")
+            run.commit()
+            said = state["outcome"]
+        here = card(state, owner_mode(record))
+        if state["stage"] in WORKING and worker and has_result(worker) and state["worker"] is worker:
+            here = without_worker(here) | {"who_next": "orchestrator", "next": f"{worker['role'].upper()} left a result before it was "
+                                           f"stopped. Run: kaz {AFTER[state['stage']]} --run {state['run']}"}
+    return here | {"outcome": said if state["stage"] != "parked" else f"Resumed. It still waits for the owner: {here['outcome']}",
+                   "changed": answer["changed"]}
+
+
+def without_worker(answer):
+    return {key: value for key, value in answer.items() if key != "worker"}
+
+
+def has_result(worker):
+    return (Path(worker["folder"]) / DESK / RESULT).exists()
+
+
+def mark_done(settings, record, args):
+    """Finished without KazT3. An open run would be left behind, so the owner gives it up in the same step or not at all."""
+    key, tasks = args.task, task_list.load(settings["tasks"])
+    current = [r for r in record.runs(key) if r["stage"] in (*WORKING, "parked")] if key in tasks else []
+    if current and not args.drop_run:
+        raise Hold(f"{key} still has an open run (stage {current[-1]['stage']}), so it was not marked done.",
+                   f"If the owner says it is finished without that run, run: kaz done {key} --drop-run. Otherwise go on with it: "
+                   f"kaz status --task {key}")
+    with lock(settings, key) if current else contextlib.nullcontext():
+        answer = edit_list(settings, record, args, "Marked done", lambda book: book.mark_done(key))
+        for state in current:
+            run = Run(settings, record, record.run(state["run"]))
+            run.forget_worker(to_cancel=True)
+            run.give_up("Dropped by the owner: the task was marked done.", "Marked done without it")
+            run.commit()
+    if current:
+        answer["outcome"] = f"Marked done. {len(current)} open run(s) were dropped."
+        answer |= cancel_answer([r for r in current if r["worker"]])
     return answer
 
 
@@ -1074,12 +1328,22 @@ def prepare(settings, record, task_id, reuse=None, force=False):
         facts = activity(record, tasks)
         if reuse:  # the run to continue is no obstacle to itself
             facts.pop(task_id, None)
-        picked = task_list.eligible(tasks, facts, settings)
+        blocked = workers.why_no_build(settings, record)
+        picked = task_list.eligible(tasks, facts, settings, blocked=blocked)
         reason = "" if task_id in picked.start else picked.status[task_id]["reason"]
         if reason and not force:
-            return refused | {"outcome": reason, "who_next": "orchestrator",
-                              "next": "Start another task from kaz next. Only if the owner insists: prepare with --force"}
+            return refused | {"outcome": reason} | refusal_step(settings, tasks[task_id], picked.status[task_id], facts, blocked)
         return start_run(settings, record, tasks[task_id], reuse, overruled=reason)
+
+
+def refusal_step(settings, task, result, facts, blocked):
+    """What to do instead of a start that was refused."""
+    who, step = guidance.step_for(task, result, facts.get(task["id"]))
+    if blocked and result["reason"] == blocked:
+        who, step = "owner", workers.clear_step(settings["roles"]["build"]["instanceId"])
+    elif result["status"] in ("waiting", "queued"):
+        step = f"Start another task: kaz next. Only if the owner insists on this one now: kaz prepare --task {task['id']} --force"
+    return {"who_next": who, "next": step}
 
 
 def existing_run(runs, rev, reuse):
@@ -1115,7 +1379,7 @@ def start_run(settings, record, task, reuse, overruled):
              base=base, title=task["title"], criteria=task["criteria"], areas=task["areas"])
     if overruled:
         run.tell("decision", "owner", f"Started although: {overruled}", forced=True)
-    run.hand_off("build", "Continuing earlier work with BUILD." if reuse else "Ready for BUILD.")
+    run.hand_off("build", "Continuing earlier work with BUILD." if reuse else "Ready for BUILD.", despite_limit=bool(overruled))
     run.commit()
     note = "Replaced run " + ", ".join(r["run"] for r in replaced) + ". Cancel its worker if one is still running."
     return card(run.state) | ({"note": note} if replaced else {})
@@ -1152,7 +1416,8 @@ def remember_worker(run, role, ref):
     require_waiting_for(run, role)
     worker = state["worker"]
     if worker["ref"] != ref:
-        restart = bool(worker["ref"])  # a second worker for the same instructions costs as much as the first
+        # A second worker for the same instructions costs as much as the first.
+        restart = bool(worker["ref"]) or worker.pop("cancelled", False)
         state["starts"] += restart
         worker.update(ref=ref, sent_at=rec.now())
         state["cancel"] = None
@@ -1162,6 +1427,32 @@ def remember_worker(run, role, ref):
     return {"task": run.task["id"], "title": run.task["title"], "run": state["run"], "stage": role,
             "outcome": f"{role.upper()} is working.", "worker_ref": ref, "who_next": role,
             "next": f"When it has ended, run: kaz {AFTER[role]} --run {state['run']}"}
+
+
+def is_limit(reason, said):
+    return said or bool(PROVIDER_LIMIT.search(reason))
+
+
+def worker_cancelled(run, role):
+    """The Orchestrator has ended a worker. Until then, answers keep asking for it."""
+    state, worker, cancel = run.state, run.state["worker"], run.state.get("cancel") or {}
+    asked = cancel.get("worker_ref") if cancel.get("role") == role else ""
+    current = worker["ref"] if worker and worker["role"] == role else ""
+    times = workers.report_of(role, worker) if current else {"role": role}
+    if asked:
+        state["cancel"] = None
+    if current and asked in ("", current):
+        run.forget_worker(to_cancel=False)
+    if asked or current:
+        run.tell("worker", "orchestrator", f"{role.upper()} cancelled: {asked or current}", ref=asked or current, cancelled=True, **times)
+        run.commit()
+    answer = run_card(run.settings, run.record, state)
+    if not (asked or current):
+        return answer | {"note": f"No {role.upper()} worker of this run was known to be out. Nothing was changed."}
+    if state["worker"] and answer["stage"] == role and "stopped_by_owner" not in answer and has_result(state["worker"]):
+        return without_worker(answer) | {"who_next": "orchestrator", "next": f"It left a result before it ended. Run: kaz {AFTER[role]} "
+                                                                              f"--run {state['run']}"}
+    return answer
 
 
 def worker_failed(run, role, reason, provider_limit=False):
@@ -1174,15 +1465,15 @@ def worker_failed(run, role, reason, provider_limit=False):
     require(reason, "Say what happened with --reason")
     require_waiting_for(run, role)
     worker = state["worker"]
-    require(not (Path(worker["folder"]) / DESK / RESULT).exists(),
+    require(not has_result(worker),
             f"{role.upper()} left a result before it ended, so its work can be judged.",
             f"Run: kaz {AFTER[role]} --run {state['run']}", "orchestrator")
     provider = worker["providerInstanceId"]
-    limited = provider_limit or bool(PROVIDER_LIMIT.search(reason))
-    run.tell("failed", "orchestrator", f"{role.upper()} on {provider} failed: {short(reason)}", role=role, reason=reason,
-             ref=worker["ref"], providerInstanceId=provider, provider_limit=limited)
+    limited = is_limit(reason, provider_limit)
+    run.tell("failed", "orchestrator", f"{role.upper()} on {provider} failed: {short(reason)}", reason=reason,
+             ref=worker["ref"], provider_limit=limited, **workers.report_of(role, worker))
     if limited:
-        run.park(f"{provider} cannot work now: {reason}", resume=role, provider=provider)
+        run.park(f"{provider} cannot work now: {reason}", resume=role, provider=provider, why="limit")
     else:
         run.hand_off(role, f"{role.upper()} failed and starts again: {short(reason)}")
         if state["stage"] == "parked":
@@ -1204,50 +1495,71 @@ def module_workers(record):
             if event["data"]["state"].get("stage") == "out" and event["data"]["state"].get("worker")}
 
 
-def remember_module_worker(settings, record, role, run_id, ref):
-    """The same as remember_worker, for the run of a command module."""
-    ref = " ".join(ref.split())
-    require(ref and len(ref) <= 200, "--ref needs a text of at most 200 characters")
-    with lock(settings, f"_{role}"):  # the lock the module's own commands take
+@contextlib.contextmanager
+def open_module_run(settings, record, role, run_id):
+    """The event and state of a module's run whose worker is out, under the lock the module's own commands take."""
+    with lock(settings, f"_{role}"):
         event = module_runs(record).get((role, run_id))
         require(event, f"There is no {role} run {run_id}", f"See: kaz {role}-status", "orchestrator")
         state = event["data"]["state"]
         require(state.get("stage") == "out" and state.get("worker"), f"The {role} run {run_id} is not waiting for a worker",
                 f"Nothing was changed. See: kaz {role}-status", "orchestrator")
+        yield event, state
+
+
+def tell_module_worker(record, event, state, role, run_id, summary, **data):
+    about = workers.report_of(role, state["worker"]) | data
+    record.write([rec.event("worker", "orchestrator", summary, task=event["task"], data={role: run_id, "state": state, **about})])
+
+
+def remember_module_worker(settings, record, role, run_id, ref):
+    """The same as remember_worker, for the run of a command module."""
+    ref = " ".join(ref.split())
+    require(ref and len(ref) <= 200, "--ref needs a text of at most 200 characters")
+    with open_module_run(settings, record, role, run_id) as (event, state):
         worker = state["worker"]
         if worker.get("ref") != ref:
-            restart = bool(worker.get("ref"))
+            restart = bool(worker.get("ref")) or worker.pop("cancelled", False)
             worker.update(ref=ref, sent_at=rec.now())
-            record.write([rec.event("worker", "orchestrator", f"{role.upper()} {'restarted' if restart else 'started'}: {ref}",
-                                    task=event["task"], data={
-                                        role: run_id, "state": state, "role": role, "ref": ref, "restart": restart,
-                                        "providerInstanceId": worker["providerInstanceId"]})])
+            tell_module_worker(record, event, state, role, run_id, f"{role.upper()} {'restarted' if restart else 'started'}: {ref}",
+                               ref=ref, restart=restart)
     return {"task": event["task"], "run": run_id, "stage": role, "outcome": f"{role.upper()} is working.", "worker_ref": ref,
             "who_next": role, "next": f"When it has ended, run: kaz {role}-review --run {run_id}"}
 
 
-def overdue_workers(record):
-    """Workers that were started longer ago than their role's timeout. Nothing else enforces it."""
-    out = [({"task": state["task"]["id"], "title": state["task"]["title"], "rev": state["task"]["rev"], "run": state["run"],
-             "stage": state["stage"]}, state["worker"]) for state in record.runs() if state["stage"] in WORKING and state["worker"]]
-    out += [({"task": role.upper(), "run": run_id, "stage": role}, worker)
-            for (role, run_id), worker in module_workers(record).items()]
-    late = []
-    for row, worker in out:
-        minutes = int(rec.age(worker["sent_at"]) // 60) if worker.get("sent_at") else 0
-        if minutes and minutes * 60 >= seconds(worker["timeout"]) > 0:
-            late.append(row | {"worker_ref": worker["ref"], "minutes": minutes, "timeout": worker["timeout"]})
-    return late
+def module_worker_cancelled(settings, record, role, run_id):
+    """The same as worker_cancelled, for the run of a command module."""
+    with open_module_run(settings, record, role, run_id) as (event, state):
+        worker, ref = state["worker"], state["worker"].get("ref", "")
+        if ref:
+            times = workers.spent(worker)
+            worker.update(ref="", cancelled=True)
+            worker.pop("sent_at", None)
+            tell_module_worker(record, event, state, role, run_id, f"{role.upper()} cancelled: {ref}", ref=ref, cancelled=True, **times)
+    outcome = f"{role.upper()} has ended." if ref else f"No {role.upper()} worker was known to be out. Nothing was changed."
+    return {"task": event["task"], "run": run_id, "stage": role, "outcome": outcome, "worker_ref": "", "who_next": "orchestrator",
+            "next": f"Run: kaz {role}-status. It says how to go on with this run."}
+
+
+def module_worker_failed(settings, record, role, run_id, reason, provider_limit):
+    """The same as worker_failed. The module decides what a failure means for its run."""
+    reason = " ".join(reason.split())
+    require(reason, "Say what happened with --reason")
+    with open_module_run(settings, record, role, run_id) as (_, state):
+        require(not has_result(state["worker"]), f"{role.upper()} left a result before it ended, so its work can be judged.",
+                f"Run: kaz {role}-review --run {run_id}", "orchestrator")
+        return command_modules()[0][role].failed(settings, record, run_id, reason, is_limit(reason, provider_limit))
 
 
 def overdue(record):
-    late = overdue_workers(record)
+    late = workers.overdue(record)
     if not late:
-        return {"overdue": [], "outcome": "No worker is over its time.", "who_next": "orchestrator", "next": "Nothing to do."}
-    return {"overdue": late, "outcome": f"{len(late)} worker(s) are over their time.", "who_next": "orchestrator",
-            "next": "Look at each worker by its worker_ref. If it has ended, run kaz gate (stage build) or kaz verdict "
-                    "(stage check). If it hangs, cancel it, then run: kaz failed --run RUN --role STAGE --reason \"timed out\". "
-                    "For stage scout or audit, run its own review command after cancelling."}
+        return {"overdue": [], "outcome": "No worker is over its time.", "who_next": "orchestrator", "next": "Run: kaz next"}
+    return {"overdue": late, "outcome": f"{len(late)} worker(s) are over their time.", "late": workers.late_note(late),
+            "who_next": "orchestrator",
+            "next": "Look at each worker by its worker_ref. If it has ended, run kaz gate (stage build), kaz verdict (stage check or "
+                    "audit) or kaz scout-review (stage scout). If it hangs, cancel it, then run: kaz failed --run RUN --role STAGE "
+                    "--reason \"timed out\""}
 
 
 # ---------------------------------------------------------------- gate
@@ -1257,6 +1569,8 @@ def moves_run(step):
     def guarded(run):
         mode = owner_mode(run.record)
         answer = card(run.state, mode) if mode == "stopped" else step(run) or card(run.state)
+        late = workers.late_note([row for row in workers.overdue(run.record) if row["run"] == run.state["run"]])
+        answer |= {"late": late} if late else {}  # still out; about one that has reported, the card itself speaks
         warning = tool_changes(run.settings, run.state)
         return answer | ({"warning": f"{warning} If the owner did not do this, tell them now."} if warning else {})
     return guarded
@@ -1276,7 +1590,7 @@ def gate(run):
         run.ask_again("build", problem)
         return run.commit()
     if result:
-        run.tell("received", "build", short(result["blocked"] or result["summary"]), result=result)
+        run.received("build", short(result["blocked"] or result["summary"]), result=result)
     elif state["recheck"]:
         result = state["last_result"]
     else:
@@ -1302,13 +1616,16 @@ def judge(run, result, scratch):
     tree = repo.snapshot(base, run.folder / "build", scratch / "index")
     unchanged = tree == repo.git("rev-parse", base + "^{tree}")
 
-    def refuse(findings):
+    def refuse(findings, only_the_list=False):
         run.tell("gate", "helper", f"Not accepted, {len(findings)} finding(s)", findings=findings, tree=tree)
+        if only_the_list:
+            state["seen"].remove(tree)  # the same work may come back with a better list
+            return run.correct(findings)
         run.repair(findings, "gate")
 
     if result["blocked"].strip():
         run.set_findings([], "")
-        return run.park("BUILD could not proceed. " + result["blocked"].strip(), resume="build", work=not unchanged)
+        return run.park("BUILD could not proceed. " + result["blocked"].strip(), resume="build", work=not unchanged, why="blocked")
     state["last_result"] = result
     if unchanged:
         return refuse(["No change was made in the working copy."])
@@ -1324,21 +1641,26 @@ def judge(run, result, scratch):
                   "Raise max_changed_lines in the settings and continue, or drop this and split the task.")
         run.set_findings([], "")
         run.tell("gate", "helper", reason, tree=tree)
-        return run.park(reason, resume="gate")
+        return run.park(reason, resume="gate", why="size")
     allowed = allowed_areas(state) + settings["test_paths"]
     state["outside"] = [p for p in change["paths"] if not matches(p, allowed)]
     findings = scope_findings(repo, settings, base, candidate, change, state["outside"], message)
     if findings:
         return refuse(findings)
 
+    tests, named = changed_tests(settings, change, result["regression_tests"])
+    if needs_regression(settings, task) and not named:
+        # With no test in the change there is work to do; otherwise only the list has to name the right file.
+        return refuse([regression_list_finding(settings, tests)], only_the_list=bool(tests))
+
     evidence = [f"Only allowed areas changed ({len(change['paths'])} files, {change['lines']} lines)."]
-    findings = run_project_checks(run, candidate, change, result["regression_tests"], scratch, evidence)
+    findings = run_project_checks(run, candidate, change, tests, named, scratch, evidence)
     if findings:
         return refuse(findings)
 
     ref = f"refs/kazt3/{task['id']}-r{task['rev']}"
     repo.git("update-ref", ref, candidate)
-    state.update(candidate=candidate, ref=ref, evidence=evidence, changed=change["paths"])
+    state.update(candidate=candidate, ref=ref, evidence=evidence, changed=change["paths"], owner_accepted=[])
     run.set_findings([], "")
     run.tell("gate", "helper", "Passed", candidate=candidate, ref=ref, evidence=evidence, changed=change["paths"])
     run.hand_off("check", f"The gate passed: {len(change['paths'])} files, {change['lines']} lines. Ready for CHECK.")
@@ -1375,12 +1697,32 @@ def scope_findings(repo, settings, base, candidate, change, outside, message):
         ("The change contains words that must never be published. Remove every mention of: ", leaked)) if items]
 
 
-def run_project_checks(run, candidate, change, named_tests, scratch, evidence):
+def needs_regression(settings, task):
+    return bool(task["kind"] in settings["require_regression_for"] and settings["regression"])
+
+
+def changed_tests(settings, change, listed):
+    """(test files in the change, those of them that BUILD listed and the regression command can run)."""
+    tests = [p for p in change["paths"] if matches(p, settings["test_paths"]) and p not in change["removed_tests"]]
+    runnable = (settings["regression"] or {}).get("match")
+    return tests, [p for p in listed if p in tests and (not runnable or matches(p, runnable))]
+
+
+def regression_list_finding(settings, tests):
+    runnable = settings["regression"].get("match")
+    which = f" that the project's test command can run ({', '.join(runnable)})" if runnable else ""
+    if not tests:
+        return f"A fix needs a regression test. Add one under the project's test paths{which} and list it in regression_tests."
+    return (f"List at least one regression test file{which} in regression_tests. It must be one you added or changed; test files in your "
+            f"change: {', '.join(tests[:20])}. If none of them can be run, add one that can.")
+
+
+def run_project_checks(run, candidate, change, tests, named, scratch, evidence):
     """Run the project's own commands on clean copies. Returns findings, adds to evidence."""
     settings, clean_copy = run.settings, scratch / "candidate"
     run.repo.export(candidate, clean_copy, scratch / "index")
-    if run.task["kind"] in settings["require_regression_for"] and settings["regression"]:
-        findings = prove_regression(run, candidate, change, named_tests, clean_copy, scratch, evidence)
+    if named and needs_regression(settings, run.task):
+        findings = prove_regression(run, candidate, tests, named, clean_copy, scratch, evidence)
         if findings:
             return findings
     for item in settings["checks"]:
@@ -1394,18 +1736,9 @@ def run_project_checks(run, candidate, change, named_tests, scratch, evidence):
     return []
 
 
-def prove_regression(run, candidate, change, named_tests, clean_copy, scratch, evidence):
+def prove_regression(run, candidate, tests, named, clean_copy, scratch, evidence):
     """A fix is proven by a test that fails on the base and passes on the candidate."""
     spec, settings, repo = run.settings["regression"], run.settings, run.repo
-    tests = [p for p in change["paths"] if matches(p, settings["test_paths"]) and p not in change["removed_tests"]]
-    named = [p for p in named_tests if p in tests]
-    if not named:
-        return ["A fix needs a regression test. Add one under the project's test paths and list it in regression_tests."]
-    if spec.get("match"):
-        named = [p for p in named if matches(p, spec["match"])]
-        if not named:
-            return ["List at least one regression test file the project's test command can run ("
-                    + ", ".join(spec["match"]) + ")."]
     command, timeout = expand(spec["argv"], named), spec.get("timeout", 600)
     code, out = run_command(command, clean_copy, timeout, settings)
     if code != 0:
@@ -1432,30 +1765,30 @@ def prove_regression(run, candidate, change, named_tests, clean_copy, scratch, e
 
 @moves_run
 def verdict(run):
-    """CHECK has ended: read its verdict on the exact candidate it was given."""
-    state = run.state
-    if state["stage"] != "check":
+    """CHECK or AUDIT has ended: read its verdict on the exact candidate it was given."""
+    state, role = run.state, run.state["stage"]
+    if role not in REVIEWS:
         return None  # already decided
     run.require_current()
     run.require_candidate_in_place()
     state["cancel"] = None
-    candidate = state["candidate"]
+    candidate, source = state["candidate"], "review" if role == "check" else role
     result, problem = read_result(state["worker"]["folder"], lambda value: check_result_problem(value, candidate))
     if problem:
-        run.ask_again("check", problem)
+        run.ask_again(role, problem)
         return run.commit()
     if not result:
         return run.no_result()
     kind, findings = result["verdict"], result["findings"]
-    run.tell("received", "check", f"{kind}, {len(findings)} finding(s)", result=result)
-    run.tell("verdict", "helper", f"{kind} for {candidate[:10]}", candidate=candidate, findings=findings)
+    run.received(role, f"{kind}, {len(findings)} finding(s)", result=result)
+    run.tell("verdict", "helper", f"{kind} from {role.upper()} for {candidate[:10]}", candidate=candidate, findings=findings, role=role)
     if kind == "PASS":
-        run.verify("Verified: the gate and the independent review both passed.")
+        run.review_passed(role)
     elif kind == "FIX":
-        run.repair(findings, "review")
+        run.repair(findings, source)
     else:
-        run.set_findings(findings, "review")
-        run.park("The reviewer needs the owner's decision.", resume="build")
+        run.set_findings(findings, source)
+        run.park(f"{REVIEWED[source]} needs the owner's decision.", resume="build", why="review")
     return run.commit()
 
 
@@ -1466,15 +1799,17 @@ def nothing_decided(run, why):
     return card(run.state, owner_mode(run.record)) | {"recorded": False, "outcome": why}
 
 
-def decide(run, *, reason, allow_areas=(), accept=(), criteria="", drop=False):
+def decide(run, *, reason, allow_areas=(), accept=(), criteria="", drop=False, want_audit=False):
     """Record what the owner decided and continue the run accordingly. The task list is not edited.
 
     With none of the choices, the owner's reason is the answer and a parked run tries again.
     """
     state, reason = run.state, " ".join(reason.split())
     require(reason, "Give the owner's reason with --reason")
-    if state["stage"] in ("dropped", "superseded") or (state["stage"] == "verified" and not drop):
+    if state["stage"] in ("dropped", "superseded") or (state["stage"] == "verified" and not drop and not want_audit):
         return nothing_decided(run, f"Nothing to decide: this run is already {state['stage']}. Nothing was recorded.")
+    if want_audit:
+        return ask_for_audit(run, reason)
     worker = state["worker"]
     if drop:
         drop_run(run, reason)
@@ -1483,20 +1818,42 @@ def decide(run, *, reason, allow_areas=(), accept=(), criteria="", drop=False):
             return nothing_decided(run, "This was already decided. Nothing new was recorded.")
         return nothing_decided(run, "Nothing to decide: the run is not waiting for the owner. Nothing was recorded. "
                                     f"Its stage is {state['stage']}.")
-    if worker and (state["worker"] is not worker or state["todo"] == "brief"):
+    if worker and worker["ref"] and (state["worker"] is not worker or state["todo"] == "brief"):
         # Whatever it does now follows instructions that are no longer right.
         state["cancel"] = {"role": worker["role"], "worker_ref": worker["ref"]}
     run.commit()
     return card(state, owner_mode(run.record))
 
 
-def drop_run(run, reason):
+def ask_for_audit(run, reason):
+    """The owner wants a second look at this run's work, also when it was verified without one."""
+    state = run.state
+    if state.get("audit_asked") or state["stage"] == "audit" or (state.get("audited") and state["audited"] == state["candidate"]):
+        return nothing_decided(run, "Nothing to decide: an audit of this run was already asked for, is going on or has passed. "
+                                    "Nothing was recorded.")
+    require_not_delivered(run)
+    state["audit_asked"] = reason
+    run.tell("decision", "owner", f"This run must be audited. {short(reason)}", reason=reason, audit=True)
+    said = "Noted. AUDIT follows as soon as CHECK has passed."
+    if state["stage"] == "verified":
+        run.require_candidate_in_place()
+        run.start_audit(audit.why_needed(run.settings, run.repo, state), "It was verified.")
+        said = state["outcome"]
+    run.commit()
+    return card(state, owner_mode(run.record)) | {"outcome": said}
+
+
+def require_not_delivered(run):
     out, batch = delivery_stages(run.record).get(run.state["run"], ("", ""))
-    require(not out or run.state["stage"] != "verified", f"{run.task['id']} is already {out} in batch {batch}.",
-            f"To take it out before the merge, run: kaz eject --batch {batch} --task {run.task['id']} --reason TEXT",
-            "orchestrator")
-    run.finish("dropped", f"Dropped by the owner: {reason}")
-    run.tell("decision", "owner", run.state["outcome"], reason=reason, dropped=True)
+    if run.state["stage"] == "verified" and out:
+        raise Hold(f"{run.task['id']} is already {out} in batch {batch}.",
+                   f"To take it out before the merge, run: kaz eject --batch {batch} --task {run.task['id']} --reason TEXT"
+                   if out == "published" else "It is in the project, so nothing can be changed here. Run: kaz next", "orchestrator")
+
+
+def drop_run(run, reason):
+    require_not_delivered(run)
+    run.give_up(f"Dropped by the owner: {reason}", reason)
 
 
 def apply_decision(run, reason, allow_areas, accept, criteria):
@@ -1522,30 +1879,37 @@ def apply_decision(run, reason, allow_areas, accept, criteria):
     run.tell("decision", "owner", f"{short(what)}. {short(reason)}", **details)
     if accept and not open_findings(state):
         run.require_candidate_in_place()
-        run.verify("Verified: the gate passed and the owner accepted every point the reviewer raised.")
+        if state["hold"]:
+            state["starts"] = 0  # an audit may follow
+        run.review_passed("audit" if state["findings_from"] == "audit" else "check", accepted=True)
     else:
-        continue_after_decision(run, new_criteria=bool(criteria))
+        continue_after_decision(run, new_criteria=bool(criteria), again=not (allow_areas or accept or criteria))
     return True
 
 
 def accept_findings(state, numbers):
-    require(state["findings_from"] == "review" and state["stage"] in ("parked", "build"),
+    require(state["findings_from"] in REVIEWED and state["stage"] in ("parked", "build"),
             "Only an open finding of the reviewer can be accepted. A rule of the gate is changed in the settings or "
             "with --allow-area.")
     count = len(state["findings"])
     wrong = [str(n) for n in numbers if not 1 <= n <= count]
     require(not wrong, f"There is no finding {', '.join(wrong)}. They are numbered 1 to {count}")
     added = sorted(set(numbers) - set(state["accepted"]))
+    texts = [state["findings"][n - 1] for n in added]
     state["accepted"] += added
-    return [state["findings"][n - 1] for n in added]
+    state["owner_accepted"] = state.get("owner_accepted", []) + texts
+    return texts
 
 
-def continue_after_decision(run, new_criteria):
-    state, hold = run.state, run.state["hold"]
+def continue_after_decision(run, new_criteria, again):
+    """`again`: the owner only wants another try, which also says that a provider at its limit can work again."""
+    state, hold, provider = run.state, run.state["hold"], (run.state["hold"] or {}).get("provider")
     if hold:  # the owner has looked at it, so the limits count anew
-        state.update(repairs=0, starts=0, unanswered=0, seen=[])
+        state.update(repairs=0, starts=0, unanswered=0, seen=[], rounds=[])
+    if again and provider in workers.limited(run.record) and provider == role_spec(run.settings, hold["resume"])["instanceId"]:
+        run.record.write([workers.works_again(provider)])
     now_allowed = any(matches(p, state["extra_areas"]) for p in state["outside"])
-    candidate_waits = state["stage"] == "check" or (hold and state["findings_from"] == "review")
+    candidate_waits = state["stage"] in REVIEWS or (hold and (state["findings_from"] in REVIEWED or hold["resume"] in REVIEWS))
     if new_criteria and candidate_waits:
         # The candidate was judged by the old text. It may already meet the new one.
         run.set_findings([], "")
@@ -1601,12 +1965,34 @@ def module_status(record, since=None):
     return found
 
 
-def held_card(answer, reason):
+def held_step(run_id, task):
+    """What to do about started work that the list does not want now. Never a command that its state refuses."""
+    now = task_list.effective_state(task)
+    if now == "postponed":
+        return f"When the owner wants it again, run: kaz resume {task['id']}"
+    if now == "done":
+        return f"The list says it is done, so its open run is of no use. Run: kaz done {task['id']} --drop-run"
+    return (f"When the owner wants it, they set it to ready in the KazT3 window. If they do not, run: kaz decide --run {run_id} --drop "
+            "--reason TEXT")
+
+
+def held_card(state, task, mode="running", full=False):
     """A started task that the owner has since postponed or finished in the list."""
-    ref = answer.get("worker_ref") or answer.get("worker", {}).get("ref", "")
-    kept = {key: value for key, value in answer.items() if key != "worker"}
-    return kept | {"stage": "held", "outcome": reason, "worker_ref": ref, "who_next": "orchestrator",
-                   "next": f"Cancel its worker if one is still running. When the owner wants it again: kaz resume {answer['task']}"}
+    answer, worker, cancel = without_worker(card(state, mode, full)), state["worker"], state.get("cancel") or {}
+    role, ref = (cancel["role"], cancel["worker_ref"]) if cancel.get("worker_ref") else (state["stage"], worker["ref"] if worker else "")
+    step = held_step(state["run"], task)
+    if ref:
+        step = (f"Cancel its worker ({ref}) if it is still running. When it has ended, run: "
+                f"{cancelled_command(state['run'], role)}. {step}")
+    return answer | {"stage": "held", "outcome": held_by_list(state, task), "worker_ref": ref, "who_next": "orchestrator", "next": step}
+
+
+def run_card(settings, record, state, full=False):
+    """Where a run stands, also when the list has changed since."""
+    tasks, mode = list_or_nothing(settings), owner_mode(record)
+    if state["run"] in held_runs(record, tasks):
+        return held_card(state, tasks[state["task"]["id"]], mode, full)
+    return card(state, mode, full)
 
 
 def status(settings, record, task_id=None):
@@ -1625,34 +2011,48 @@ def status(settings, record, task_id=None):
         counts[shown] = counts.get(shown, 0) + 1
     answer = {"mode": mode, "run_mode": run_mode(record), "counts": counts,
               "working": brief_list(card(r, mode) for r in groups.get("working", [])),
-              "waiting_for_owner": brief_list(card(r) for r in groups.get("parked", []))}
+              "waiting_for_owner": brief_list(card(r) for r in groups.get("parked", [])),
+              **publishing(settings, to_publish(tasks, activity(record, tasks)))}
     if "held" in groups:
-        answer["held"] = brief_list(held_card(card(r, mode), held[r["run"]]) for r in groups["held"])
+        answer["held"] = brief_list(held_card(r, tasks[r["task"]["id"]], mode) for r in groups["held"])
     if "postponed" in groups:
         answer["postponed_with_work"] = [r["task"]["id"] for r in groups["postponed"]]
-    others = [{"role": role, "run": run_id, "worker_ref": worker.get("ref", "")}
-              for (role, run_id), worker in module_workers(record).items()]
+    others = [{"role": row["stage"], "run": row["run"], "worker_ref": row["worker_ref"]} for row in module_worker_rows(record)]
     if others:
         answer["other_workers"] = others
-    late = overdue_workers(record)
-    return answer | ({"overdue": late} if late else {}) | module_status(record)
+    if workers.limited(record):
+        answer["provider_limits"] = sorted(workers.limited(record))
+    late = workers.overdue(record)
+    if late:
+        answer |= {"overdue": late, "late": workers.late_note(late)}
+    return answer | module_status(record) | {"who_next": "orchestrator", "next": "For the next step, run: kaz next"}
 
 
 def task_status(settings, record, task_id):
     mode, tasks, delivered = owner_mode(record), list_or_nothing(settings), delivery_stages(record)
     runs = record.runs(task_id)
     if not runs:
-        return {"task": task_id, "mode": mode, "outcome": "This task has not been started."}
+        return {"task": task_id, "mode": mode} | not_started(settings, record, tasks, task_id)
     state = seen_now(runs[-1], tasks, delivered)
-    answer, held = card(state, mode), held_runs(record, tasks).get(state["run"])
-    if held:
-        answer = held_card(answer, held)
+    answer = run_card(settings, record, state, full=True)
     if state["stage"] == "verified" and state["run"] in delivered:
         out, batch = delivered[state["run"]]
         answer |= {"delivery": f"{out} in batch {batch}",
                    "next": "Nothing more to do for this task." if out == "merged" else f"Run: kaz ci --batch {batch}"}
+    late = workers.late_note([row for row in workers.overdue(record) if row["run"] == state["run"]])
     recent = [f"{rec.local_time(e['time'])} {e['actor']}: {short(e['summary'], 160)}" for e in record.events(task=task_id)[-6:]]
-    return answer | {"mode": mode, "recent": recent}
+    return answer | ({"late": late} if late else {}) | {"mode": mode, "recent": recent}
+
+
+def not_started(settings, record, tasks, task_id):
+    if task_id not in tasks:
+        return {"outcome": "This task has not been started, and it is not in the list.", "who_next": "orchestrator",
+                "next": "Run: kaz list"}
+    facts = activity(record, tasks)
+    blocked = workers.why_no_build(settings, record)
+    result = task_list.eligible(tasks, facts, settings, blocked=blocked).status[task_id]
+    return {"title": tasks[task_id]["title"], "outcome": f"This task has not been started. {result['reason']}",
+            **refusal_step(settings, tasks[task_id], result, facts, blocked)}
 
 
 def since_time(date):
@@ -1687,6 +2087,8 @@ def report(settings, record, since=None):
         "dropped": [one | {"why": short(r["outcome"])} for one, r in rows("dropped", "decision")],
         "superseded": [one | {"why": r["outcome"]} for one, r in rows("superseded", "verified")],
         "worker_starts": starts,
+        "worker_times": workers.times(record, start),
+        "who_next": "orchestrator", "next": "Tell the owner. To go on, run: kaz next",
     } | module_status(record, start or "")
 
 
@@ -1701,8 +2103,8 @@ def worker_starts(record, start):
     return {"total": sum(by_task.values()), "by_task": by_task, "by_provider": by_provider}
 
 
-def points_of(event):
-    """What the gate, the reviewer or a blocked BUILD actually said, short enough to pass on."""
+def points_of(event, full):
+    """What the gate, a reviewer or a blocked BUILD actually said."""
     data = event["data"]
     if event["kind"] in ("gate", "verdict"):
         found = data.get("findings", [])
@@ -1710,7 +2112,7 @@ def points_of(event):
         found = [data.get("result", {}).get("blocked", "")]
     else:
         found = []
-    return [f"{n}. {short(text, 600)}" for n, text in enumerate(filter(str.strip, found), 1)]
+    return [f"{n}. {in_full(text) if full else short(text, 600)}" for n, text in enumerate(filter(str.strip, found), 1)]
 
 
 def history(record, task_id=None, full=False, limit=None, kinds="", since=None):
@@ -1721,8 +2123,9 @@ def history(record, task_id=None, full=False, limit=None, kinds="", since=None):
     require(limit is None or limit > 0, "--limit needs a number above 0")
     keys = (() if task_id else ("task",)) + ("rev", "run", "actor", "kind", "summary") + (("data",) if full else ())
     events = record.events(task=task_id, since=since_time(since), kinds=wanted, newest=limit or (None if task_id else 200))
-    shown = [{"time": rec.local_time(e["time"])} | {k: e[k] for k in keys}
-             | ({"findings": points_of(e)} if points_of(e) else {}) for e in events]
+    points = [points_of(e, full=bool(task_id)) for e in events]
+    shown = [{"time": rec.local_time(e["time"])} | {k: e[k] for k in keys} | ({"findings": found} if found else {})
+             for e, found in zip(events, points)]
     return {"task": task_id, "events": shown} if task_id else {"events": shown[::-1]}
 
 
@@ -1741,16 +2144,25 @@ def note(settings, record, text):
 
 # ---------------------------------------------------------------- setup
 
-def check(settings):
+def module_notes(settings):
+    """What the owner should know about the project before work goes on, in plain sentences."""
+    return [text for module in command_modules()[0].values() if hasattr(module, "notes") for text in module.notes(settings)]
+
+
+def check(settings, record):
     tasks = task_list.load(settings["tasks"])
     base = target_tip(settings, Repo(settings["project"]))
     for module in command_modules()[0].values():
         if hasattr(module, "check_settings"):
             module.check_settings(settings)
+    notes = module_notes(settings)
     return {"ok": True, "project": settings["project"], "target": settings["target"], "base": base,
             "tasks": len(tasks), "runnable": task_list.eligible(tasks, {}, settings).start,
             "roles": {k: v["instanceId"] + " / " + v["model"] for k, v in settings["roles"].items() if v and v.get("instanceId")},
-            "checks": [c["name"] for c in settings["checks"]], "regression": bool(settings["regression"])}
+            "audit": f"{settings['audit']}: {audit.WHEN[settings['audit']]}",
+            "checks": [c["name"] for c in settings["checks"]], "regression": bool(settings["regression"]),
+            **publishing(settings, to_publish(tasks, activity(record, tasks))), **({"notes": notes} if notes else {}),
+            "who_next": "orchestrator", "next": "Tell the owner every note first. Run: kaz status" if notes else "Run: kaz status"}
 
 
 def doctor(settings_path):
@@ -1772,13 +2184,14 @@ def doctor(settings_path):
         settings = load_settings(settings_path)
     except Hold as exc:
         return answer | {"settings": f"PROBLEM: {exc}"}
+    notes = look(lambda: module_notes(settings))
     programs = [item["argv"][0] for item in [*settings["checks"], settings["regression"]] if item]
     return answer | {
         "project": settings["project"], "target": look(lambda: target_branch(settings)),
         "tasks": look(lambda: f"{len(task_list.load(settings['tasks']))} in {settings['tasks']}"),
         "home": look(lambda: writable_home(settings)),
         "programs_not_found": sorted({p for p in programs if not shutil.which(expand([p])[0])}),
-        "changed_since_start": look(lambda: changes_in_open_runs(settings))}
+        "changed_since_start": look(lambda: changes_in_open_runs(settings)), **({"notes": notes} if notes else {})}
 
 
 def target_branch(settings):
@@ -1974,7 +2387,7 @@ def build_parser():
     command.add_argument("--full", action="store_true", help="include every brief and result")
     command = add("note", lambda s, r, a: note(s, r, a.text), "remember something about the project")
     command.add_argument("text")
-    add("check", lambda s, r, a: check(s), "validate settings and task list")
+    add("check", lambda s, r, a: check(s, r), "validate settings and task list")
 
     # These two must work before there are valid settings, so they get neither settings nor record.
     command = commands.add_parser("doctor", help="show what the tool sees")
@@ -1998,14 +2411,17 @@ def add_list_edits(add):
     command = add_edit("postpone", lambda a: f"Postponed until {a.until}" if a.until else "Postponed",
                        lambda book, a: book.postpone(a.task, a.until), "set a task aside")
     command.add_argument("--until", metavar="YYYY-MM-DD", help="the day it returns by itself")
-    add_edit("resume", lambda a: "Resumed", lambda book, a: book.resume(a.task), "bring a postponed task back")
+    command = add("resume", resume, "bring a postponed task back")
+    command.add_argument("task", metavar="ID")
     command = add_edit("move", lambda a: f"Moved before {a.before}", lambda book, a: book.move(a.task, a.before),
                        "change the order")
     command.add_argument("--before", metavar="ID", required=True)
     command = add_edit("skip", lambda a: "Skipped, with everything that needs it" if a.cascade else "Skipped",
                        lambda book, a: book.skip(a.task, a.cascade), "leave a task out until it is resumed")
     command.add_argument("--cascade", action="store_true", help="also everything that needs it")
-    add_edit("done", lambda a: "Marked done", lambda book, a: book.mark_done(a.task), "mark a task as finished")
+    command = add("done", mark_done, "mark a task as finished")
+    command.add_argument("task", metavar="ID")
+    command.add_argument("--drop-run", action="store_true", help="also give up its open run")
 
 
 def add_run_commands(add):
@@ -2033,9 +2449,25 @@ def add_run_commands(add):
     command.add_argument("--role", required=True, choices=WORKING + MODULE_ROLES)
     command.add_argument("--ref", required=True, help="how to find the worker again, such as its task id")
 
-    command = add_for_run("failed", lambda run, a: worker_failed(run, a.role, a.reason, a.provider_limit),
-                          "a worker could not do its work")
-    command.add_argument("--role", required=True, choices=WORKING)
+    def failed(settings, record, args):
+        if args.role in MODULE_ROLES:
+            return module_worker_failed(settings, record, args.role, args.run, args.reason, args.provider_limit)
+        with open_run(settings, record, args.run) as run:
+            return worker_failed(run, args.role, args.reason, args.provider_limit)
+
+    def cancelled(settings, record, args):
+        if args.role in MODULE_ROLES:
+            return module_worker_cancelled(settings, record, args.role, args.run)
+        with open_run(settings, record, args.run) as run:
+            return worker_cancelled(run, args.role)
+
+    command = add("cancelled", cancelled, "a worker that was to be cancelled has ended")
+    command.add_argument("--run", required=True)
+    command.add_argument("--role", required=True, choices=WORKING + MODULE_ROLES)
+
+    command = add("failed", failed, "a worker could not do its work")
+    command.add_argument("--run", required=True)
+    command.add_argument("--role", required=True, choices=WORKING + MODULE_ROLES)
     command.add_argument("--reason", required=True, help="what happened, such as the provider's own message")
     command.add_argument("--provider-limit", action="store_true", help="the provider refuses work for now, such as a quota")
 
@@ -2044,13 +2476,14 @@ def add_run_commands(add):
 
     command = add_for_run("decide", lambda run, a: decide(
         run, reason=a.reason, allow_areas=a.allow_area or (), accept=a.accept_finding or (), criteria=a.criteria or "",
-        drop=a.drop), "record the owner's decision")
+        drop=a.drop, want_audit=a.audit), "record the owner's decision")
     choice = command.add_mutually_exclusive_group(required=True)
     choice.add_argument("--allow-area", nargs="+", action="extend", metavar="PATH", help="this run may also change these")
     choice.add_argument("--accept-finding", nargs="+", action="extend", type=int, metavar="N", help="fine as it is")
     choice.add_argument("--criteria", metavar="TEXT", help="new acceptance criteria for this run")
     choice.add_argument("--continue", action="store_true", help="try again with the owner's answer")
     choice.add_argument("--drop", action="store_true", help="give this run up")
+    choice.add_argument("--audit", action="store_true", help="a second reviewer must look at this run's work too")
     command.add_argument("--reason", required=True, help="the owner's words")
 
 
@@ -2103,12 +2536,20 @@ def answer_to(args):
         return stopped(None, args, f"The record in the home folder cannot be used: {exc}")
 
 
+def speak_utf8():
+    """Titles and findings may use any script, whatever the code page of the console. What UTF-8 cannot hold
+    is written as \\udXXX, which is still correct JSON."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main(argv=None):
+    speak_utf8()
     json.dump(answer_to(parse_arguments(argv)), sys.stdout, ensure_ascii=False, indent=1)
     sys.stdout.write("\n")
     return 0
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")  # titles may use any script, whatever the console's code page
     sys.exit(main())

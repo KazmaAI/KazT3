@@ -48,6 +48,8 @@ import tasks as task_list  # noqa: E402
 # ================================================================ adapter: all that depends on kaz.py
 
 import kaz  # noqa: E402  (when kaz.py loaded this module, this is the running program itself)
+import guidance  # noqa: E402
+import workers  # noqa: E402
 
 
 def open_record(settings):
@@ -355,7 +357,8 @@ def out_card(state, outcome, **more):
     """A run whose worker is, or should be, reading."""
     return answer(state, "scout", outcome, "scout",
                   f"Send worker_message to SCOUT. When it has ended, run: kaz scout-review --run {state['run']}",
-                  worker=state["worker"], tasks=list(state["asked"]), **more)
+                  worker={key: value for key, value in state["worker"].items() if key not in ("sent_at", "cancelled")},
+                  tasks=list(state["asked"]), **more)
 
 
 def stopped_card(state):
@@ -412,9 +415,13 @@ def prepare(settings, record, args):
     draft = draft_path(settings, args.draft)
     tasks = task_list.load(draft)
     found = choose(tasks, runs, draft, args.tasks)
+    provider = scout_role(settings)["providerInstanceId"]
+    if found and provider in workers.limited(record):
+        return {"task": NAME, "stage": "not_started", "outcome": f"SCOUT works on {provider}, which is at its limit.",
+                "who_next": "owner", "next": workers.clear_step(provider) + ", then: kaz scout-prepare"}
     if not found:
         return {"task": NAME, "stage": "nothing_to_do", "outcome": "No draft task needs scouting.",
-                "who_next": "orchestrator", "next": "Run: kaz scout-status, or kaz next"}
+                "who_next": "orchestrator", "next": "Run: kaz next"}
     return start_run(settings, record, runs, draft, tasks, found[:most], len(found) - len(found[:most]))
 
 
@@ -813,8 +820,8 @@ def remove_copy(state):
     return not folder.exists()
 
 
-def give_up(record, state, reason):
-    state.update(stage="failed", outcome=reason)
+def give_up(record, state, reason, step=""):
+    state.update(stage="failed", outcome=reason, step=step)
     record.write([event(state, "hold", "helper", reason)])
     remove_copy(state)
     return failed_card(state)
@@ -822,7 +829,7 @@ def give_up(record, state, reason):
 
 def failed_card(state):
     return answer(state, "failed", state["outcome"], "owner",
-                  "Nothing was changed. Fix the cause, then run: kaz scout-prepare")
+                  "Nothing was changed. " + (state.get("step") or "Fix the cause, then run: kaz scout-prepare"))
 
 
 def send_again(settings, record, state, problem):
@@ -830,14 +837,42 @@ def send_again(settings, record, state, problem):
     limit = settings["limits"]["starts"]
     if state["starts"] >= limit:
         return give_up(record, state, f"SCOUT was started {limit} times without a usable result. Last: {problem}.")
-    state["starts"] += 1
-    state["unanswered"] = 0
+    times = start_again(state)
     if Path(state["copy"]).is_dir() and changed_by_worker(settings, state):
         need(remove_copy(state), "The scout working copy is still in use. End SCOUT, then run this again.")
     brief = copy_and_brief(settings, state, task_list.load(state["draft"]), problem)
-    record.write([event(state, "received", "scout", f"Unusable result file: {short(problem, 200)}"),
+    record.write([event(state, "received", "scout", f"Unusable result file: {short(problem, 200)}", problem=problem, **times),
                   sent(state, brief, "Instructions for SCOUT again")])
     return out_card(state, f"SCOUT's result could not be used: {problem}. Send it again with this instruction.")
+
+
+def start_again(state):
+    """Nobody is on the instructions now, so the answer must not look as if they were already sent."""
+    times = workers.report_of("scout", state["worker"])
+    state["starts"] += 1
+    state["unanswered"] = 0
+    state["worker"].update(ref="")
+    for name in ("sent_at", "cancelled"):
+        state["worker"].pop(name, None)
+    return times
+
+
+def failed(settings, record, run_id, reason, limited):
+    """`kaz failed` for SCOUT, called with its lock held. Reading loses nothing, so a run that cannot go on is closed."""
+    state = find_run(record, run_id)
+    provider, times = state["worker"]["providerInstanceId"], workers.report_of("scout", state["worker"])
+    told = event(state, "failed", "orchestrator", f"SCOUT on {provider} failed: {short(reason)}", reason=reason,
+                 ref=state["worker"].get("ref", ""), provider_limit=limited, **times)
+    record.write([told])
+    limit = settings["limits"]["starts"]
+    if limited:
+        return give_up(record, state, f"{provider} cannot work now: {reason}", workers.clear_step(provider) + ", then: kaz scout-prepare")
+    if state["starts"] >= limit:
+        return give_up(record, state, f"SCOUT was started {limit} times and failed. Last: {reason}.")
+    start_again(state)
+    brief = copy_and_brief(settings, state, task_list.load(state["draft"]))
+    record.write([sent(state, brief, "Instructions for SCOUT again")])
+    return out_card(state, f"SCOUT failed and starts again: {short(reason)}")
 
 
 def no_result(settings, record, state):
@@ -878,7 +913,7 @@ def take_result(settings, record, state, value):
                  differs={key: fields for key, p in proposals.items() if (fields := differing(tasks[key], p))})
     write_proposal(settings, state, tasks)
     events = [event(state, "received", "scout", f"{len(proposals)} usable proposal(s), {len(rejected)} refused",
-                    result=value)]
+                    result=value, **workers.report_of("scout", state["worker"]))]
     if rejected:
         why = "; ".join(f"{key}: {reason}" for key, reason in rejected.items())
         events.append(event(state, "hold", "helper", short(f"Scout proposals refused. {why}", 500)))
@@ -1382,7 +1417,8 @@ def accept_card(settings, record, state, batch, ready, decisions, words, *, wrot
     tasks = task_list.load(state["draft"])
     remaining = len(left_to_scout(tasks, load_runs(record), state["draft"]))
     is_live = state["draft"] == draft_path(settings, None)
-    runnable = task_list.eligible(tasks, activity(record, tasks) if is_live else {}, settings).start
+    runnable = task_list.eligible(tasks, activity(record, tasks) if is_live else {}, settings,
+                                  blocked=workers.why_no_build(settings, record)).start
     applied = [key for key in batch.applied if batch.corrections.get(key)]
     done = [f"{plural(len(applied), 'proposal')} written to the list." if applied else "",
             f"{plural(len(ready), 'task')} now ready to run." if ready else "",
@@ -1399,7 +1435,7 @@ def accept_card(settings, record, state, batch, ready, decisions, words, *, wrot
               for key, why in state["rejected"].items() if key in state["asked"]]
     who, what = after_accept(state, batch, needs, words)
     if differs:
-        what += " To take SCOUT's text over the owner's: --use-proposal ID[:field]."
+        what += f" To take SCOUT's text over the owner's, run: kaz scout-accept --run {state['run']} --use-proposal ID[:field]"
     return answer(state, "accepted", outcome, who, what, ready=capped(ready), decisions=capped(decisions),
                   differs_from_owner=capped(differs), now_runnable=capped(runnable) if is_live else [],
                   needs_owner=capped(needs), left_to_scout=remaining)
@@ -1407,13 +1443,14 @@ def accept_card(settings, record, state, batch, ready, decisions, words, *, wrot
 
 # ---------------------------------------------------------------- status
 
-def run_line(state):
+def run_line(settings, state):
     proposals, applied = state.get("proposals", {}), state.get("applied", {})
     line = {"run": state["run"], "stage": {"out": "scout is reading"}.get(state["stage"], state["stage"]),
             "asked": len(state["asked"])}
     if state["stage"] == "reviewed":
         line |= {"proposed": len(proposals), "accepted": len(applied), "refused": len(state["rejected"]),
-                 "not_accepted_yet": capped(not_accepted(state))}
+                 "not_accepted_yet": capped(not_accepted(state)),
+                 "proposal": str(proposal_folder(settings, state) / "proposal.md")}
     return line
 
 
@@ -1432,13 +1469,20 @@ def not_accepted(state):
 def after_status(runs, remaining):
     current = open_run_of(runs)
     if current:
-        return "scout", f"When SCOUT has ended: kaz scout-review --run {current['run']}"
+        if not current["worker"].get("ref"):
+            return "orchestrator", "Nobody is reading. Run: kaz scout-prepare, and send its worker_message to SCOUT"
+        return "scout", f"When SCOUT has ended, run: kaz scout-review --run {current['run']}"
     if remaining:
         return "orchestrator", "Run: kaz scout-prepare"
     open_proposals = [run_id for run_id, state in runs.items() if not_accepted(state)]
     if open_proposals:
-        return "owner", f"Accept the open proposals: kaz scout-accept --run {open_proposals[-1]}"
+        return "owner", accept_step(open_proposals[-1])
     return "orchestrator", "Nothing is left to scout. Run: kaz next"
+
+
+def accept_step(run_id):
+    return (f"Show the owner the proposal file (kaz scout-status names it). If they approve, run: kaz scout-accept --run {run_id} "
+            "--owner-said TEXT")
 
 
 def show_status(settings, record, args):
@@ -1449,7 +1493,7 @@ def show_status(settings, record, args):
     tasks = task_list.load(draft)
     remaining = left_to_scout(tasks, runs, draft)
     who, what = after_status(runs, remaining)
-    lines = [run_line(state) for state in runs.values()]
+    lines = [run_line(settings, state) for state in runs.values()]
     return {"task": NAME, "outcome": f"{plural(len(runs), 'scout run')}. {plural(len(remaining), 'draft')} left to "
                                      "scout.", "draft": draft, "runs": lines[-10:], "left_to_scout": len(remaining),
             "next_drafts": capped(remaining), "who_next": who, "next": what}
@@ -1464,6 +1508,22 @@ def keep_folder(settings, record, name):
     with lock(settings):  # a prepare makes its copy just before it records the run
         state = load_runs(record).get(name.removeprefix("scout-"))
     return "SCOUT's result has not been reviewed yet." if state and state["stage"] == "out" else ""
+
+
+def open_items(settings, record, tasks, waiting, idle):
+    """What SCOUT has open, for kaz next."""
+    runs = load_runs(record)
+    current, found = open_run_of(runs), []
+    if current:
+        who, step = after_status(runs, 0)
+        found.append(guidance.item("SCOUT has instructions." if who == "orchestrator" else "SCOUT is reading.", who, step))
+    remaining = left_to_scout(tasks, runs, draft_path(settings, None))
+    if remaining and not current and scout_role(settings)["providerInstanceId"] not in workers.limited(record):
+        found.append(guidance.item(f"{plural(len(remaining), 'draft')} cannot run without details.", "orchestrator",
+                                   "Run: kaz scout-prepare"))
+    found += [guidance.item(f"The owner has not answered SCOUT's proposal for {plural(len(not_accepted(state)), 'task')}.", "owner",
+                            accept_step(run_id)) for run_id, state in runs.items() if not_accepted(state)]
+    return found
 
 
 def status(record, since=None):
@@ -1538,11 +1598,11 @@ def build_parser():
 
 
 def main(argv=None):
+    kaz.speak_utf8()
     json.dump(kaz.answer_to(build_parser().parse_args(argv)), sys.stdout, ensure_ascii=False, indent=1)
     sys.stdout.write("\n")
     return 0
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
     sys.exit(main())

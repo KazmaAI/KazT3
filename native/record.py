@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 KINDS = frozenset("start sent worker received gate verdict repair decision parked hold verified superseded "
-                  "failed paused continued mode note clean scout "
+                  "failed limit paused continued mode note clean scout "
                   "batch left_out published ci ejected merged closed".split())
 SCHEMA_VERSION = 2
 SCHEMA = """
@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY,
   time TEXT NOT NULL,      -- UTC, ISO 8601
   task TEXT, rev TEXT, run TEXT,
-  actor TEXT NOT NULL,     -- helper, orchestrator, build, check, owner
+  actor TEXT NOT NULL,     -- helper, orchestrator, build, check, audit, scout, owner
   kind TEXT NOT NULL,
   summary TEXT NOT NULL,   -- one readable line
   data TEXT NOT NULL       -- JSON object with everything else

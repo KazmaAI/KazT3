@@ -24,6 +24,7 @@ import contextlib
 import re
 import secrets
 
+import guidance
 import kaz
 from host import Host, Remote
 from kaz import Hold, rec, require, short, task_list
@@ -45,10 +46,9 @@ ROUTINE = {"max_changed_lines": 200, "kinds": ["fix", "finish"], "sensitive": [
     "*crypto*", ".env*", "*.pem", "*.key",
     # stored data
     "*migration*", "*alembic*", "*schema*", "*.sql"]}
-CI = {"rerun_failed": 1, "required_checks": []}
+CI = {"rerun_failed": 1, "required_checks": [], "none_after_minutes": 10}
 LOOK_AGAIN = {"pending": 10, "none": 5, "rerunning": 10}  # minutes
 RERUN_PATIENCE = 15 * 60  # seconds until a re-run that shows no sign of life is given up
-CI_PATIENCE = 30 * 60     # seconds without a single check until the owner is told
 # How a builder admits that something was not shown to work.
 UNPROVEN = re.compile(r"[^.\n]*\b(?:not (?:been )?(?:tested|verified|proven|checked|run|covered)|untested|unverified|"
                       r"(?:could ?n[o']t|cannot|unable to|did ?n[o']t) (?:be )?(?:run|test|verif|check|prove|confirm|reproduce)\w*)"
@@ -106,6 +106,7 @@ def check_options(chosen):
             (number(routine["max_changed_lines"], 0), "delivery.routine.max_changed_lines must be a whole number"),
             (texts(routine["kinds"]) and texts(routine["sensitive"]), "delivery.routine.kinds and sensitive must be lists of texts"),
             (number(checks["rerun_failed"], 0), "delivery.ci.rerun_failed must be a whole number, 0 or more"),
+            (number(checks["none_after_minutes"], 0), "delivery.ci.none_after_minutes must be a whole number, 0 or more"),
             (texts(checks["required_checks"]), "delivery.ci.required_checks must be a list of check names")):
         require(ok, problem)
 
@@ -163,6 +164,26 @@ def build_chain(repo, base, target, members):
     return chain, left
 
 
+def unpublished_commits(settings, chosen, repo, lacking):
+    """One sentence when the owner's own target branch has commits that these commits of the remote do not have."""
+    target = settings["target"]
+    own, known = repo.resolve(f"refs/heads/{target}^{{commit}}"), [commit for commit in lacking if commit]
+    count = int(repo.git("rev-list", "--count", own, *[f"^{commit}" for commit in known])) if own and known else 0
+    if not count:
+        return ""
+    return (f"Your own branch {target} has {count} commit(s) that {chosen['remote']} does not have. KazT3 never publishes them: new tasks "
+            f"start from them, but a batch is built without them. Push them yourself if they belong to {target}, or move them to "
+            "another branch.")
+
+
+def notes(settings):
+    """For check and doctor. Goes by what this computer knows of the remote, so it asks nobody."""
+    chosen, repo = options(settings), kaz.Repo(settings["project"])
+    text = unpublished_commits(settings, chosen, repo, [repo.resolve(kaz.target_ref(settings)), repo.resolve(
+        f"refs/remotes/{chosen['remote']}/{settings['target']}^{{commit}}")])
+    return [text] if text else []
+
+
 def candidates(settings, record, repo):
     """Verified work that can be published, in list order, and verified work that cannot, with the reason."""
     tasks, taken, newest = task_list.load(settings["tasks"]), kaz.delivery_stages(record), {}
@@ -193,11 +214,18 @@ def candidates(settings, record, repo):
 def member_of(state):
     """What a batch keeps about a task, so it can be explained without asking anybody again."""
     task = state["task"]
-    accepted = [state["findings"][n - 1] for n in state["accepted"]] if state["findings_from"] == "review" else []
+    accepted = state.get("owner_accepted")
+    if accepted is None:  # a run of an earlier version
+        accepted = [state["findings"][n - 1] for n in state["accepted"]] if state["findings_from"] == "review" else []
     review = ("The owner accepted what the independent review had raised." if accepted else "An independent review passed.")
-    summary = (state["last_result"] or {}).get("summary", "")
+    if state.get("audited") and state["audited"] == state["candidate"]:
+        review += " So did a separate audit for risks and regressions." if not accepted else " A separate audit followed."
+    result = state["last_result"] or {}
+    summary = result.get("summary", "")
     proven = [text for text in state["evidence"] if not text.startswith("Only allowed areas")]
-    unproven = [short(text.strip(), 200) for text in UNPROVEN.findall(summary)][:3]
+    # What BUILD admits. Its wording is searched only when it did not say it in the field for it.
+    admitted = result["not_proven"] if "not_proven" in result else UNPROVEN.findall(summary)[:3]
+    unproven = [short(text.strip(), 200) for text in admitted]
     unproven += [f"Raised in review, accepted by the owner: {short(text, 200)}" for text in accepted]
     if not proven:
         unproven.insert(0, "No automated test ran for this task.")
@@ -361,6 +389,8 @@ class Batch:
             send_back(run, plan["finding"], plan["onto"])
         state.update(tasks=plan["tasks"], commit=plan["commit"] or state["commit"], tier=tier_of(plan["tasks"]), ci=new_ci(),
                      pending=None)
+        if state["pr"]:
+            look_later(state, LOOK_AGAIN["pending"])
         if plan["tasks"]:
             self.repo.git("update-ref", state["ref"], state["commit"])
         else:
@@ -384,10 +414,21 @@ class Batch:
                               "Something else changed it, so it was left alone.",
                 "The owner looks at the pull request and closes it. Then run: kaz sync")
         self.remote.replace(branch, old, new)
+        self.state["pushed"] = rec.now()
 
 
 def new_ci():
     return {"state": "", "reruns": 0, "marks": [], "requested": False, "time": "", "suspect": "", "excerpt": ""}
+
+
+def look_later(state, minutes):
+    """Remembers when CI is worth another look, so that `kaz next` can say it to a session that forgot."""
+    state["ci"].update(looked=rec.now(), again=minutes)
+
+
+def minutes_left(state):
+    memory = state["ci"]
+    return max(0, round(memory.get("again", 0) - rec.age(memory["looked"]) / 60)) if memory.get("looked") else 0
 
 
 def new_batch_state(record, chosen, target, base, chain):
@@ -456,19 +497,22 @@ def propose(settings, record):
         note_left_out(record, left)
         return nothing_to_batch(left)
     base = forward(settings, chosen, repo)
+    own = notes(settings)  # after the look at the remote, so it is about now
+    told = {"notes": own} if own else {}
     chain, more = fill(settings, chosen, repo, base, ready)
     left += more
     chain, more = check_together(settings, chosen, repo, base, chain)
     left += more
     note_left_out(record, left)
     if not chain:
-        return nothing_to_batch(left)
+        return nothing_to_batch(left) | told
     classify(settings, chosen, repo, chain)
     waiting = len(ready) - len(chain) - sum(one["run"] in {r["run"] for r in ready} for one in left)
 
     proposals = record.batches("proposed")
     same = next((old for old in proposals if old["commit"] == chain[-1]["commit"]), None)
     batch = Batch(settings, record, same or new_batch_state(record, chosen, settings["target"], base, chain))
+    batch.state["left_out"] = {one["run"]: one["candidate"] for one in left}  # asking again would give the same
     batch.state.update(tasks=chain, tier=tier_of(chain), checked=bool(chosen["pre_publish"]), ask=closed_before(record, chain))
     if not same:
         batch.tell("batch", "helper", f"Combined in batch {batch.state['batch']} with {len(chain) - 1} other task(s)",
@@ -478,7 +522,7 @@ def propose(settings, record):
     for old in proposals:
         if old is not same:
             replace(Batch(settings, record, old))
-    return proposal(batch, left, waiting)
+    return proposal(batch, left, waiting) | told
 
 
 def replace(batch):
@@ -625,6 +669,7 @@ def publish(batch, args):
         require(pr, "The host accepted the pull request but does not list it yet.",
                 "Wait a minute, then run the same command again. It will not open a second one.", "orchestrator")
     state.update(stage="published", published=rec.now(), pr={"number": pr["number"], "url": pr["url"]})
+    look_later(state, LOOK_AGAIN["pending"])
     batch.tell("published", "helper", f"Published in batch {state['batch']}: {pr['url']}", url=pr["url"], head=commit, branch=branch)
     batch.save()
     batch.require_open(pr)
@@ -695,21 +740,55 @@ def remember_ci(batch, state, summary, flakes=(), **changes):
 
 
 def no_verdict(batch, seen, pr):
-    state, number = seen["state"], batch.state["batch"]
-    later = f"Look again in {LOOK_AGAIN[state]} minutes. Run: kaz ci --batch {number}"
-    more = {"ci": state, "look_again_minutes": LOOK_AGAIN[state]}
-    if state == "pending":
-        failed = f" Failed so far: {names(seen['failed'])}." if seen["failed"] else ""
-        return batch.answer(f"CI is not finished. Waiting for: {short(', '.join(seen['waiting']))}.{failed}", "orchestrator", later, **more)
+    state = seen["state"]
+    if state == "none":
+        return no_checks(batch, pr)
+    failed = f" Failed so far: {names(seen['failed'])}." if seen["failed"] else ""
+    return ask_later(batch, "pending", f"CI is not finished. Waiting for: {short(', '.join(seen['waiting']))}.{failed}",
+                     LOOK_AGAIN["pending"])
+
+
+def ask_owner(batch, outcome, step, **more):
+    """CI cannot go on without the owner. Remembered, so that `kaz next` does not ask for another look meanwhile."""
+    batch.state["ci"]["asked_owner"] = outcome
+    batch.save()
+    return batch.answer(outcome, "owner", step, **more)
+
+
+def ask_later(batch, state, outcome, minutes, **more):
+    look_later(batch.state, minutes)
+    batch.state["ci"]["asked_owner"] = ""
+    batch.save()
+    return batch.answer(outcome, "orchestrator", f"Look again in {minutes} minutes. Run: kaz ci --batch {batch.state['batch']}",
+                        ci=state, look_again_minutes=minutes, **more)
+
+
+def grace_left(batch):
+    """Minutes in which it is still normal that CI has reported nothing about the commit."""
+    pushed = batch.state.get("pushed") or batch.state["published"]
+    return max(0, batch.chosen["ci"]["none_after_minutes"] - rec.age(pushed) / 60)
+
+
+def no_checks(batch, pr):
+    """CI said nothing at all: it has not begun, it cannot, or the project has none."""
+    state, required, waited = batch.state, batch.chosen["ci"]["required_checks"], batch.chosen["ci"]["none_after_minutes"]
     if pr.get("mergeable") == "CONFLICTING":
-        return batch.answer(f"The pull request conflicts with {batch.state['target']}, which has changed since, so the host may "
-                            "not start CI.", "owner", "The owner closes the pull request. Then run kaz sync and kaz batch; the "
-                            "tasks are combined again on the current branch.", **more)
-    if rec.age(batch.state["published"]) > CI_PATIENCE:
-        return batch.answer("No check was ever reported for this commit. That is not green.", "owner",
-                            "The owner looks at the pull request. If the project has no CI, they merge it there themselves. "
-                            "Then run: kaz sync", **more)
-    return batch.answer("No check has been reported yet. That is not green.", "orchestrator", later, **more)
+        return ask_owner(batch, f"The pull request conflicts with {state['target']}, which has changed since, so the host may "
+                         "not start CI.", "The owner closes the pull request. Then run kaz sync and kaz batch; the "
+                         "tasks are combined again on the current branch.", ci="none")
+    left = grace_left(batch)
+    if left:
+        return ask_later(batch, "none", "No check has been reported yet. That is not green.",
+                         max(1, min(LOOK_AGAIN["none"], round(left))))
+    said = f"No check was reported within {waited} minutes. That is not green."
+    if required:
+        return ask_owner(batch, f"{said} The settings require: {', '.join(required)}.",
+                         f"The owner looks at the pull request and at why CI did not start. Then run: kaz ci --batch {state['batch']}",
+                         ci="none")
+    return ask_owner(batch, f"{said} The project seems to have no CI.",
+                     "Ask the owner whether to merge this without any check by CI. If they agree, run: kaz merge --batch "
+                     f"{state['batch']} --owner-said \"THEIR WORDS\". If CI should have run, they look at the pull request, then run: "
+                     f"kaz ci --batch {state['batch']}", ci="none")
 
 
 def names(checks):
@@ -770,9 +849,8 @@ def run_again(batch, failed):
 
 
 def rerunning(batch, failed):
-    return batch.answer(f"CI failed: {names(failed)}. Only the failed jobs run again, before anybody tries to fix them.",
-                        "orchestrator", f"Look again in {LOOK_AGAIN['rerunning']} minutes. Run: kaz ci --batch {batch.state['batch']}",
-                        ci="rerunning", failed=[one["name"] for one in failed], look_again_minutes=LOOK_AGAIN["rerunning"])
+    return ask_later(batch, "rerunning", f"CI failed: {names(failed)}. Only the failed jobs run again, before anybody tries to fix them.",
+                     LOOK_AGAIN["rerunning"], failed=[one["name"] for one in failed])
 
 
 def on_real_failure(batch, seen, marks, can_rerun):
@@ -796,10 +874,10 @@ def on_real_failure(batch, seen, marks, can_rerun):
         return batch.answer(f"{outcome} Only {suspect} ({title}) changed files that the failure names.", "orchestrator",
                             f"Take it out; the others go on. Run: kaz eject --batch {state['batch']} --task {suspect} "
                             f"--reason \"CI failed: {for_shell(names(failed))}\"", suspect=suspect, **more)
-    return batch.answer(f"{outcome} Nothing ties it to one task.", "owner",
-                        f"Recommended: the owner opens the failed check and says which task to take out. Then run: kaz eject "
-                        f"--batch {state['batch']} --task ID --reason TEXT. If the check itself is at fault: kaz ci --batch "
-                        f"{state['batch']} --rerun. Other tasks continue.", **more)
+    return ask_owner(batch, f"{outcome} Nothing ties it to one task.",
+                     f"Recommended: the owner opens the failed check and says which task to take out. Then run: kaz eject "
+                     f"--batch {state['batch']} --task ID --reason TEXT. If the check itself is at fault: kaz ci --batch "
+                     f"{state['batch']} --rerun. Other tasks continue.", **more)
 
 
 def suspected_task(tasks, texts):
@@ -937,18 +1015,25 @@ def merge(batch, args):
     pr = batch.live()
     seen = batch.host.checks(pr["number"], state["commit"], batch.chosen["ci"]["required_checks"])
     batch.require_open(pr | {"headRefOid": seen["head"]})
-    require(seen["state"] == "green", f"CI is not green for this commit (it is: {seen['state']}).",
+    # A project without CI never gets green. Then only the owner's words will do, given for exactly that.
+    unchecked = seen["state"] == "none" and not batch.chosen["ci"]["required_checks"] and not grace_left(batch)
+    require(seen["state"] == "green" or unchecked, f"CI is not green for this commit (it is: {seen['state']}).",
             f"Run: kaz ci --batch {state['batch']}", "orchestrator")
     words, before = " ".join((args.owner_said or "").split()), state["merge_approved"] or {}
-    approved = words or (before.get("commit") == state["commit"] and before["words"])
+    approved = words or (before.get("commit") == state["commit"] and before["words"]
+                         and (before.get("unchecked") or not unchecked))
     if not approved:
+        require(not unchecked, "No check by CI was reported for this batch, so merging it needs the owner's yes, whatever the "
+                               "settings say.",
+                f"Ask the owner. If they agree, run: kaz merge --batch {state['batch']} --owner-said \"THEIR WORDS\"")
         why = "; ".join(f"{one['task']}: {', '.join(one['why_owner'])}" for one in state["tasks"] if one["why_owner"])
         require(may_merge_alone(batch), "Merging this batch needs the owner's yes."
                 + (" Automatic merging is off." if not batch.chosen["auto_merge"] else f" It is not routine: {why or 'the rules changed'}."),
                 f"Ask the owner. If they agree, run: kaz merge --batch {state['batch']} --owner-said \"THEIR WORDS\"")
-    if words and words != before.get("words"):
-        state["merge_approved"] = {"commit": state["commit"], "words": words}
-        batch.tell("decision", "owner", f"Merging batch {state['batch']} approved: {short(words)}", reason=words)
+    if words and (words != before.get("words") or before.get("commit") != state["commit"] or unchecked != before.get("unchecked", False)):
+        state["merge_approved"] = {"commit": state["commit"], "words": words, "unchecked": unchecked}
+        batch.tell("decision", "owner", f"Merging batch {state['batch']} approved{' without any check by CI' if unchecked else ''}: "
+                                        f"{short(words)}", reason=words)
         batch.save()
     if pr["isDraft"]:
         batch.host.ready(pr["number"])
@@ -1069,6 +1154,57 @@ def status(record, since=None):
             line |= {"waits_for": waits, "next": f"Run: kaz {command} --batch {state['batch']}"}
         lines.append(line)
     return {"batches": lines} if lines else {}
+
+
+def open_items(settings, record, tasks, waiting, idle):
+    """What is on its way into the project, and whether it is time for a new batch, for kaz next."""
+    chosen = options(settings)
+    found = [published_item(Batch(settings, record, state)) for state in record.batches("published")]
+    proposed = record.batches("proposed")
+    if batch_is_due(record, chosen, proposed, waiting, idle):
+        found.append(guidance.item(f"{len(waiting)} verified task(s) can be published together.", "orchestrator", "Run: kaz batch",
+                                   batch_full=len(waiting) >= chosen["batch_size"]))
+    else:
+        found += [proposed_item(chosen, state) for state in proposed if set(waiting) & {one["task"] for one in state["tasks"]}]
+    return found
+
+
+def batch_is_due(record, chosen, proposed, waiting, idle):
+    """Only a full batch, or whatever there is once nothing else goes on. A proposal is not made again for the same tasks."""
+    offered = {one["task"]: one["run"] for state in proposed for one in state["tasks"]}
+    size = chosen["batch_size"]
+    fresh = [key for key in waiting if key not in offered]
+    if not fresh or len([key for key in waiting if key in offered]) >= size:
+        return False
+    if offered and all(record.runs(key)[-1]["run"] in proposed[-1].get("left_out", {}) for key in fresh):
+        return False
+    return idle or len(waiting) >= size
+
+
+def proposed_item(chosen, state):
+    publish = f"kaz publish --batch {state['batch']}"
+    names = ", ".join(one["task"] for one in state["tasks"])
+    if chosen["publish"] == "auto" and not state["ask"]:
+        return guidance.item(f"Batch {state['batch']} ({names}) is ready to be published.", "orchestrator", f"Run: {publish}")
+    return guidance.item(f"The owner has not answered whether to publish {names}.", "owner",
+                         f"If they agree, run: {publish} --owner-said TEXT. To see the question again, run: kaz batch")
+
+
+def published_item(batch):
+    state, memory = batch.state, batch.state["ci"]
+    names, left, number = ", ".join(one["task"] for one in state["tasks"]), minutes_left(state), f"--batch {state['batch']}"
+    look = f"Run: kaz ci {number}"
+    if memory["state"] == "green" and may_merge_alone(batch):
+        return guidance.item(f"CI is green for {names}.", "orchestrator", f"Run: kaz merge {number}")
+    if memory["state"] == "green":
+        return guidance.item(f"CI is green for {names}, and the owner has not said whether to merge.", "owner",
+                             f"If they agree, run: kaz merge {number} --owner-said TEXT")
+    if memory.get("asked_owner"):
+        return guidance.item(f"The pull request with {names} waits for the owner: {memory['asked_owner']}", "owner",
+                             f"To see what to ask, run: kaz ci {number}")
+    if left:
+        return guidance.item(f"CI is checking {names}.", "orchestrator", f"Look again in {left} minutes. {look}", look_again_minutes=left)
+    return guidance.item(f"The pull request with {names} is open.", "orchestrator", f"It is time to look at CI. {look}")
 
 
 def keep_folder(settings, record, name):

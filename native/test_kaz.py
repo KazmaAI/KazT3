@@ -3,22 +3,27 @@
 The tests call the command line as the Orchestrator does and keep nothing but the printed
 answers. A "worker" here is the test editing files and writing `.kaz/result.json`.
 """
+import ast
 import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import guidance
 import kaz
 import minimum
 import record
 import tasks
+import workers
 
 SOURCE = "FREE_FROM = 5000\nFEE = 500\n\n\ndef shipping_fee(subtotal):\n    return 0 if subtotal > FREE_FROM else FEE\n"
 FIXED = SOURCE.replace("subtotal > FREE_FROM", "subtotal >= FREE_FROM")
@@ -41,6 +46,39 @@ def git(repo, *args):
 def write(path, body):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding="utf-8", newline="\n")
+
+
+def command_line():
+    """{command: its options} as the program really has them."""
+    choices = next(a.choices for a in kaz.build_parser()._actions if a.dest == "command")
+    return {name: set(parser._option_string_actions) for name, parser in choices.items()}
+
+
+def unknown_commands(text, known):
+    """What a text tells the Orchestrator to run although it does not exist."""
+    found = []
+    for name, rest in re.findall(r"\bkaz ([a-z][a-z-]*)((?:(?!\bkaz [a-z]).)*)", text, re.S):
+        found += [name] if name not in known else [f"{name} {flag}" for flag in re.findall(r"(?<![\w-])--[a-z][a-z-]*", rest)
+                                                   if flag not in known[name]]
+    return found
+
+
+def advice_in(answer):
+    """Every text of an answer that may tell somebody what to run."""
+    if isinstance(answer, list):
+        return [text for one in answer for text in advice_in(one)]
+    if not isinstance(answer, dict):
+        return []
+    return [value for key, value in answer.items() if key in ("next", "command", "note", "what", "why") and isinstance(value, str)] + [
+        text for value in answer.values() for text in advice_in(value)]
+
+
+def check_advice(case, answer):
+    """Used for every answer in every suite: whatever it names must exist, and it must not leave the reader alone."""
+    for text in advice_in(answer):
+        case.assertEqual(unknown_commands(text, command_line()), [], text)
+    if "who_next" in answer:
+        case.assertTrue(answer.get("next"), answer)
 
 
 class Case(unittest.TestCase):
@@ -89,7 +127,9 @@ class Case(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(kaz.main([command, "--settings", str(self.settings_path), *map(str, args)]), 0)
-        return json.loads(out.getvalue())
+        answer = json.loads(out.getvalue())
+        check_advice(self, answer)
+        return answer
 
     def prepare(self, *args):
         answer = self.kaz("prepare", "--task", "T001", *args)
@@ -106,6 +146,22 @@ class Case(unittest.TestCase):
 
     def decide(self, *args, reason="Because I say so"):
         return self.kaz("decide", "--run", self.run_id, *args, "--reason", reason)
+
+    def sent(self, ref, role="build"):
+        return self.kaz("sent", "--run", self.run_id, "--role", role, "--ref", ref)
+
+    def failed(self, reason, *args, role="build"):
+        return self.kaz("failed", "--run", self.run_id, "--role", role, "--reason", reason, *args)
+
+    def cancelled(self, role="build"):
+        return self.kaz("cancelled", "--run", self.run_id, "--role", role)
+
+    def started_ago(self, minutes):
+        """As if the worker that is out had been started that long ago."""
+        with record.Record(self.home / "record.db") as book:
+            state = book.run(self.run_id)
+            state["worker"]["sent_at"] = (datetime.now(timezone.utc) - timedelta(minutes=minutes, seconds=5)).isoformat()
+            book.write([], state)
 
     def events(self, *kinds):
         with record.Record(self.home / "record.db") as book:
@@ -877,21 +933,71 @@ class TaskList(Case):
     def test_a_started_task_that_was_set_aside_occupies_nothing(self):
         self.write_settings(parallel=1)
         self.write_tasks({}, {"id": "T002", "order": "20"})
-        for command, word in (("postpone", "postponed"), ("done", "done")):
-            with self.subTest(command=command):
-                self.prepare("--force")
-                self.kaz("sent", "--run", self.run_id, "--role", "build", "--ref", "task-3")
-                self.assertEqual(self.kaz("next")["start"], [])
-                answer = self.kaz(command, "T001")
-                self.assertIn("task-3", answer["next"])
-                self.assertEqual([row["task"] for row in self.kaz("next")["start"]], ["T002"])
-                status = self.kaz("status")
-                self.assertEqual((status["working"], status["counts"]), ([], {"held": 1}))
-                self.assertEqual((status["held"][0]["stage"], status["held"][0]["worker_ref"]), ("held", "task-3"))
-                self.assertIn(f"now {word}", status["held"][0]["outcome"])
-                self.assertEqual(self.kaz("status", "--task", "T001")["stage"], "held")
-                self.kaz("resume", "T001")
-        self.assertEqual(self.kaz("status")["held"][0]["task"], "T001")  # done is not lifted by resume
+        self.prepare()
+        self.sent("task-3")
+        self.assertEqual(self.kaz("next")["start"], [])
+        answer = self.kaz("postpone", "T001")
+        self.assertIn("task-3", answer["next"])
+        self.assertEqual([row["task"] for row in self.kaz("next")["start"]], ["T002"])
+        status = self.kaz("status")
+        self.assertEqual((status["working"], status["counts"]), ([], {"held": 1}))
+        self.assertEqual((status["held"][0]["stage"], status["held"][0]["worker_ref"]), ("held", "task-3"))
+        self.assertIn("now postponed", status["held"][0]["outcome"])
+        held = self.kaz("status", "--task", "T001")
+        self.assertEqual(held["stage"], "held")
+        self.assertIn("kaz resume T001", held["next"])
+
+    def test_done_never_leaves_an_open_run_behind(self):
+        self.prepare()
+        self.sent("task-3")
+        answer = self.kaz("done", "T001")
+        self.assert_hold(answer, "still has an open run")
+        self.assertIn("kaz done T001 --drop-run", answer["next"])
+        self.assertEqual(tasks.load(self.home / "tasks.csv")["T001"]["state"], "ready")
+        # Somebody marked it in the spreadsheet: the advice is a command that works in that state.
+        tasks.TaskFile(self.home / "tasks.csv").mark_done("T001")
+        self.assertIn("kaz done T001 --drop-run", self.kaz("status", "--task", "T001")["next"])
+        self.assertNotIn("kaz resume", self.gate()["next"])
+        answer = self.kaz("done", "T001", "--drop-run")
+        self.assertEqual([r["worker_ref"] for r in answer["cancel"]], ["task-3"])
+        self.assertIn(f"kaz cancelled --run {self.run_id} --role build", answer["next"])
+        self.assertEqual((self.state()["stage"], self.kaz("status")["counts"]), ("dropped", {"dropped": 1}))
+        self.assertIn("kaz report", self.kaz("next")["next"])
+
+    def test_a_resumed_task_gets_a_worker_that_can_be_started(self):
+        self.prepare()
+        self.sent("task-1")
+        self.edit("shop/shipping.py", FIXED)
+        self.kaz("postpone", "T001")
+        self.cancelled()
+        self.assertEqual(self.kaz("status")["held"][0]["worker_ref"], "")
+        answer = self.kaz("resume", "T001")
+        self.assertEqual((answer["stage"], answer["worker"]["role"], answer["worker"]["ref"]), ("build", "build", ""))
+        self.assertNotIn("cancel_worker", answer)
+        self.assertEqual((self.build / "shop/shipping.py").read_text(), FIXED)
+        self.assertIn("has not been started", json.dumps(self.kaz("next")["not_now"]))
+        self.assertIn("kaz status --task T001", self.kaz("next")["next"])
+        self.sent("task-2")
+        self.assertIn("A worker is on it now", json.dumps(self.kaz("next")["not_now"]))
+        self.assertIn("BUILD is working on T001 (task-2)", self.kaz("next")["next"])
+        self.fix()
+        self.assertEqual(self.gate()["stage"], "check")
+        self.sent("task-3", role="check")
+        self.kaz("skip", "T001")
+        answer = self.kaz("resume", "T001")  # nobody said that task-3 has ended
+        self.assertEqual((answer["stage"], answer["worker_ref"], answer["worker"]["ref"]), ("check", "task-3", ""))
+        self.assertTrue(answer["next"].startswith("Cancel this worker first"))
+        self.assertTrue(answer["worker"]["folder"].endswith("review-2"))  # the first copy may have been changed
+
+    def test_a_result_left_before_the_stop_is_judged(self):
+        self.prepare()
+        self.sent("task-1")
+        self.fix()
+        self.kaz("postpone", "T001")
+        answer = self.kaz("resume", "T001")
+        self.assertIn(f"kaz gate --run {self.run_id}", answer["next"])
+        self.assertNotIn("worker", answer)
+        self.assertEqual(self.gate()["stage"], "check")
 
     def test_a_postponed_parked_task_does_not_wait_for_the_owner(self):
         self.prepare()
@@ -908,12 +1014,6 @@ class TaskList(Case):
 
 class Workers(Case):
     """Workers that end badly, take too long, or work on instructions that no longer hold."""
-
-    def sent(self, ref, role="build"):
-        return self.kaz("sent", "--run", self.run_id, "--role", role, "--ref", ref)
-
-    def failed(self, reason, *args, role="build"):
-        return self.kaz("failed", "--run", self.run_id, "--role", role, "--reason", reason, *args)
 
     def test_a_crashed_worker_starts_again_until_the_limit(self):
         self.write_settings(limits={"starts": 2})
@@ -1051,6 +1151,446 @@ class Workers(Case):
         self.fix()
         self.write_settings(roles=roles({"driver": "y"}, {"driver": "x"}))  # its other instance wrote the code
         self.assert_hold(self.gate(), "cannot review it")
+
+
+    def test_a_dropped_run_asks_for_the_cancellation_until_it_is_done(self):
+        self.prepare()
+        self.sent("task-1")
+        self.decide("--drop")
+        for _ in range(2):
+            self.assertIn("task-1", self.kaz("status", "--task", "T001")["next"])
+        self.assertNotIn("cancel_worker", self.cancelled())
+        answer = self.kaz("status", "--task", "T001")
+        self.assertEqual(("cancel_worker" in answer, "Cancel" in answer["next"]), (False, False))
+        self.assertIn("Nothing was changed", self.cancelled()["note"])
+        # Without a worker there is nothing to cancel in the first place.
+        self.prepare("--force")
+        self.assertNotIn("Cancel", self.decide("--drop")["next"])
+
+    def test_a_provider_at_its_limit_gets_no_new_work(self):
+        self.write_tasks({}, {"id": "T002", "areas": "docs/"})
+        self.prepare()
+        self.failed("usage limit reached")
+        answer = self.kaz("next")
+        self.assertEqual((answer["start"], answer["provider_limits"]), ([], ["maker"]))
+        self.assertIn("maker, which has been at its limit", {r["task"]: r["why"] for r in answer["not_now"]}["T002"])
+        self.assertIn("kaz limit --provider maker --clear", answer["next"] + json.dumps(answer["open"]))
+        self.assertIn("at its limit", self.kaz("list")["text"])
+        refused = self.kaz("prepare", "--task", "T002")
+        self.assertEqual((refused["stage"], refused["who_next"]), ("not_started", "owner"))
+        self.assertIn("kaz limit --provider maker --clear", refused["next"])
+        self.assertEqual(self.kaz("limit")["provider_limits"][0]["provider"], "maker")
+        answer = self.kaz("limit", "--provider", "maker", "--clear")
+        self.assertEqual([row["run"] for row in answer["waiting"]], [self.run_id])
+        self.assertIn(f"kaz decide --run {self.run_id} --continue", answer["next"])
+        answer = self.kaz("next")
+        self.assertEqual([row["task"] for row in answer["start"]], ["T002"])
+        self.assertIn("T001 can go on", answer["open"][0]["what"])
+        self.assertIn("Nothing needed doing", self.kaz("limit", "--provider", "maker", "--clear")["outcome"])
+        self.assert_hold(self.kaz("limit", "--clear"), "Name the provider")
+
+    def test_a_reviewer_at_its_limit_does_not_stop_building(self):
+        self.to_review()
+        self.failed("429 too many requests", role="check")
+        self.write_tasks({}, {"id": "T002", "areas": "docs/", "kind": "new"})
+        self.assertEqual([row["task"] for row in self.kaz("next")["start"]], ["T002"])
+        first, self.run_id = self.run_id, self.kaz("prepare", "--task", "T002")["run"]
+        self.build = Path(self.state()["folder"]) / "build"
+        self.edit("docs/a.md", "a\n")
+        self.built(regression_tests=[])
+        answer = self.gate()
+        self.assert_parked(answer, "judge is at its limit")  # no worker is named that would be refused
+        self.assertEqual(answer["provider_limit"], "judge")
+        # One worker on it that was started later and succeeds is proof enough.
+        self.run_id = first
+        answer = self.decide("--continue", reason="Try")
+        self.assertEqual(answer["stage"], "check")
+        self.assertNotIn("provider_limits", self.kaz("next"))
+
+    def test_a_later_success_ends_a_limit(self):
+        def told(kind, time, **data):
+            return {"kind": kind, "time": time, "data": {"providerInstanceId": "maker", **data}}
+
+        class Book:
+            def __init__(self, *events):
+                self.rows = events
+
+            def events(self, kinds):
+                return self.rows
+        limit = told("failed", "2030-01-01T10", provider_limit=True, reason="quota")
+        early, late = (told("received", "2030-01-01T12", result={"a": 1}, started=f"2030-01-01T{hour}") for hour in ("09", "11"))
+        self.assertEqual(list(workers.limited(Book(limit, early))), ["maker"])  # it was at work before the limit
+        self.assertEqual(workers.limited(Book(limit, late)), {})
+        self.assertEqual(list(workers.limited(Book(limit, late, limit))), ["maker"])
+
+    def test_a_late_worker_is_named_while_out_and_when_it_reports(self):
+        self.prepare()
+        self.sent("task-1")
+        self.started_ago(50)
+        for answer in (self.kaz("next"), self.kaz("status"), self.kaz("status", "--task", "T001"), self.gate()):
+            self.assertIn("BUILD of T001 has been out for 50 minutes; its limit is 45 minutes", answer["late"])
+        self.fix()
+        answer = self.gate()
+        self.assertEqual(answer["late"], "BUILD took 50 minutes; its limit is 45 minutes.")
+        self.assertEqual(self.gate(), answer)
+        self.assertNotIn("late", self.kaz("next"))
+        self.sent("task-2", role="check")
+        self.review(answer)
+        self.assertNotIn("late", self.verdict())
+        rows = self.kaz("report")["worker_times"]["T001"]
+        self.assertEqual([(r["role"], r["provider"], r["minutes"], r["result"], "late" in r) for r in rows],
+                         [("build", "maker", 50, "reported", True), ("check", "judge", 0, "reported", False)])
+
+    def test_time_is_reported_for_every_worker_start(self):
+        self.prepare()
+        self.sent("task-1")
+        self.sent("task-2")
+        self.failed("crashed")
+        self.sent("task-3")
+        self.cancelled()
+        self.sent("task-4")
+        self.assertEqual([r["result"] for r in self.kaz("report")["worker_times"]["T001"]], ["replaced", "failed", "cancelled", "still out"])
+        self.assertEqual(self.kaz("report")["worker_starts"]["total"], 4)
+        self.decide("--drop")
+        self.assertEqual([r["result"] for r in self.kaz("report")["worker_times"]["T001"]][-1], "dropped")
+
+
+class RegressionList(Case):
+    def test_the_brief_says_which_files_count(self):
+        self.write_settings(regression={"argv": ["{python}", "-m", "unittest", "{tests}"], "match": ["*.py", "checks/*.txt"]})
+        brief = self.brief(self.prepare())
+        self.assertIn("can run only these test files: *.py, checks/*.txt", brief)
+        self.assertIn("Test files are those that fit: tests/", brief)
+
+    def test_a_wrong_list_costs_no_repair_and_the_same_work_may_return(self):
+        self.write_settings(regression={"argv": ["{python}", "-m", "unittest", "{tests}"], "match": ["*.py"]})
+        self.prepare()
+        self.fix()
+        self.edit("tests/extra_case.js", "// run by another tool\n")
+        for listed in (["tests/extra_case.js"], []):
+            self.built(regression_tests=listed)
+            answer = self.gate()
+            self.assert_repair(answer, "List at least one regression test file")
+            self.assertIn("tests/test_boundary.py", answer["findings"][0])
+            self.assertIn("no repair was used", answer["outcome"])
+        self.assertEqual((self.state()["repairs"], self.state()["starts"], self.events("repair")), (0, 3, []))
+        self.built()
+        self.assertEqual(self.gate()["stage"], "check")
+
+    def test_a_missing_test_is_work_and_costs_a_repair(self):
+        self.prepare()
+        self.edit("shop/shipping.py", FIXED)
+        self.built(regression_tests=[])
+        self.gate()
+        self.assertEqual(self.state()["repairs"], 1)
+
+
+class Audit(Case):
+    RISKY = {"risk": "high"}
+
+    def to_audit(self, **change):
+        self.write_tasks(self.RISKY | change)
+        self.review(self.to_review())
+        answer = self.verdict()
+        self.assertEqual((answer["stage"], answer["who_next"]), ("audit", "audit"), answer)
+        return answer
+
+    def test_risky_work_gets_a_second_and_different_look(self):
+        answer = self.to_audit()
+        worker = answer["worker"]
+        self.assertEqual((worker["role"], worker["providerInstanceId"], Path(worker["folder"]).name), ("audit", "judge", "audit-2"))
+        self.assertIn("You are AUDIT", worker["worker_message"])
+        self.assertIn("because its risk is high", answer["outcome"])
+        brief = self.brief(answer)
+        for text in ("Do not repeat that review", "Regressions", "outside the stated criteria", "would they fail", self.state()["candidate"]):
+            self.assertIn(text, brief)
+        self.assertNotIn("inclusive comparison", brief)
+        self.sent("task-5", role="audit")
+        self.assertEqual(self.kaz("status")["working"][0]["stage"], "audit")
+        self.assertIn(f"kaz verdict --run {self.run_id}", self.kaz("next")["next"])
+        self.assertEqual([r["worker_ref"] for r in self.kaz("pause", "--stop")["cancel"]], ["task-5"])
+        self.kaz("continue")
+        self.review(answer, commit=self.base)
+        answer = self.verdict()
+        self.assertIn("different commit", answer["outcome"])
+        self.review(answer)
+        answer = self.verdict()
+        self.assertEqual(answer["stage"], "verified")
+        self.assertIn("the audit all passed", answer["outcome"])
+        self.assertIn("already asked for", self.decide("--audit")["outcome"])
+
+    def test_a_finding_goes_back_through_both_reviews(self):
+        self.review(self.to_audit(), "FIX", ["A guest order fails"])
+        answer = self.verdict()
+        self.assertEqual((answer["stage"], answer["findings"]), ("build", ["1. A guest order fails"]))
+        self.assertIn("The auditor found 1", answer["outcome"])
+        self.edit("tests/test_boundary.py", BOUNDARY.replace("5000", "5_000"))
+        self.write_settings(audit="risk")
+        self.built()
+        answer = self.gate()
+        self.assertEqual(answer["stage"], "check")
+        self.review(answer)
+        answer = self.verdict()
+        self.assertEqual(answer["stage"], "audit")
+        self.review(answer, "HOLD", ["Is a refund possible?"])
+        answer = self.verdict()
+        self.assert_parked(answer, "The auditor needs the owner's decision")
+        self.assertIn("--accept-finding 1", answer["options"][0]["command"])
+        self.assertEqual(self.decide("--accept-finding", 1, reason="Yes")["stage"], "verified")
+
+    def test_accepting_what_check_found_does_not_skip_the_audit(self):
+        self.write_tasks(self.RISKY)
+        self.review(self.to_review(), "FIX", ["Inclusive?"])
+        self.verdict()
+        self.sent("task-9")
+        answer = self.decide("--accept-finding", 1)
+        self.assertEqual((answer["stage"], answer["worker_ref"]), ("audit", "task-9"))
+        self.assertNotIn("cancel_worker", self.cancelled())  # BUILD has ended; AUDIT goes on
+        self.assertEqual([(r["role"], r["result"]) for r in self.kaz("report")["worker_times"]["T001"]][2:],
+                         [("build", "replaced"), ("audit", "still out")])
+
+    def test_failures_and_limits(self):
+        first = self.to_audit()
+        answer = self.failed("window closed", role="audit")
+        self.assertEqual(answer["stage"], "audit")
+        self.assertNotEqual(answer["worker"]["folder"], first["worker"]["folder"])
+        self.assert_parked(self.failed("quota", role="audit"), "judge cannot work now")
+        answer = self.decide("--continue")
+        self.assertEqual((answer["stage"], answer["worker"]["role"]), ("audit", "audit"))
+        answer = self.decide("--criteria", "Another text")  # judged by the old text, so it starts with CHECK
+        self.assertEqual(answer["stage"], "check")
+
+    def test_when_an_audit_is_needed(self):
+        """Every reason, without going through a whole run each time."""
+        settings = kaz.load_settings(self.settings_path)
+
+        def why(audit="risk", changed=("shop/a.py",), **state):
+            state = {"task": {"risk": "normal"}, "changed": list(changed), "base": self.base, "candidate": self.base} | state
+            return kaz.audit.why_needed(settings | {"audit": audit}, kaz.Repo(self.project), state)
+        self.assertEqual((why(), why(task={"risk": ""}), why(task={"risk": "Low"})), ("", "", ""))
+        self.assertIn("risk is high", why(task={"risk": "high"}))
+        self.assertIn("lib/login.py", why(changed=["lib/login.py"]))
+        self.assertIn("every task", why("always"))
+        self.assertEqual((why("never", task={"risk": "high"}), why("never", changed=["lib/login.py"])), ("", ""))
+        self.assertIn("Look twice", why("never", audit_asked="Look twice"))
+        self.assertIn("as before", why(audit_why="as before"))
+        settings["delivery"] = {"routine": {"max_changed_lines": 0}}
+        write(self.project / "shop/long.py", "x = 1\n")
+        git(self.project, "add", "-A")
+        git(self.project, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "long")
+        self.assertIn("changes 1 lines", why(candidate=git(self.project, "rev-parse", "HEAD")))
+
+    def test_the_owner_can_ask_for_one(self):
+        self.prepare()
+        answer = self.decide("--audit", reason="This is about money")
+        self.assertEqual(answer["stage"], "build")
+        self.assertIn("AUDIT follows", answer["outcome"])
+        self.assertIs(self.decide("--audit")["recorded"], False)
+        self.fix()
+        self.review(self.gate())
+        answer = self.verdict()
+        self.assertEqual(answer["stage"], "audit")
+        self.assertIn("This is about money", self.brief(answer))
+
+    def test_verified_work_can_still_be_audited(self):
+        self.write_settings(audit="never")
+        self.review(self.to_review())
+        self.assertEqual(self.verdict()["stage"], "verified")
+        self.assertEqual(self.decide("--audit", reason="Look twice")["stage"], "audit")
+
+    def test_the_role_has_its_own_provider_but_never_the_builders(self):
+        roles = {"build": {"instanceId": "maker", "model": "a"}, "check": {"instanceId": "judge", "model": "b"}}
+        self.write_settings(roles=roles | {"audit": {"instanceId": "maker", "model": "c"}})
+        self.assert_hold(self.kaz("check"), "BUILD and AUDIT must use different providers")
+        self.write_settings(roles=roles | {"audit": {"instanceId": "maker", "model": "c"}}, audit="never")
+        self.assertTrue(self.kaz("check")["ok"])
+        self.write_settings(audit="sometimes")
+        self.assert_hold(self.kaz("check"), "must be one of")
+        self.write_settings(roles=roles | {"audit": {"instanceId": "third", "model": "c"}})
+        self.assertEqual(self.to_audit()["worker"]["providerInstanceId"], "third")
+
+
+class Recommendations(Case):
+    def test_reviews_that_keep_naming_other_files(self):
+        self.write_settings(limits={"repairs": 1})
+        self.review(self.to_review(), "FIX", ["The same gap is in shop/__init__.py"])
+        self.verdict()
+        self.edit("tests/test_boundary.py", BOUNDARY.replace("5000", "5_000"))
+        self.built()
+        self.review(self.gate(), "FIX", ["And test_shipping.py has it too."])
+        answer = self.verdict()
+        self.assert_parked(answer, "All 1 repairs were used")
+        self.assertEqual(answer["recommend"], guidance.WIDER)
+        commands = [one["command"] for one in answer["options"]]
+        start = f"kaz decide --run {self.run_id}"
+        self.assertEqual(commands[0], f"{start} --continue --reason TEXT")
+        self.assertEqual(set(commands[1:]), {f"{start} {choice} --reason TEXT" for choice in (
+            "--criteria TEXT", "--allow-area PATH", "--drop", "--accept-finding 1")})
+        self.assertTrue(answer["options"][0]["recommended"])
+
+    def test_the_pattern_decides(self):
+        def parked(source="review", rounds=(), outside=(), findings=("x",), **hold):
+            return {"run": "r", "hold": {"provider": "", "why": "repairs"} | hold, "outside": list(outside), "findings": list(findings),
+                    "findings_from": source, "accepted": [], "rounds": [{"source": source, "files": files} for files in rounds]}
+        for state, choice, text in (
+                (parked("gate", outside=["README.md"]), "--allow-area README.md", "README.md"),
+                (parked("gate", findings=["This is identical to an attempt that was already rejected."]), "--criteria", "no progress"),
+                (parked(rounds=(["a.py"], ["a.py"])), "--criteria", "do not agree"),
+                (parked("gate", findings=["Check failed"]), "--continue", "same hard check"),
+                (parked(provider="maker"), "--continue", "Wait until maker"),
+                (parked(why="size"), "--drop", "split")):
+            with self.subTest(text=text):
+                self.assertIn(text, guidance.recommend(state)[1])
+                self.assertIn(choice, guidance.options(state)[0]["command"])
+
+    def test_files_are_found_in_prose(self):
+        names = {"shop/cart.py", "shop/tax.py", "web/[id]/page.js", "README.md"}
+        self.assertEqual(guidance.named_files(["See shop/cart.py:12, e.g. `tax.py`.", "And web\\[id]\\page.js (or i.e. nothing)"], names),
+                         ["shop/cart.py", "shop/tax.py", "web/[id]/page.js"])
+
+
+class FullText(Case):
+    def test_findings_are_never_cut_where_the_owner_asks(self):
+        long, extreme = "The total is wrong. " * 60 + "END", "y" * 5000
+        self.review(self.to_review(), "HOLD", [long, extreme])
+        short = self.verdict()["findings"]
+        self.assertIn("kaz status --task T001", short[0])
+        found = self.kaz("status", "--task", "T001")["findings"]
+        self.assertTrue(found[0].endswith("END"))
+        self.assertIn("cut here: 4000 of 5000 characters", found[1])
+        story = next(e for e in self.kaz("history", "--task", "T001")["events"] if e["kind"] == "verdict")
+        self.assertEqual(story["findings"], found)
+        self.assertEqual(self.events("verdict")[0]["data"]["findings"], [long, extreme])
+
+    def test_a_long_reason_to_stop_is_shown_in_full(self):
+        self.prepare()
+        self.built(blocked="Which currency? " * 80 + "END")
+        self.gate()
+        self.assertTrue(self.kaz("status", "--task", "T001")["outcome"].endswith("END"))
+
+    def test_what_build_could_not_prove_reaches_the_reviewer(self):
+        self.prepare()
+        self.fix()
+        self.built(not_proven="nothing")
+        self.assertIn("not_proven must be a list", self.gate()["outcome"])
+        self.assertIn("not_proven", self.brief(self.kaz("status", "--task", "T001")))
+        self.built(not_proven=["The rounding on old printers"])
+        answer = self.gate()
+        self.assertEqual(answer["stage"], "check", answer)
+        self.assertIn("Check these yourself:\n- The rounding on old printers", self.brief(answer))
+        self.assertEqual(self.state()["last_result"]["not_proven"], ["The rounding on old printers"])
+
+    def test_a_result_in_the_code_page_of_a_console(self):
+        self.prepare()
+        (self.build / ".kaz/result.json").write_bytes(json.dumps(RESULT | {"summary": "a – b"}, ensure_ascii=False).encode("cp1252"))
+        answer = self.gate()
+        self.assertIn("byte 0x96", answer["outcome"])
+        self.assertIn("Save the file as UTF-8", self.brief(answer))
+
+    def test_errors_are_utf8_too(self):
+        done = subprocess.run([sys.executable, "-I", "-B", kaz.__file__, "gate", "--run", "x", "--شحن"], capture_output=True)
+        self.assertIn("--شحن", done.stderr.decode("utf-8"))
+
+
+class Listing(Case):
+    def rows(self):
+        return tasks.load(self.home / "tasks.csv")
+
+    def test_a_task_the_owner_agreed_to(self):
+        answer = self.kaz("add", "--title", "Show the fee", "--kind", "fix", "--criteria", "The fee is shown", "--areas", "web/", "docs/",
+                          "--depends", "T001", "--owner-said", "Yes, add it")
+        self.assertEqual((answer["task"], answer["state"], answer["next"]), ("T002", "ready", "Run: kaz next"))
+        row = self.rows()["T002"]
+        self.assertEqual((row["areas"], row["depends"], row["rev"], row["order"]), ("web/ docs/", "T001", "1", "20"))
+        decision = self.events("decision")[0]
+        self.assertEqual((decision["task"], decision["actor"], decision["data"]["owner_said"]), ("T002", "owner", "Yes, add it"))
+        self.assertIn("Waits for T001", {r["task"]: r["why"] for r in self.kaz("next")["not_now"]}["T002"])
+
+    def test_what_is_not_complete_stays_a_draft(self):
+        answer = self.kaz("add", "--title", "Show the fee", "--kind", "new", "--owner-said", "Yes")
+        self.assertEqual(answer["state"], "draft")
+        self.assertIn("kaz scout-prepare --tasks T002", answer["next"])
+        answer = self.kaz("add", "--title", "Two", "--kind", "new", "--criteria", "x", "--areas", "web/")
+        self.assertEqual((answer["state"], answer["who_next"]), ("draft", "owner"))
+        self.assertEqual(self.events("decision")[-1]["actor"], "orchestrator")
+        self.assertIn("kaz edit T003 --owner-said", self.kaz("next")["open"][-1]["next"])
+        self.assertEqual(self.kaz("edit", "T003", "--owner-said", "As written")["state"], "ready")
+        self.assertEqual(self.kaz("edit", "T002", "--title", "Show it", "--owner-said", "Better")["state"], "draft")
+        answer = self.kaz("edit", "T002", "--criteria", "It shows", "--areas", "web/", "--owner-said", "So")
+        self.assertEqual((answer["state"], answer["rev"]), ("ready", "1"))
+
+    def test_place_and_refusals(self):
+        for args, order in ((("--after", "T001"), ["T001", "T002"]), (("--before", "T001"), ["T003", "T001", "T002"]),
+                            (("--id", "X-9", "--after", "T001"), ["T003", "T001", "X-9", "T002"])):
+            self.kaz("add", "--title", "More", "--kind", "finish", "--owner-said", "Yes", *args)
+            self.assertEqual([t["id"] for t in tasks.ordered(self.rows())], order)
+        for args, said in ((("--id", "t001"), "already used"), (("--id", "9"), "cannot be used"), (("--after", "T099"), "no task T099"),
+                           (("--areas", "../x"), "not a folder or file"), (("--depends", "T099"), "not in the list"), (("--title", " "), "needs a title")):
+            with self.subTest(args=args):
+                self.assert_hold(self.kaz("add", "--title", "More", "--kind", "fix", "--owner-said", "Yes", *args), said)
+        self.assert_hold(self.kaz("add", "--title", "N", "--kind", "new", "--before", "T001"), "always come before new features")
+
+    def test_changing_what_a_task_asks_for(self):
+        self.assert_hold(self.kaz("edit", "T001", "--title", "Other"), "needs the owner's words")
+        self.assert_hold(self.kaz("edit", "T001", "--owner-said", "Yes"), "Nothing to change was named")
+        self.assert_hold(self.kaz("edit", "T099", "--title", "x", "--owner-said", "Yes"), "no task T099")
+        self.prepare()
+        answer = self.kaz("edit", "T001", "--criteria", "Another", "--owner-said", "Yes")
+        self.assert_hold(answer, "being worked on")
+        self.assertIn(f"kaz decide --run {self.run_id} --criteria", answer["next"])
+        self.built(blocked="Which currency?")
+        self.gate()
+        answer = self.kaz("edit", "T001", "--criteria", "Free in euro too", "--owner-said", "Euro")
+        self.assertEqual((answer["rev"], self.rows()["T001"]["criteria"]), ("2", "Free in euro too"))
+        self.assertIn("no longer counts", answer["outcome"])
+        self.assertEqual([r["task"] for r in self.kaz("next")["start"]], ["T001"])
+        self.assertEqual(self.kaz("edit", "T001", "--criteria", "Free in euro too", "--owner-said", "Euro")["changed"], [])
+        self.kaz("done", "T001", "--drop-run")
+        self.assertIn("kaz add", self.kaz("edit", "T001", "--title", "x", "--owner-said", "Yes")["next"])
+
+
+class Advice(Case):
+    def test_every_command_named_in_the_code_exists(self):
+        """The suites check every answer they get (check_advice). This also reads the texts that no test produces."""
+        known, folder = command_line(), Path(kaz.__file__).parent
+        self.assertEqual(unknown_commands("Run: kaz nxt, then kaz sent --rol x", known), ["nxt", "sent --rol"])
+        for name in kaz.OWN_FILES + ("host",):
+            tree = ast.parse((folder / f"{name}.py").read_text(encoding="utf-8"))
+            docs = {id(node.body[0].value) for node in ast.walk(tree) if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef))
+                    and node.body and isinstance(node.body[0], ast.Expr)}
+            for node in ast.walk(tree):
+                parts = node.values if isinstance(node, ast.JoinedStr) else [node]
+                text = "".join(p.value if isinstance(p, ast.Constant) and isinstance(p.value, str) else "X" for p in parts)
+                if id(node) not in docs and "kaz " in text:
+                    self.assertEqual(unknown_commands(text, known), [], f"{name}.py line {node.lineno}: {text}")
+
+    def test_nothing_to_start_always_says_what_is_open(self):
+        self.write_tasks({"state": "decision"}, {"id": "T002", "state": "draft", "criteria": "", "areas": ""},
+                         {"id": "T003", "state": "postponed"}, {"id": "T004", "criteria": ""})
+        answer = self.kaz("next")
+        self.assertEqual((answer["who_next"], answer["start"]), ("orchestrator", []))
+        self.assertIn("kaz scout-prepare", answer["next"])
+        self.assertEqual({one.get("task") for one in answer["open"]}, {None, "T001", "T004"})
+        self.assertEqual((answer["batch_size"], answer["publish"], answer["auto_merge"], answer["parallel"], answer["verified_waiting"]),
+                         (5, "batch", False, 2, 0))
+        self.assertLessEqual({"batch_size", "publish", "auto_merge", "parallel", "verified_waiting"},
+                             set(self.kaz("status")) & set(self.kaz("check")))
+        self.assertIn("kaz prepare --task T001 --force", self.kaz("status", "--task", "T001")["next"])
+        self.assertIn("kaz resume T003", self.prepare_refusal("T003"))
+        self.write_tasks({"state": "postponed"})
+        answer = self.kaz("next")
+        self.assertEqual((answer["who_next"], answer["open"]), ("owner", []))
+        self.assertIn("1 task(s) are set aside", answer["next"])
+
+    def prepare_refusal(self, key):
+        return self.kaz("prepare", "--task", key)["next"]
+
+    def test_wrong_publishing_settings_do_not_hide_the_work(self):
+        self.write_settings(publish="sometimes")
+        for command in ("next", "status"):
+            self.assertIn("batch, task or auto", self.kaz(command)["publishing_problem"])
+        self.write_tasks({"state": "done"})
+        self.assertIn("kaz check", self.kaz("next")["next"])
 
 
 class RecordCommands(Case):
@@ -1234,7 +1774,7 @@ class Setup(Case):
               "            'refuse': (lambda p: None, hold), 'next': (lambda p: None, hold)}\n"
               "status = lambda record, since=None: {'extra': 'seen'}\n")
         write(folder / "scout.py", "def broken(\n")
-        for name in ("kaz", "record", "tasks", "minimum"):
+        for name in ("kaz", "record", "tasks", "minimum", "audit", "guidance", "workers"):
             shutil.copy(Path(kaz.__file__).parent / f"{name}.py", folder)
 
         def run(*args):

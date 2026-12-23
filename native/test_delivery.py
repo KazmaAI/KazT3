@@ -390,6 +390,104 @@ class Combining(Delivery):
         self.assert_hold(self.kaz("check"), "batch, task or auto")
 
 
+class WhenToPublish(Delivery):
+    """`kaz next` proposes a batch when it is worth one, and says what is open around publishing."""
+
+    def test_not_for_every_single_task(self):
+        self.verified("T001", {"shop/shipping.py": FIXED})
+        self.kaz("prepare", "--task", "T002")
+        self.kaz("prepare", "--task", "T003")
+        answer = self.kaz("next")
+        self.assertEqual((answer["start"], answer["to_publish"], answer["verified_waiting"]), ([], ["T001"], 1))
+        self.assertNotIn("kaz batch", json.dumps(answer))
+        self.write_settings({"batch_size": 1})
+        self.assertEqual(self.kaz("next")["next"], "Run: kaz batch")
+
+    def test_a_full_batch_comes_before_new_work_but_is_proposed_once(self):
+        self.write_settings({"batch_size": 1})
+        self.verified("T001", {"shop/shipping.py": FIXED})
+        answer = self.kaz("next")
+        self.assertEqual((answer["next"], answer["batch_size"], len(answer["start"])), ("Run: kaz batch", 1, 2))
+        self.batch()
+        answer = self.kaz("next")  # the question is with the owner; other work goes on
+        self.assertIn("kaz prepare --task T002", answer["next"])
+        self.assertIn(f"kaz publish --batch {self.batch_id} --owner-said", json.dumps(answer["open"]))
+
+    def test_whatever_there_is_when_nothing_else_goes_on(self):
+        self.write_tasks({}, {"id": "T002", "state": "decision", "areas": "docs/"})
+        self.verified("T001", {"shop/shipping.py": FIXED})
+        self.assertIn("kaz batch", self.kaz("next")["next"])
+        self.batch()
+        answer = self.kaz("next")
+        self.assertEqual(answer["who_next"], "owner")
+        self.assertIn("has not answered whether to publish T001", answer["next"])
+
+    def test_a_task_that_does_not_fit_the_proposal_is_not_offered_again_and_again(self):
+        self.write_tasks({}, {"id": "T002", "areas": "docs/"})
+        self.verified("T001", {"shop/shipping.py": FIXED})
+        self.verified("T002", {"shop/shipping.py": FIXED.replace(">=", ">").replace("subtotal >", "1 + subtotal >")})
+        self.assertEqual(self.ids(self.batch()["left_out"]), ["T002"])
+        self.assertEqual(self.kaz("next")["who_next"], "owner")
+
+    def test_an_open_pull_request_says_when_to_look(self):
+        self.write_tasks({}, {"id": "T002", "areas": "docs/"}, {"id": "T003", "areas": "web/"})
+        self.published()
+        answer = self.kaz("next")
+        self.assertIn(f"Look again in 10 minutes. Run: kaz ci --batch {self.batch_id}", answer["next"])
+        self.assertEqual(answer["open"][0]["look_again_minutes"], 10)
+        state = self.batch_state()
+        state["ci"]["looked"] = (datetime.now(timezone.utc) - timedelta(minutes=11)).isoformat()
+        with record.Record(self.home / "record.db") as book:
+            book.write([], batch=state)
+        self.assertIn("It is time to look at CI", self.kaz("next")["next"])
+        self.checks(tests="pass")
+        self.ci()
+        answer = self.kaz("next")
+        self.assertEqual(answer["who_next"], "owner")
+        self.assertIn(f"kaz merge --batch {self.batch_id} --owner-said", answer["next"])
+        self.write_settings(auto_merge=True)
+        self.assertIn(f"Run: kaz merge --batch {self.batch_id}", self.kaz("next")["next"])
+
+    def test_commits_only_the_owner_has_are_named(self):
+        for command in ("check", "doctor"):
+            self.assertNotIn("notes", self.kaz(command))
+        self.three()
+        self.batch()  # learns where the remote is
+        git(self.project, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-qm", "private")
+        self.untouched = self.owner_side()
+        for command in ("check", "doctor", "batch"):
+            with self.subTest(command=command):
+                said = self.kaz(command)["notes"][0]
+                self.assertIn("main has 1 commit(s) that origin does not have", said)
+                self.assertIn("never publishes them", said)
+
+    def test_what_was_not_proven_is_taken_from_its_own_field(self):
+        result = {"summary": "The tests were not checked by me.", "regression_tests": [], "blocked": ""}
+        self.verified("T001", {"shop/a.py": "x\n"}, last_result=result | {"not_proven": ["Old printers"]})
+        self.verified("T002", {"docs/a.md": "x\n"}, last_result=result | {"not_proven": []})
+        self.verified("T003", {"web/a.js": "x\n"}, last_result=result)
+        self.assertEqual([one["not_proven"] for one in self.batch()["tasks"]],
+                         ["Old printers.", "", "The tests were not checked by me."])
+        self.publish("--owner-said", "Yes")
+        self.assertIn("**Not proven:** Old printers.", self.seen()["prs"][0]["body"])
+
+    def test_an_audit_is_mentioned_and_can_replace_a_proposal(self):
+        self.verified("T001", {"shop/a.py": "x\n"})
+        self.batch()
+        self.run_id = "runT001"
+        self.assertEqual(self.decide("--audit", reason="Look twice")["stage"], "audit")
+        self.assert_hold(self.publish("--owner-said", "Yes"), "no longer be published")
+        self.review(self.kaz("status", "--task", "T001"))
+        self.assertEqual(self.verdict()["stage"], "verified")
+        self.assertIn("already asked for", self.decide("--audit")["outcome"])
+        self.verified("T003", {"web/list.js": "show()\n"})
+        answer = self.batch()
+        self.assertEqual(["separate audit" in one["proven"] for one in answer["tasks"]], [True, False])
+        self.publish("--owner-said", "Yes")
+        self.run_id = "runT003"
+        self.assertIn("kaz eject", self.decide("--audit")["next"])  # too late: it is in the pull request
+
+
 class Publishing(Delivery):
     def test_the_owner_is_asked_and_repeating_does_nothing_twice(self):
         self.three()
@@ -728,6 +826,50 @@ class Ejecting(Delivery):
     def test_a_task_that_is_not_in_the_batch(self):
         self.published()
         self.assert_hold(self.eject("T004"), "not in batch")
+
+
+class WithoutCi(Delivery):
+    def quiet_for(self, minutes):
+        state = self.batch_state()
+        state["published"] = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+        with record.Record(self.home / "record.db") as book:
+            book.write([], batch=state)
+
+    def test_the_owner_is_asked_as_soon_as_the_grace_is_over(self):
+        self.write_settings(auto_merge=True)
+        self.published()
+        self.quiet_for(8)
+        answer = self.ci()
+        self.assertEqual((answer["ci"], answer["who_next"], answer["look_again_minutes"]), ("none", "orchestrator", 2))
+        self.assert_hold(self.merge("--owner-said", "Merge"), "CI is not green")
+        self.quiet_for(11)
+        answer = self.ci()
+        self.assertEqual((answer["ci"], answer["who_next"]), ("none", "owner"))
+        self.assertIn(f"kaz merge --batch {self.batch_id} --owner-said", answer["next"])
+        self.assertIn("waits for the owner", json.dumps(self.kaz("next")["open"]))
+        self.assert_hold(self.merge(), "No check by CI was reported")  # whatever auto_merge says
+        self.assertFalse(self.calls("pr", "merge"))
+        self.assertEqual(self.merge("--owner-said", "There is no CI, merge it")["stage"], "merged")
+        self.assertIn("without any check by CI", self.events("decision")[-1]["summary"])
+
+    def test_the_grace_can_be_set_and_required_checks_are_never_skipped(self):
+        self.published()
+        self.write_settings({"ci": {"none_after_minutes": 0}})
+        self.assertEqual(self.ci()["who_next"], "owner")
+        self.write_settings({"ci": {"none_after_minutes": 0, "required_checks": ["tests"]}})
+        self.assertIn("The settings require: tests", self.ci()["outcome"])
+        self.assert_hold(self.merge("--owner-said", "Merge"), "CI is not green")
+        self.write_settings({"ci": {"none_after_minutes": -1}})
+        self.assert_hold(self.kaz("check"), "none_after_minutes")
+
+    def test_a_yes_for_green_is_no_yes_for_nothing(self):
+        self.published()
+        self.checks(tests="pass")
+        self.host(refuse_merge="Not now")
+        self.merge("--owner-said", "Merge it, it is green")
+        self.host(refuse_merge="", checks=[])
+        self.quiet_for(11)
+        self.assert_hold(self.merge(), "No check by CI was reported")
 
 
 class Merging(Delivery):
