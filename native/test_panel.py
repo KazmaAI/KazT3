@@ -1502,6 +1502,27 @@ class WindowTests(Case):
         self.assertEqual(Path(app.cfg["home"]), wanted)
         self.assertFalse(wanted.exists())  # nothing is created before the owner confirms the folder
 
+    def test_importance_is_read_from_the_value_column(self):
+        self.assertEqual(logic.importance({"value": "High · predictable replies"}), "high")
+        self.assertEqual(logic.importance({"value": "critical"}), "critical")
+        self.assertEqual(logic.importance({"value": "Highly wanted"}), "")
+        self.assertEqual(logic.importance({"value": ""}), "")
+
+    def test_last_changes_reads_the_record_without_writing(self):
+        import record
+        home = self.root / "timed-home"
+        home.mkdir()
+        self.assertEqual(logic.last_changes({"home": str(home)}), {})
+        with record.Record(home / "record.db") as book:
+            book.write([record.event("note", "owner", "first", task="T001"),
+                        record.event("note", "owner", "second", task="T001"),
+                        record.event("note", "owner", "no task")])
+        before = (home / "record.db").stat().st_mtime_ns
+        found = logic.last_changes({"home": str(home)})
+        self.assertEqual(list(found), ["T001"])
+        self.assertRegex(found["T001"], r"^\d{4}-\d\d-\d\d \d\d:\d\d$")
+        self.assertEqual((home / "record.db").stat().st_mtime_ns, before)
+
     def test_the_suggested_build_model_is_the_newest(self):
         roles = logic.default_roles({"codex": "codex", "claudeAgent": "claudeAgent"})
         self.assertEqual(roles["build"]["model"], logic.MODEL_SUGGESTIONS["codex"][0])

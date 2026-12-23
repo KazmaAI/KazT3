@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -27,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import intake  # noqa: E402
 import minimum  # noqa: E402
+import record as rec  # noqa: E402
 import tasks as tasklist  # noqa: E402
 from tasks import TaskError  # noqa: E402
 
@@ -933,10 +935,42 @@ def overview(cfg, answers=(), blocked=""):
     return sections
 
 
+IMPORTANCE = ("critical", "high", "medium", "low")
+
+
+def importance(task):
+    """The level the list's value column starts with ("High · predictable replies"), or "" when it names none."""
+    words = re.split(r"[^A-Za-z]+", str(task.get("value") or "").strip(), maxsplit=1)
+    return words[0].lower() if words[0].lower() in IMPORTANCE else ""
+
+
+def last_changes(cfg):
+    """{task id: local "YYYY-MM-DD HH:MM" of its newest record entry}. Reads the record without writing to it."""
+    path = Path(cfg.get("home") or "") / "record.db"
+    if not cfg.get("home") or not path.is_file():
+        return {}
+    try:
+        link = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)
+        try:
+            found = link.execute("SELECT task, MAX(time) FROM events WHERE task IS NOT NULL GROUP BY task").fetchall()
+        finally:
+            link.close()
+    except sqlite3.Error:
+        return {}  # the helper may be writing, or the record is from another version: the column stays empty
+    return {task: rec.local_time(stamp) for task, stamp in found if task and stamp}
+
+
 def task_rows(cfg, answers=(), blocked=""):
     tasks = tasklist.load(cfg["tasks"])
     picked = tasklist.eligible(tasks, activity_from_record(answers, tasks), cfg, blocked=blocked)
-    return [{**tasks[key], "status": one["reason"]} for key, one in picked.status.items()]
+    changed = last_changes(cfg)
+    return [{**tasks[key], "status": one["reason"], "importance": importance(tasks[key]),
+             "changed": changed.get(key, "")} for key, one in picked.status.items()]
+
+
+def first_draft(cfg):
+    """The id of the first draft in the list's own order, or ""."""
+    return next((task["id"] for task in tasklist.ordered(tasklist.load(cfg["tasks"])) if task["state"] == "draft"), "")
 
 
 def _rows(answer, key):

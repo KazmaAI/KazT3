@@ -171,6 +171,154 @@ class Table(ttk.Frame):
         return chosen[0] if chosen else ""
 
 
+# Tags: a soft tint with strong text of the same hue, so a column can be read at a glance without shouting.
+TAG_COLOURS = {
+    "kind": {"fix": ("#FDEAD7", "#B54708"), "finish": ("#E0F2FE", "#075985"), "new": ("#EDE9FE", "#5B21B6")},
+    "importance": {"critical": ("#FEE4E2", "#B42318"), "high": ("#FFEDD5", "#C2410C"),
+                   "medium": ("#FEF7C3", "#854D0E"), "low": ("#F2F4F7", "#475467")},
+    "state": {"ready": ("#DCFCE7", "#157347"), "draft": ("#F2F4F7", "#475467"), "decision": ("#FCE7F3", "#9D174D"),
+              "postponed": ("#E2E8F0", "#334155"), "done": (SOFT, ACCENT_DARK)},
+}
+
+
+class TaskTable(ttk.Frame):
+    """The task list with coloured tags. Columns are (key, heading, width, stretch); a column named in
+    TAG_COLOURS is drawn as a tag. `view` answers the few calls the plain table is asked, so both can be used alike.
+    """
+
+    def __init__(self, parent, columns, height, scale=1.0, on_select=None, on_open=None):
+        super().__init__(parent)
+        self.columns, self.scale, self.on_select, self.on_open = columns, scale, on_select, on_open
+        self.rows, self.order, self.chosen = {}, [], ""
+        self.line = int(30 * scale)
+        self.font, self.bold = font.nametofont("TkDefaultFont"), font.nametofont("KazHead")
+        self.canvas = tk.Canvas(self, background=PAGE, highlightthickness=1, highlightbackground=LINE,
+                                height=self.line * (height + 1))
+        bar = ttk.Scrollbar(self, orient="vertical", command=self.scroll)
+        self.canvas.configure(yscrollcommand=bar.set, yscrollincrement=self.line)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        self.canvas.bind("<Configure>", lambda e: self.draw())
+        self.canvas.bind("<Button-1>", self.click)
+        self.canvas.bind("<Double-Button-1>", self.open)
+        self.canvas.bind("<MouseWheel>", lambda e: self.scroll("scroll", -1 if e.delta > 0 else 1, "units"))
+        self.view = self
+
+    # the calls of a Treeview that the tabs and their tests use
+    def clear(self):
+        self.rows, self.order, self.chosen = {}, [], ""
+        self.draw()
+
+    def delete(self, *_):
+        self.clear()
+
+    def get_children(self):
+        return tuple(self.order)
+
+    def insert(self, key, values):
+        self.rows[key] = values  # shown at the next draw(), so a long list is drawn once
+        self.order.append(key)
+
+    def selected(self):
+        return self.chosen if self.chosen in self.rows else ""
+
+    def selection(self):
+        return (self.chosen,) if self.selected() else ()
+
+    def selection_set(self, key):
+        if key in self.rows and key != self.chosen:
+            self.chosen = key
+            self.draw()
+            if self.on_select:
+                self.on_select()
+
+    def see(self, key):
+        if key in self.rows and self.order:
+            self.scroll("moveto", max(self.order.index(key) - 2, 0) / (len(self.order) + 1))
+
+    def scroll(self, *how):
+        self.canvas.yview(*how)
+        self.draw_heading()  # the column names stay at the top while the rows move
+
+    def row_at(self, event):
+        if event.y < self.line:  # the heading
+            return ""
+        index = int(self.canvas.canvasy(event.y) // self.line) - 1
+        return self.order[index] if 0 <= index < len(self.order) else ""
+
+    def click(self, event):
+        key = self.row_at(event)
+        if key:
+            self.selection_set(key)
+
+    def open(self, event):
+        key = self.row_at(event)
+        if key and self.on_open:
+            self.on_open(key)
+
+    def widths(self, total):
+        fixed = sum(int(width * self.scale) for _, _, width, stretch in self.columns if not stretch)
+        shares = sum(width for _, _, width, stretch in self.columns if stretch) or 1
+        spare = max(total - fixed, 200)
+        return [int(spare * width / shares) if stretch else int(width * self.scale)
+                for _, _, width, stretch in self.columns]
+
+    def fitted(self, text, room, face):
+        """The text, shortened with … when it is wider than its column."""
+        text = " ".join(str(text).split())
+        wide = face.measure(text)
+        if wide <= room:
+            return text
+        text = text[:max(len(text) * room // wide, 1)]  # close to the right length in one step
+        while text and face.measure(text + "…") > room:
+            text = text[:-1]
+        return text.rstrip() + "…" if text else ""
+
+    def tag(self, left, middle, text, colours):
+        pad, half = int(8 * self.scale), int(10 * self.scale)
+        width = self.font.measure(text) + 2 * pad
+        back, ink = colours
+        box = (left, middle - half, left + width, middle + half)
+        self.canvas.create_oval(box[0], box[1], box[0] + 2 * half, box[3], fill=back, outline=back)
+        self.canvas.create_oval(box[2] - 2 * half, box[1], box[2], box[3], fill=back, outline=back)
+        self.canvas.create_rectangle(box[0] + half, box[1], box[2] - half, box[3], fill=back, outline=back)
+        self.canvas.create_text(left + width // 2, middle, text=text, fill=ink, font=self.font)
+
+    def draw(self):
+        canvas, line, gap = self.canvas, self.line, int(10 * self.scale)
+        canvas.delete("all")
+        total = max(canvas.winfo_width(), 300)
+        widths = self.widths(total)
+        for index, key in enumerate(self.order):
+            top, values = line * (index + 1), self.rows[key]
+            if key == self.chosen:
+                canvas.create_rectangle(0, top, total, top + line, fill=SOFT, outline=SOFT)
+            canvas.create_line(0, top + line, total, top + line, fill=SHELL)
+            left = 0
+            for (name, _, _, _), width in zip(self.columns, widths):
+                value = str(values.get(name, ""))
+                colours = TAG_COLOURS.get(name, {}).get(value.lower())
+                if colours:
+                    self.tag(left + gap, top + line // 2, value.capitalize(), colours)
+                elif value:
+                    canvas.create_text(left + gap, top + line // 2, anchor="w", fill=INK, font=self.font,
+                                       text=self.fitted(value, width - 2 * gap, self.font))
+                left += width
+        canvas.configure(scrollregion=(0, 0, total, line * (len(self.order) + 1)))
+        self.draw_heading()
+
+    def draw_heading(self):
+        canvas, line, gap = self.canvas, self.line, int(10 * self.scale)
+        canvas.delete("heading")
+        total, top = max(canvas.winfo_width(), 300), int(canvas.canvasy(0))
+        canvas.create_rectangle(0, top, total, top + line, fill=SHELL, outline=SHELL, tags="heading")
+        left = 0
+        for (_, title, _, _), width in zip(self.columns, self.widths(total)):
+            canvas.create_text(left + gap, top + line // 2, text=title, anchor="w", fill=MUTED, font=self.bold,
+                               tags="heading")
+            left += width
+
+
 class ScrollPage(ttk.Frame):
     """A page that scrolls when the window is too small for it.
 
@@ -1609,6 +1757,8 @@ class OverviewTab(Tab):
         self.publishing.pack(fill="x")
         self.note = label(inner, "")
         self.hint = label(inner, "", "needs_you.TLabel")
+        self.hint_link = ttk.Button(inner, style="Link.TButton", command=lambda: self.app.show_task(self.hint_task))
+        self.hint_task = ""
         self.open_now = OpenNow(self.app, inner, self.refresh)
         self.open_now.pack(fill="x")
         self.batch_area = ttk.Frame(inner)
@@ -1625,8 +1775,15 @@ class OverviewTab(Tab):
         label(inner, "All tasks", "Head.TLabel").pack(fill="x", pady=(8, 0))
         self.table = Table(inner, [("why", "Why", 520, True)], 10, tree=("Task", 360), scale=self.app.scale)
         self.table.pack(fill="both", expand=True, pady=(4, 0))
+        self.table.view.bind("<Double-Button-1>", lambda e: self.open_task())
+        label(inner, "Double-click a task to open it on the Tasks tab.", "Muted.TLabel").pack(fill="x", pady=(2, 0))
         self.urls = {}
         self.refresh()
+
+    def open_task(self):
+        key = self.table.selected()
+        if key in self.ids():
+            self.app.show_task(key)
 
     def refresh(self):
         self.draw([])
@@ -1702,7 +1859,15 @@ class OverviewTab(Tab):
                     "set its State to ready, or first tell the Orchestrator “prepare the list”."
                     if drafts and not startable and not blocked else "")
             line_or_nothing(self.hint, hint, self.open_now)
+            self.hint_task = logic.first_draft(self.cfg) if hint else ""
+            if self.hint_task:
+                self.hint_link.configure(text=f"Open {self.hint_task} on the Tasks tab →" if drafts == 1 else
+                                         f"Open the first draft, {self.hint_task}, on the Tasks tab →")
+                self.hint_link.pack(anchor="w", before=self.open_now)
+            else:
+                self.hint_link.pack_forget()
         except TaskError as exc:
+            self.hint_link.pack_forget()
             line_or_nothing(self.note, "The task list has a problem:\n" + "\n".join(exc.problems), self.open_now,
                             "error.TLabel")
             return
@@ -1712,7 +1877,7 @@ class OverviewTab(Tab):
             group = self.table.view.insert("", "end", text=f"{heading_text} ({len(rows)})", tags=("group",),
                                            open=heading_text != "Done")
             for key, title, reason in rows:
-                self.table.view.insert(group, "end", text=f"{key}  {title}", values=(reason,))
+                self.table.view.insert(group, "end", iid=key, text=f"{key}  {title}", values=(reason,))
 
 
 class TasksTab(Tab):
@@ -1734,11 +1899,12 @@ class TasksTab(Tab):
         self.scout = ScoutBox(self.app, inner, self.cfg, self.page.fit)
         self.scout.pack(fill="x")
         self.answers, self.blocked = [], ""
-        self.table = Table(inner, [("order", "Order", 60, False), ("kind", "Kind", 60, False),
-                                   ("state", "State", 80, False), ("status", "Where it stands", 340, True)],
-                           6, tree=("Task", 340), scale=self.app.scale)
+        self.table = TaskTable(inner, [("task", "Task", 300, True), ("kind", "Kind", 76, False),
+                                       ("importance", "Importance", 96, False), ("state", "State", 100, False),
+                                       ("changed", "Last change", 128, False),
+                                       ("status", "Where it stands", 280, True)],
+                               8, scale=self.app.scale, on_select=self.pick)
         self.table.pack(fill="both", expand=True, pady=6)
-        self.table.view.bind("<<TreeviewSelect>>", lambda e: self.pick())
         self.form = TaskForm(inner, fixed_order=True)
         self.form.pack(fill="x")
         line = row(bottom, pady=(0, 4))
@@ -1780,8 +1946,8 @@ class TasksTab(Tab):
         self.note.configure(text="")
         self.rows = {r["id"]: r for r in rows}
         for item in rows:
-            self.table.view.insert("", "end", iid=item["id"], text=f"{item['id']}  {item['title']}",
-                                   values=(item["order"], item["kind"], item["state"], item["status"]))
+            self.table.insert(item["id"], {**item, "task": f"{item['id']}  {item['title']}"})
+        self.table.draw()
         if keep in self.rows:
             self.table.view.selection_set(keep)
             self.table.view.see(keep)
@@ -2297,6 +2463,9 @@ class App:
         style.configure("TButton", padding=(12, 5), background=PAGE, lightcolor=PAGE, darkcolor=PAGE,
                         bordercolor="#C3CBD6")
         style.map("TButton", background=[("pressed", SOFT), ("active", SHELL)], foreground=[("disabled", "#9AA3AF")])
+        style.configure("Link.TButton", padding=(0, 2), background=PAGE, foreground=ACCENT, borderwidth=0,
+                        font="KazHead", relief="flat")
+        style.map("Link.TButton", foreground=[("active", ACCENT_DARK)], background=[("active", PAGE)])
         style.configure("Primary.TButton", padding=(18, 6), background=ACCENT, foreground="#FFFFFF",
                         bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT, font="KazHead")
         style.map("Primary.TButton", background=[("disabled", "#A9BFBA"), ("active", ACCENT_DARK)],
@@ -2455,6 +2624,12 @@ class App:
         kind = next(kind for name, _, kind in TABS if name == key)
         self.view = kind(self, self.body)
         self.view.pack(fill="both", expand=True)
+
+    def show_task(self, key):
+        """Open the Tasks tab with one task selected."""
+        if key:
+            self.show_tab("tasks")
+            self.view.refresh(key)
 
     def refresh_marks(self):
         if isinstance(self.view, Wizard):
