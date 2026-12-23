@@ -784,7 +784,7 @@ class TheWorker(Case):
         self.prepare()
         self.about_worker("sent", "--ref", "task-1")
         answer = self.kaz("pause", "--stop")
-        self.assertEqual(answer["cancel"], [{"task": "SCOUT", "run": self.run_id, "stage": "scout", "worker_ref": "task-1"}])
+        self.assertEqual(answer["cancel"], [{"task": "SCOUT", "run": self.run_id, "role": "scout", "worker_ref": "task-1"}])
         self.assertIn("kaz scout-status", self.about_worker("cancelled")["next"])
         self.assertIn("Nothing was changed", self.about_worker("cancelled")["outcome"])
         self.kaz("continue")
