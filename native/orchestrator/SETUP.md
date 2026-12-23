@@ -1,0 +1,178 @@
+# Setting up the Orchestrator in T3
+
+For T3 Code v0.1.17 on the desktop. Nothing here has been run live yet.
+
+**Start with the launcher.** Double-click `kazt3.cmd`. The setup window writes the settings and
+task list into `<home>`, and its **Orchestrator** step does most of what follows with buttons (copy
+instructions, create the profile, add the provider instance, add the project). Signing in and
+starting the session stay yours. The steps below say what happens, or how to do it by hand.
+
+- **[SOURCE]** = read in T3's source or docs at v0.1.17, or in Claude Code's documentation
+  (evidence in `T3-DELEGATION.md`).
+- **[UNVERIFIED]** = expected, but check it before relying on it.
+
+## Two folders, no more
+
+| Name | What it is |
+|---|---|
+| `<home>` | KazT3's one folder, and the Orchestrator's T3 project: settings, task list, record, notes, working copies, `orchestrator.md` |
+| `<profile>` | the Orchestrator's own Claude profile folder, for example `~/.claude-kazt3` |
+
+Nothing below creates any other folder of its own. The T3 project is `<home>` itself, and
+delegated workers run inside it.
+
+## Keeping personal instructions out
+
+Your concern: a personal `CLAUDE.md`, `AGENTS.md` or memory quietly changing how the
+Orchestrator behaves. Four layers stop it:
+
+1. Its own profile folder, so your usual profile's files, skills, hooks and memory are not there.
+2. Switches that turn off instruction-file loading and auto memory altogether.
+3. Its rules are attached to the system prompt by T3 from one file, so no `CLAUDE.md` is needed
+   and they survive long conversations.
+4. Its editing and subagent tools are denied, so even a stray instruction cannot make it build.
+
+What you cannot switch off: T3's own built-in guidance to every agent (`orchestrator.md`
+overrides the parts that conflict), and any machine-wide or organisation-managed Claude settings.
+
+**This protects the Orchestrator only.** BUILD and CHECK run on your ordinary provider instances
+and load your personal instruction files. If you do not want that, give them their own profiles
+the same way; that costs one more folder and sign-in each.
+
+## Steps
+
+### 1. Check the parts [SOURCE]
+T3 Code v0.1.17, Python 3.12 or newer, Git, Claude Code, and two providers signed in, because BUILD
+and CHECK must differ.
+
+### 2. Make `<home>`
+- Not inside any Git repository. **[SOURCE]** (Codex reads instruction files from the
+  repository root down.)
+- Preferably not under your user folder. **[UNVERIFIED]** Claude looks for instruction files in
+  every folder above the one it works in, so a `<home>` under your user folder might pick up
+  your personal `~/.claude/CLAUDE.md`. This matters mostly for Claude workers.
+- No `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude`, `.agents` or `.mcp.json` in it or
+  above it. **[SOURCE]**
+
+### 3. Put the instructions in place
+In the window: **Setup → Orchestrator → Copy into the folder**. By hand: copy
+`native/orchestrator/INSTRUCTIONS.md` to `<home>/orchestrator.md` and replace `<KAZ>` with your
+helper line, using full paths and forward slashes, for example:
+
+    "<python.exe>" -I -B "<tool>/native/kaz.py" --settings "<home>/settings.json"
+
+The instructions tell the Orchestrator to put each command **before** `--settings`; the helper
+does not accept `--settings` first. Only the instance below reads this file. **[SOURCE]** Copy it
+again after updating the tool.
+
+### 4. Make the profile and sign in [SOURCE]
+PowerShell:
+
+    $env:CLAUDE_CONFIG_DIR = "<full path of profile>"; claude auth login
+
+Close that terminal afterwards so the variable does not linger.
+
+### 5. Create `<profile>/settings.json`
+[SOURCE] for what each key does; [UNVERIFIED] that all behave this way inside T3.
+
+```json
+{
+  "autoMemoryEnabled": false,
+  "claudeMdExcludes": ["**/CLAUDE.md", "**/CLAUDE.local.md", "**/AGENTS.md", "**/.claude/rules/**"],
+  "permissions": { "deny": ["Edit", "Write", "NotebookEdit", "Agent", "Workflow"] }
+}
+```
+
+Deny rules apply even in Full access. Put nothing else in the profile: no `CLAUDE.md`, rules,
+skills, agents, commands, plugins, hooks or MCP servers.
+
+### 6. Add the provider instance [SOURCE]
+**Settings → Providers → add a Claude instance.**
+
+| Field | Value |
+|---|---|
+| Name | `KazT3 Orchestrator` |
+| CLAUDE_CONFIG_DIR path | `<profile>` |
+| Launch arguments | `--append-system-prompt-file "<home>/orchestrator.md" --no-chrome` |
+
+Environment variables of the instance:
+
+| Variable | Value | Why |
+|---|---|---|
+| `CLAUDE_CODE_DISABLE_CLAUDE_MDS` | `1` | no instruction files |
+| `CLAUDE_CODE_DISABLE_AUTO_MEMORY` | `1` | no memory that changes over time |
+| `ENABLE_CLAUDEAI_MCP_SERVERS` | `false` | no account connectors |
+| `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS` | `1` | no built-in skills |
+| `BASH_DEFAULT_TIMEOUT_MS` | `7200000` | `kaz gate` runs tests and can be long |
+| `BASH_MAX_TIMEOUT_MS` | `7200000` | same |
+
+The same thing as a `providerInstances` entry, if you prefer the settings file (use the screen
+when you can):
+
+```json
+"kazOrchestrator": {
+  "driver": "claudeAgent",
+  "displayName": "KazT3 Orchestrator",
+  "environment": [
+    { "name": "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "value": "1", "sensitive": false }
+  ],
+  "config": {
+    "homePath": "<profile>",
+    "launchArgs": "--append-system-prompt-file \"<home>/orchestrator.md\" --no-chrome"
+  }
+}
+```
+
+Never give this instance to a worker: it would get the Orchestrator's rules and cannot edit.
+
+### 7. Add `<home>` as a T3 project
+**Add project** and pick `<home>`, or `t3 project add <home>`. **[SOURCE]** A plain folder is
+fine. **[UNVERIFIED]:** that the `t3` command is on your PATH with the desktop app.
+
+In that project's settings (**"Applying settings for …" → the project**):
+- Providers: leave on only the Orchestrator instance and the ones BUILD and CHECK use. **[SOURCE]**
+- Turn off T3 skills and T3 MCP servers you added that the work does not need. **[SOURCE]**
+  that they can be set per project; **[UNVERIFIED]** where each switch sits on screen.
+
+### 8. Restart behaviour [SOURCE]
+Keep **Settings → Maintenance → Continue threads after restarts** on (the default).
+
+### 9. Start the session
+New thread in the `<home>` project, in the project folder itself (not a new worktree):
+- Model: the **KazT3 Orchestrator** instance. **[SOURCE]**
+- Permissions: **Full access**. **[SOURCE]** A worker can never have more than the
+  Orchestrator, and BUILD must edit files and run tests with nobody there to approve.
+
+Full access means the Orchestrator and every worker can reach anything your Windows account
+can. KazT3 controls what work is *accepted*, not what a worker can touch.
+
+The setup window sets the workers' `runtimeMode` to `full-access`. In a settings file written by
+hand, set it for BUILD and CHECK: when it is left out the helper uses `auto`, and a narrower mode
+can stop a worker to ask for approval. **[SOURCE]**
+
+### 10. First message
+Send this and read the answer before any real task:
+
+> Before anything else: list every instruction file, memory, skill, hook and MCP server you can
+> see, and say which tools for editing files or starting subagents you have. Then run kaz doctor
+> and kaz status.
+
+Expected **[UNVERIFIED]**: your `orchestrator.md` rules and T3's own guidance; only the `t3-code`
+MCP server (plus any you deliberately kept in T3); no personal instructions, no memory, no
+Edit, Write or Agent tool. If anything else appears, stop and fix it.
+
+For a harder test, add a made-up marker line to your personal instruction file yourself, start a
+new Orchestrator thread, ask it to repeat the marker (it should not know it), then remove the line.
+
+Then say **Start** for one proposed task, or **Run until blocked**.
+
+## Things to know
+
+- Nothing publishes or merges yet. Verified work waits in your project's Git as
+  `refs/kazt3/<task>-r<rev>`. Merge it yourself, then tell the Orchestrator "mark ID done". Until
+  then, tasks that would change the same files wait.
+- A new Orchestrator thread can take over from the record. It cannot check or cancel workers the
+  old thread started; it reads their threads instead. **[SOURCE]**
+- T3's **Stop** button on the Orchestrator thread also stops its workers. **[SOURCE]**
+- If Claude hits a usage limit, the Orchestrator waits for the reset; running workers carry on.
+  **[SOURCE]** for the wait, **[UNVERIFIED]** for what happens to their wake messages.

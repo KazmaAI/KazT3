@@ -1,36 +1,107 @@
-"""KazT3 native helper. Deterministic, no AI, standard library only.
+"""KazT3 helper. Deterministic, no AI, standard library only. Needs Python 3.12 or newer.
 
-The kaz-task T3 workflow calls one command per step. Each command reads one JSON
-object on stdin and prints one JSON object. Nothing here keeps its own state: the
-workflow carries the context between steps, and Git holds every artifact.
+An AI Orchestrator calls one command at a time from a shell and passes on the short JSON
+answer. The helper keeps every rule and all state, so the Orchestrator can forget, be
+interrupted, repeat a command or be replaced without harm.
+
+Workers never talk to the helper. They find their instructions in `.kaz/brief.md` inside
+their working copy and leave their result in `.kaz/result.json`. How a worker is started is
+not known here: an answer only names the provider, the folder and the message to send.
 
 Commands
-  prepare   make a private working copy for BUILD and return its instructions
-  gate      turn BUILD's edits into a candidate commit and verify it
-  verdict   validate the reviewer's reply and decide the next step
-  workflow  write the T3 workflow file with this installation's paths
-  check     validate a settings file and task list without side effects
-  detect    read a project folder and propose its test commands for the settings
+  next      what can start now, and why the rest cannot
+  list      the whole task list as text
+  prepare   start a task: private working copy and instructions for BUILD
+  sent      remember which worker received the instructions
+  failed    a worker could not do its work: start it again, or park the task
+  overdue   workers that are over their time
+  gate      turn BUILD's work into a candidate commit and verify it
+  verdict   read the reviewer's result and decide what happens next
+  decide    record a decision of the owner and make it effective
+  status    where the runs stand now
+  report    what was achieved, what waits for the owner, how many workers were started
+  history   the story of one task, or the latest events of all
+  postpone, resume, move, skip, done    change the task list for the owner
+  pause     start nothing new; with --stop, nothing moves until the owner continues
+  continue  lift a pause or a stop
+  mode      whether to keep starting tasks without asking the owner
+  note      remember something about the project for every later BUILD
+  check     validate the settings and the task list
+  doctor    show what the tool sees on this computer
+  detect    propose test commands for a project
+
+Every command answers with one JSON object and exit code 0, also when it stops for a reason.
+
+Command modules
+  More commands live in sibling modules: cleanup (clean), delivery (batch, publish, ci, ...) and
+  scout. A missing module is fine. A broken one costs only its own commands, and doctor names it.
+  A module offers:
+
+    COMMANDS   {name: (add_arguments(parser), handler(settings, args) -> dict)}
+               kaz adds --settings itself. The returned dict is printed as the one JSON answer.
+    HELP       {name: one line}, optional
+    check_settings(settings)                optional; raises Hold when its own settings are wrong
+    status(record, since=None) -> dict      optional; merged into the answers of status, and of
+               report, which gives the stored time its period starts with ("" = the beginning)
+    keep_folder(settings, record, name)     optional; about a folder under <home>/work that belongs
+               to no run: None = not this module's, "" = clean may delete it, a text = why it stays
+
+  A module with a worker of its own (roles scout and audit) keeps its runs as events whose `run`
+  is empty and whose data has {ROLE: run id, "state": {"stage", "worker", ...}}; the latest one
+  counts and stage "out" means the worker is out. `kaz sent --role ROLE` then adds ref and sent_at to
+  state["worker"], and status and overdue show it.
+
+  It writes `import kaz` and uses, besides the standard library:
+
+    Hold(reason, next="", who="owner"), require(ok, reason, ...)   stop with an explained answer
+    open_record(settings)        `with` block giving the record: .events() .runs() .write([event...])
+    rec.event(kind, actor, summary, task=, rev=, run=, data=)      kinds are listed in record.py
+    task_list.load(settings["tasks"]), activity(record, tasks)     the task list, and what runs do
+    Repo(settings["project"]), target_tip(settings, repo)          trusted Git; the commit to start from
+    work_folder(settings, name), private_copy(project, folder, commit)     a clone with no way back
+    open_desk(folder, brief, fresh=True)          writes .kaz/brief.md, removes an earlier result
+    read_result(folder, problem_with) -> (value, problem)          reads .kaz/result.json safely
+    result_section(folder, shape, correction)     how a brief asks for that file
+    run_command(argv, folder, timeout, settings), expand(argv)     the owner's own commands
+    lock(settings, name), owner_mode(record), short(text), remove_tree(folder)
+
+  `import kaz` is always the running program itself, so a Hold raised in a module is the Hold
+  caught here.
 """
 from __future__ import annotations
 
 import argparse
-import csv
+import contextlib
 import fnmatch
 import hashlib
-import io
+import importlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
-import time
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TASK_FIELDS = "id title kind order rev state areas criteria depends risk value impact effort".split()
+sys.path.insert(0, str(HERE))  # `python -I` leaves the script's own folder out
+sys.modules.setdefault("kaz", sys.modules[__name__])  # one copy, also when this file is the program
+
+import minimum  # noqa: E402
+
+if minimum.problem():  # before anything that an older Python could not even load
+    print(json.dumps({"stage": "hold", "outcome": minimum.problem(), "who_next": "owner",
+                      "next": "Install it, then run the same command again."}))
+    sys.exit(0)
+
+import record as rec  # noqa: E402
+import tasks as task_list  # noqa: E402
+
+MODULES = ("cleanup", "delivery", "scout")
 SECRET_NAMES = r"(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL)"
 DEFAULTS = {
     "target": "main",
@@ -46,18 +117,38 @@ DEFAULTS = {
     "env_drop": SECRET_NAMES,
     "diff_in_brief": 60000,
 }
+DESK = ".kaz"  # the folder in a working copy where instructions and results are exchanged
+BRIEF, RESULT = "brief.md", "result.json"
+RESULT_LIMIT = 200_000  # bytes
+NOTES_IN_BRIEF = 12_000  # characters
+WORKING = ("build", "check")  # stages of a run; the others are "parked" and:
+MODULE_ROLES = ("scout", "audit")  # optional workers whose runs a command module keeps, as events
+FINISHED = ("verified", "dropped", "superseded")
+AFTER = {"build": "gate", "check": "verdict"}  # the command that reads each worker's result
+LOCKS = ".locks"
+MODES = {"run_until_blocked": "Keep starting tasks without asking, until nothing can start.",
+         "single": "Ask the owner before each new task."}
+# How providers word it. The owner's Orchestrator can also say so with --provider-limit.
+PROVIDER_LIMIT = re.compile(r"quota|(rate|usage|session|hour|hourly|daily|weekly|plan|request)[ -]limit|"
+                            r"too many requests|\b429\b|out of credits?|insufficient credits?", re.I)
+AGENT_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")  # agents load these on their own, by folder
 
 
 class Hold(Exception):
-    """A stop the owner should see. The message is shown as the reason."""
+    """The command stops. The message is the reason, `next` what to do about it, `who` by whom."""
+
+    def __init__(self, reason, next="", who="owner"):
+        super().__init__(reason)
+        self.next = next or "Nothing was decided. Fix the cause, then run the same command again."
+        self.who = who
 
 
-def require(ok, reason):
+def require(ok, reason, next="", who="owner"):
     if not ok:
-        raise Hold(reason)
+        raise Hold(reason, next, who)
 
 
-# ---------------------------------------------------------------- settings and tasks
+# ---------------------------------------------------------------- settings
 
 def load_settings(path):
     path = Path(path)
@@ -66,24 +157,31 @@ def load_settings(path):
     except (OSError, ValueError) as exc:
         raise Hold(f"Settings file cannot be read: {exc}") from None
     require(isinstance(raw, dict), "Settings must be a JSON object")
-    s = {**DEFAULTS, **raw}
+    s = {**DEFAULTS, **raw, "file": str(path.resolve())}
     s["limits"] = {**DEFAULTS["limits"], **raw.get("limits", {})}
-    for key in ("project", "tasks", "work_dir"):
+    s["home"] = raw.get("home") or raw.get("work_dir")  # work_dir: the name used by earlier settings files
+    if isinstance(s["home"], str) and s["home"]:
+        s.setdefault("tasks", str(Path(s["home"]) / "tasks.csv"))
+    for key in ("project", "home", "tasks"):
         require(isinstance(s.get(key), str) and s[key], f"Settings need \"{key}\"")
         s[key] = str(Path(s[key]).expanduser().resolve())
     require(Path(s["project"]).is_dir(), "Project folder does not exist")
+    require(not Path(s["home"]).is_relative_to(s["project"]),
+            "\"home\" must be outside the project folder, so the project itself is never touched")
     roles = s.get("roles")
     require(isinstance(roles, dict) and {"build", "check"} <= set(roles), "Settings need roles.build and roles.check")
-    for name in ("build", "check"):
+    # scout and audit are optional; one without a provider counts as not wanted.
+    for name in ("build", "check", *(n for n in MODULE_ROLES if (roles.get(n) or {}).get("instanceId"))):
         role = roles[name]
         require(isinstance(role, dict) and role.get("instanceId") and role.get("model"),
                 f"roles.{name} needs instanceId and model")
-        role.setdefault("runtimeMode", "auto")
-        role.setdefault("timeout", "45 minutes" if name == "build" else "20 minutes")
-    require(roles["build"]["instanceId"] != roles["check"]["instanceId"],
+        role["runtimeMode"] = role.get("runtimeMode") or "full-access"  # nobody is there to approve prompts
+        role.setdefault("timeout", "45 minutes" if name in ("build", "scout") else "20 minutes")
+        require(seconds(role["timeout"]), f"roles.{name}.timeout must look like \"45 minutes\"")
+    require(not provider_names(roles["build"]) & provider_names(roles["check"]),
             "BUILD and CHECK must use different providers")
-    for check in s["checks"]:
-        require(isinstance(check, dict) and check.get("name") and isinstance(check.get("argv"), list) and check["argv"],
+    for item in s["checks"]:
+        require(isinstance(item, dict) and item.get("name") and isinstance(item.get("argv"), list) and item["argv"],
                 "Each check needs a name and an argv list")
     if s["regression"]:
         require(isinstance(s["regression"].get("argv"), list) and "{tests}" in s["regression"]["argv"],
@@ -91,75 +189,34 @@ def load_settings(path):
     return s
 
 
-def load_tasks(path):
-    try:
-        raw = Path(path).read_bytes()
-    except OSError as exc:
-        raise Hold(f"Task list cannot be read: {exc}") from None
-    require(len(raw) <= 2_000_000, "Task list is too large")
-    reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")), strict=True)
-    require(reader.fieldnames == TASK_FIELDS, "Task list columns must be: " + ",".join(TASK_FIELDS))
-    tasks = {}
-    for row in reader:
-        require(None not in row and None not in row.values(), f"Malformed row {reader.line_num}")
-        item = {k: v.strip() for k, v in row.items()}
-        key = item["id"]
-        require(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,39}", key) and key not in tasks, f"Invalid or duplicate task ID {key!r}")
-        require(item["title"], f"{key} needs a title")
-        require(item["kind"] in ("fix", "finish", "new"), f"{key}: kind must be fix, finish or new")
-        require(item["state"] in ("ready", "postponed", "decision", "done", "draft"), f"{key}: unknown state")
-        require(re.fullmatch(r"[1-9][0-9]{0,6}", item["rev"]), f"{key}: rev must be a positive number")
-        tasks[key] = item
-    return tasks
+def provider_names(role):
+    """What identifies a provider: its instance and, if given, the driver, which two instances can share."""
+    return {role["instanceId"]} | ({f"driver:{role['driver']}".casefold()} if role.get("driver") else set())
 
 
-def signature(task):
-    """Identity of a task's scope. Order, value, impact, effort and state may change freely."""
-    scope = {k: v for k, v in task.items() if k not in ("order", "value", "impact", "effort", "state")}
-    return hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
-
-
-def runnable_task(settings, task_id):
-    tasks = load_tasks(settings["tasks"])
-    require(task_id in tasks, f"Task {task_id} is not in the list")
-    task = tasks[task_id]
-    require(task["state"] == "ready", f"{task_id} is {task['state']}, not ready")
-    require(task["criteria"], f"{task_id} needs acceptance criteria before it can run")
-    require(task["areas"].split(), f"{task_id} needs the areas it may change")
-    pending = [d for d in task["depends"].split() if tasks.get(d, {}).get("state") != "done"]
-    require(not pending, f"{task_id} waits for " + " ".join(pending))
-    return task
-
-
-def log(settings, event, **fields):
-    """Append one line for people to read. Never read back to make a decision."""
-    try:
-        folder = Path(settings["work_dir"])
-        folder.mkdir(parents=True, exist_ok=True)
-        row = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": event, **fields}
-        with (folder / "events.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+def seconds(text):
+    """The length of a time such as "45 minutes" or "1 hour 30 minutes". 0 when it is not one."""
+    found = re.findall(r"(\d+)\s*(h|m|s)[a-z]*", str(text).casefold())
+    return sum(int(number) * {"h": 3600, "m": 60, "s": 1}[unit] for number, unit in found)
 
 
 # ---------------------------------------------------------------- git
 
-def run_git(args, *, cwd, index=None, data=None, env_extra=None):
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+def run_git(args, *, cwd, where=(), index=None, data=None, env_extra=None, codes=(0,)):
+    # Nobody is there to answer, so a sign-in window must fail instead of waiting.
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
     if index:
         env["GIT_INDEX_FILE"] = str(index)
     if env_extra:
         env.update(env_extra)
     cmd = ["git", "--no-replace-objects", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
-           "-c", "core.quotePath=false", *args]
+           "-c", "core.quotePath=false", *where, *args]
     try:
         done = subprocess.run(cmd, cwd=cwd, env=env, input=data, capture_output=True, timeout=600)
     except subprocess.TimeoutExpired:
-        raise Hold("Git timed out during " + args[-1 if args[0].startswith("--") else 0]) from None
-    if done.returncode:
-        name = next((a for a in args if not a.startswith("-") and a not in (str(cwd),)), "command")
-        raise Hold(f"Git {name} failed: " + done.stderr.decode("utf-8", "replace").strip()[-300:])
+        raise Hold(f"Git {args[0]} timed out") from None
+    if done.returncode not in codes:
+        raise Hold(f"Git {args[0]} failed: " + done.stderr.decode("utf-8", "replace").strip()[-300:])
     return done.stdout.decode("utf-8", "replace")
 
 
@@ -170,17 +227,30 @@ class Repo:
         self.project = str(project)
         self.gitdir = run_git(["rev-parse", "--absolute-git-dir"], cwd=self.project).strip()
 
-    def git(self, *args, work=None, index=None, data=None, env_extra=None, raw=False):
-        base = ["--git-dir", self.gitdir] + (["--work-tree", str(work)] if work else [])
-        out = run_git([*base, *args], cwd=str(work) if work else self.gitdir, index=index, data=data,
-                      env_extra=env_extra)
+    def git(self, *args, work=None, index=None, data=None, env_extra=None, raw=False, codes=(0,)):
+        where = ["--git-dir", self.gitdir] + (["--work-tree", str(work)] if work else [])
+        out = run_git(args, cwd=str(work) if work else self.gitdir, where=where, index=index, data=data,
+                      env_extra=env_extra, codes=codes)
         return out if raw else out.strip()
 
+    def resolve(self, name):
+        """The commit or tree a name stands for, or an empty text when it does not exist."""
+        try:
+            return self.git("rev-parse", "--verify", "--quiet", name)
+        except Hold:
+            return ""
+
     def snapshot(self, base, folder, index):
-        """Tree of the folder's current content, compared with base, honouring ignore rules."""
+        """Tree of the folder's current content, compared with base, honouring ignore rules.
+
+        The exchange folder always keeps the content it has in base (normally none), so nothing a
+        worker puts there can reach a candidate. It is reset after the add, because excluding it
+        from the add fails in projects that already ignore it.
+        """
         Path(index).unlink(missing_ok=True)
         self.git("read-tree", base, index=index)
         self.git("add", "-A", work=folder, index=index)
+        self.git("reset", "--quiet", base, "--", f":(top,icase){DESK}", work=folder, index=index)
         return self.git("write-tree", index=index)
 
     def export(self, tree, dest, index):
@@ -200,11 +270,53 @@ def commit(repo, tree, base, message):
     return repo.git("commit-tree", tree, "-p", base, "-F", "-", data=message.encode(), env_extra=env)
 
 
+def target_ref(settings):
+    """Where delivery keeps the remote's state of the target branch. The owner's own branches are never moved."""
+    return f"refs/kazt3/target/{settings['target']}"
+
+
+def target_tip(settings, repo):
+    """The commit new work starts from: the owner's target branch, or what was merged since on the remote.
+
+    When the owner's branch has commits of its own, it wins: they are what the owner sees.
+    """
+    own = repo.resolve(f"refs/heads/{settings['target']}^{{commit}}")
+    require(own, f"The project has no branch {settings['target']}")
+    shared = repo.resolve(target_ref(settings))
+    ahead = shared and repo.git("rev-list", "--count", f"{shared}..{own}") == "0"
+    return shared if ahead else own
+
+
+def private_copy(project, folder, commit_id, ref=None, base=None):
+    """A fresh clone at one commit, with no way back to the project it came from.
+
+    With `base`, the files are those of the commit but Git shows them as changes made to the base.
+    """
+    _reset(folder)
+    run_git(["clone", "--quiet", "--local", "--no-checkout", str(project), str(folder)], cwd=str(folder.parent))
+    if ref:
+        run_git(["fetch", "--quiet", "origin", ref], cwd=str(folder))
+    run_git(["checkout", "--quiet", "--detach", commit_id], cwd=str(folder))
+    if base:
+        run_git(["reset", "--quiet", base], cwd=str(folder))
+    run_git(["remote", "remove", "origin"], cwd=str(folder))
+    # Keeps the exchange folder out of the worker's own `git status`. Candidates do not depend on this.
+    info = folder / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    with (info / "exclude").open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write(f"\n/{DESK}/\n")
+
+
+def fits(path, pattern):
+    """Whether a path fits a pattern. Only * and ? are special: a folder may really be called [id]."""
+    return fnmatch.fnmatchcase(path, pattern.replace("[", "[[]"))
+
+
 def matches(path, patterns):
     for pattern in patterns:
         pattern = pattern.replace("\\", "/")
-        if any(ch in pattern for ch in "*?["):
-            if fnmatch.fnmatchcase(path, pattern):
+        if any(ch in pattern for ch in "*?"):
+            if fits(path, pattern):
                 return True
         else:
             plain = pattern.rstrip("/")
@@ -253,348 +365,1442 @@ def expand(argv, tests=()):
     return result
 
 
-# ---------------------------------------------------------------- replies
+# ---------------------------------------------------------------- files exchanged with workers
 
-def parse_reply(text):
-    """Accept one JSON object, alone or in one ```json fence. Anything else is not a reply."""
-    if isinstance(text, dict):
-        return text
-    if not isinstance(text, str):
-        return None
-    body = text.strip()
-    fenced = re.fullmatch(r"```(?:json)?\r?\n([\s\S]*?)\r?\n```", body)
-    if fenced:
-        body = fenced.group(1)
+def _is_link(path):
+    return path.is_symlink() or path.is_junction()
+
+
+def write_file(path, text):
+    """Replace a file in one move, so a reader never sees half of it."""
+    temporary = path.with_name(path.name + ".new")
+    temporary.write_text(text, encoding="utf-8", newline="\n")
+    os.replace(temporary, path)
+
+
+def open_desk(folder, brief, *, fresh):
+    """Put the instructions in a working copy. `fresh` starts a new handoff and removes the old result.
+
+    A worker may have replaced the folder by a link; it is removed, never written through.
+    """
+    desk = Path(folder) / DESK
+    if desk.is_junction():
+        desk.rmdir()
+    elif desk.is_symlink() or desk.is_file():
+        desk.unlink()
+    elif desk.is_dir() and fresh:
+        remove_tree(desk)
+    desk.mkdir(exist_ok=True)
+    write_file(desk / BRIEF, brief)
+
+
+def read_result(folder, problem_with):
+    """A worker's result as (value, problem). Both are None when there is no result file.
+
+    The file is untrusted: only a small, plain, well-formed file of the exact expected shape is
+    accepted. `problem_with` checks the shape and returns the first problem found, or None.
+    """
+    path = Path(folder) / DESK / RESULT
+    if _is_link(path.parent) or _is_link(path):
+        return None, "it must be a plain file, not a link"
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(RESULT_LIMIT + 1)
+    except (FileNotFoundError, NotADirectoryError):
+        return None, None
+    except OSError as exc:
+        return None, f"it could not be read ({exc.strerror})"
+    if len(raw) > RESULT_LIMIT:
+        return None, f"it is larger than {RESULT_LIMIT // 1000} KB"
 
     def unique(pairs):
         if len(dict(pairs)) != len(pairs):
-            raise ValueError("duplicate key")
+            raise ValueError("a field appears twice")
         return dict(pairs)
 
     try:
-        value = json.loads(body, object_pairs_hook=unique)
-    except (ValueError, RecursionError):
-        return None
-    return value if isinstance(value, dict) else None
+        value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
+        json.dumps(value, ensure_ascii=False).encode("utf-8")  # refuses broken characters that JSON lets through
+    except UnicodeError:
+        return None, "it is not valid UTF-8 text"
+    except (ValueError, RecursionError) as exc:
+        return None, f"it is not valid JSON ({exc})"
+    if not isinstance(value, dict):
+        return None, "it must be one JSON object"
+    problem = problem_with(value)
+    return (None, problem) if problem else (value, None)
 
 
-# ---------------------------------------------------------------- briefs
+def _is_text_list(value, count, size):
+    return isinstance(value, list) and len(value) <= count and all(
+        isinstance(item, str) and item.strip() and len(item) <= size for item in value)
 
-def task_view(task):
-    return {k: task[k] for k in ("id", "title", "kind", "criteria", "areas")}
+
+def build_result_problem(value):
+    if set(value) != {"summary", "regression_tests", "blocked"}:
+        return "it must have exactly the fields summary, regression_tests and blocked"
+    if not isinstance(value["summary"], str) or not isinstance(value["blocked"], str):
+        return "summary and blocked must be texts"
+    if not _is_text_list(value["regression_tests"], 200, 500):
+        return "regression_tests must be a list of file paths"
+    return None
 
 
-def build_brief(settings, ctx):
-    task = ctx["task"]
-    parts = [
-        "You are BUILD in an automated pipeline. The current folder is a private working copy of the project. "
-        "Work only inside it.",
-        "Rules:\n"
-        "- Read the project's own contributor instructions and follow its conventions.\n"
-        "- Change only what the task needs, inside the allowed areas. Test files may be added or changed.\n"
-        "- Do not commit, push, create branches or change Git settings. The host creates the commit.\n"
-        "- Do not weaken, skip or delete existing tests.\n"
-        + ("- This is a fix: add a regression test that fails before your change and passes after it.\n"
-           if task["kind"] in settings["require_regression_for"] and settings["regression"] else "")
-        + "- Run the relevant tests yourself before you finish.",
-        "Task, in the owner's words (JSON):\n" + json.dumps(task_view(task), ensure_ascii=False, indent=1),
-        "Allowed areas: " + ", ".join(task["areas"].split()),
-    ]
-    if settings["build_notes"]:
-        parts.append("How to work in this project:\n" + settings["build_notes"])
-    if ctx.get("feedback"):
-        parts.append("Earlier work is in this folder. Points to resolve:\n"
-                     + "\n".join("- " + f for f in ctx["feedback"]))
-    parts.append("Submit your result with the t3_submit_output tool only when all work is complete and every test "
-                 "you started has finished. Do not submit while something is still running.\n"
-                 "- summary: what you changed and why\n"
-                 "- regression_tests: relative paths of the test files you added or changed\n"
-                 "- blocked: empty text")
-    parts.append("If the task is already done, cannot be done within these rules, or needs a decision from the "
-                 "owner, change nothing and submit with blocked set to the reason and what you recommend.")
+def check_result_problem(value, candidate):
+    """Also binds the verdict to the exact commit under review."""
+    if set(value) != {"commit", "verdict", "findings"}:
+        return "it must have exactly the fields commit, verdict and findings"
+    if value["commit"] != candidate:
+        return f"it is about a different commit; the one to review is {candidate}"
+    if value["verdict"] not in ("PASS", "FIX", "HOLD"):
+        return "verdict must be PASS, FIX or HOLD"
+    if not _is_text_list(value["findings"], 50, 4000):
+        return "findings must be a list of at most 50 texts, each at most 4000 characters"
+    if (value["verdict"] == "PASS") != (not value["findings"]):
+        return "PASS must have no findings; FIX and HOLD need at least one"
+    return None
+
+
+# ---------------------------------------------------------------- instructions for workers
+
+def task_view(state):
+    task = state["task"]
+    return json.dumps({k: task[k] for k in ("id", "title", "kind", "criteria")}, ensure_ascii=False, indent=1)
+
+
+def bullets(lines):
+    return "\n".join("- " + line for line in lines)
+
+
+def place_section(repo, folder, commit_id):
+    """Workers start somewhere else, so nothing about the folder is implied or loaded for them."""
+    present = repo.git("ls-tree", "--name-only", commit_id).splitlines()
+    guides = [name for name in (*AGENT_FILES, "CONTRIBUTING.md") if name in present]
+    text = f"Your working copy is {folder}\nChange into it first. Work only there, with every command and every file."
+    if guides:
+        text += f"\nThen read the project's own instructions in it, they were not loaded for you: {', '.join(guides)}"
+    return text
+
+
+def result_section(folder, shape, correction):
+    parts = []
+    if correction:
+        parts.append(f"Your last {DESK}/{RESULT} could not be used: {correction}. Write it again.")
+    parts.append("When everything is complete and every test you started has finished, write your result to "
+                 f"{folder / DESK / RESULT} as the last thing you do. It is a UTF-8 file with one JSON object "
+                 f"and exactly these fields:\n{shape}")
     return "\n\n".join(parts)
 
 
-def check_brief(settings, ctx, diff, evidence, changed):
+def read_notes(settings):
+    """The project notes. When they grow too long for a brief, the newest are kept."""
+    try:
+        text = (Path(settings["home"]) / "notes.md").read_text(encoding="utf-8-sig", errors="replace").strip()
+    except OSError:
+        return ""
+    return text if len(text) <= NOTES_IN_BRIEF else "[older notes left out]\n" + text[-NOTES_IN_BRIEF:]
+
+
+def build_brief(settings, repo, state, folder, correction=""):
+    needs_test = state["task"]["kind"] in settings["require_regression_for"] and settings["regression"]
+    rules = [
+        "Follow the project's conventions.",
+        "Change only what the task needs, inside the allowed areas. Test files may be added or changed.",
+        "Do not commit, push, create branches or change Git settings. The host creates the commit.",
+        "Do not weaken, skip or delete existing tests.",
+        *(["This is a fix: add a regression test that fails before your change and passes after it."]
+          if needs_test else []),
+        "Run the relevant tests yourself before you finish.",
+        "Do not hand the work to other agents.",
+        f"The {DESK} folder holds only these instructions and your result. Nothing in it becomes part of the change.",
+    ]
+    findings = [text for _, text in open_findings(state)]
+    notes = read_notes(settings)
+    sections = [
+        "You are BUILD in an automated pipeline.",
+        place_section(repo, folder, state["base"]),
+        "If the working copy already contains earlier work on this task, continue from that.",
+        "Rules:\n" + bullets(rules),
+        "Task, in the owner's words (JSON):\n" + task_view(state),
+        "Allowed areas: " + ", ".join(allowed_areas(state)),
+        "Decisions by the owner:\n" + bullets(state["decisions"]) if state["decisions"] else "",
+        "How to work in this project:\n" + settings["build_notes"] if settings["build_notes"] else "",
+        "Notes learned from earlier tasks in this project:\n" + notes if notes else "",
+        "Points to resolve in the earlier work:\n" + bullets(findings) if findings else "",
+        result_section(folder, '{"summary": "what you changed and why",\n'
+                               ' "regression_tests": ["relative paths of the test files you added or changed"],\n'
+                               ' "blocked": ""}', correction),
+        "If the task is already done, cannot be done within these rules, or needs a decision from the owner, "
+        "change nothing and set blocked to the reason and what you recommend.",
+    ]
+    return "\n\n".join(filter(None, sections)) + "\n"
+
+
+def check_brief(settings, repo, state, folder, correction=""):
+    """Holds what the host knows for certain. BUILD's own account is left out on purpose."""
+    diff = repo.git("diff", "--no-ext-diff", "--no-textconv", state["base"], state["candidate"], raw=True)
     limit = settings["diff_in_brief"]
-    shown = diff if len(diff) <= limit else diff[:limit] + "\n[diff cut here; read the files in this folder]"
-    return "\n\n".join([
-        "You are CHECK, an independent reviewer in an automated pipeline. The current folder is a private copy "
-        f"of the project at candidate commit {ctx['candidate']}. You may read and run anything here. "
-        "Whatever you change is discarded; do not try to fix the code.",
+    shown = diff if len(diff) <= limit else diff[:limit] + "\n[diff cut here; read the files in the working copy]"
+    sections = [
+        "You are CHECK, an independent reviewer in an automated pipeline.",
+        place_section(repo, folder, state["candidate"]),
+        f"It is a private copy of the project at candidate commit {state['candidate']}. You may read and run anything "
+        "in it. Whatever you change is discarded; do not try to fix the code. Do not hand the review to other agents.",
         "Decide whether the candidate meets the acceptance criteria, is correct, stays within the task, and "
         "introduces no regression. Judge the code and the evidence yourself. Passing tests alone are not proof.",
-        "Task, in the owner's words (JSON):\n" + json.dumps(task_view(ctx["task"]), ensure_ascii=False, indent=1),
-        "Changed files:\n" + "\n".join(changed),
-        "What the host verified:\n" + "\n".join("- " + line for line in evidence),
+        "Task, in the owner's words (JSON):\n" + task_view(state),
+        "Allowed areas: " + ", ".join(allowed_areas(state)),
+        "Decisions by the owner, not open for review:\n" + bullets(state["decisions"]) if state["decisions"] else "",
+        "Changed files:\n" + "\n".join(state["changed"]),
+        "What the host verified:\n" + bullets(state["evidence"]),
         "Diff from the base:\n" + shown,
-        "Submit your result with the t3_submit_output tool:\n"
-        "- commit: " + ctx["candidate"] + "\n- verdict: PASS or FIX or HOLD\n- findings: list of texts\n"
+        result_section(folder, f'{{"commit": "{state["candidate"]}",\n "verdict": "PASS or FIX or HOLD",\n'
+                               ' "findings": ["one text per finding"]}', correction),
         "PASS has no findings. FIX lists concrete problems the builder can repair. "
         "HOLD lists what needs the owner's decision.",
-    ])
+    ]
+    return "\n\n".join(filter(None, sections)) + "\n"
 
 
-def t3_project(settings, action, folder, title=None):
-    """T3 starts an agent only in a folder it knows as a project. Skipped when no T3 command is set."""
-    cli = settings.get("t3_cli")
-    if not cli:
-        return
-    argv = [*cli["argv"], "project", action, str(folder)] + (["--title", title] if title else [])
-    done = subprocess.run(argv, env={**os.environ, **cli.get("env", {})}, capture_output=True, timeout=60,
-                          creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-    text = (done.stdout + done.stderr).decode("utf-8", "replace")
-    if action == "add":
-        require(done.returncode == 0 or "already" in text.lower(), "T3 could not add the working copy as a project: "
-                + text.strip()[-300:])
+def worker_message(state, role, folder):
+    """What the Orchestrator sends, word for word."""
+    return (f"You are {role.upper()} for {state['task']['id']}. Change into {folder}, read {DESK}/{BRIEF} there and "
+            f"follow it exactly. Write your result to {DESK}/{RESULT} in that folder. Do not delegate, commit or push. "
+            "Do not ask questions. Reply with one line only: Result written.")
 
 
-def agent(settings, ctx, role, folder, brief):
-    require(ctx["starts"] < settings["limits"]["starts"],
-            f"Worker start limit of {settings['limits']['starts']} reached for this task")
-    ctx["starts"] += 1
-    t3_project(settings, "add", folder, f"KazT3 {ctx['task']['id']} {role}")
-    spec = settings["roles"][role]
-    model = {"instanceId": spec["instanceId"], "model": spec["model"]}
-    if spec.get("options"):
-        model["options"] = spec["options"]
-    task = ctx["task"]
-    return {"role": role, "title": f"{task['id']} {role.upper()} | {task['title']}"[:120], "project": str(folder),
-            "model": model, "runtimeMode": spec["runtimeMode"], "timeout": spec["timeout"], "brief": brief}
+# ---------------------------------------------------------------- one run
+
+def new_state(settings, task, run_id, base, *, reuse=None, restore=None, forced=""):
+    """Everything that must survive between two commands. Plain JSON, kept by the record."""
+    return {
+        "run": run_id, "task": task, "signature": task_list.signature(task), "base": base,
+        "folder": str(Path(settings["home"]) / "work" / f"{task['id']}-r{task['rev']}-{run_id}"),
+        "fingerprints": fingerprints(settings),  # to notice later changes to the tool itself
+        "forced": forced,       # the list state it had when the owner started it against the list's advice
+        "stage": "build", "outcome": "",
+        "todo": "",             # file work still owed for this state: "handoff", "brief" or nothing
+        "worker": None,         # the current handoff: who, where, with which instructions
+        "copied": False,        # BUILD's working copy exists
+        "reuse": reuse,         # working copy of an earlier run to start from
+        "restore": restore,     # or a saved commit {commit, ref} whose files to start from
+        "cancel": None,         # a worker that a decision made pointless, until the run moves on
+        "repairs": 0, "starts": 0, "unanswered": 0,  # counted since the start or the owner's last decision
+        "reviews": 0,           # review copies made; numbers their folders
+        "builders": [],         # providers that worked on the code, so none of them reviews it
+        "seen": [],             # trees already rejected
+        "findings": [], "findings_from": "", "accepted": [],  # open points, their source, numbers the owner accepted
+        "outside": [],          # changed paths outside the allowed areas at the last gate
+        "extra_areas": [], "decisions": [],
+        "last_result": None,    # BUILD's last usable result, for checking the same work again
+        "recheck": False,       # the next gate checks BUILD's existing work, no worker needed
+        "hold": None,           # while parked: where a decision resumes, and whether unfinished changes exist
+        "candidate": "", "ref": "", "evidence": [], "changed": [],
+    }
 
 
-# ---------------------------------------------------------------- commands
-
-def still_current(settings, ctx):
-    task = runnable_task(settings, ctx["task"]["id"])
-    require(signature(task) == ctx["signature"], f"{task['id']} changed while it was running. Review it and raise rev.")
+def allowed_areas(state):
+    return state["task"]["areas"].split() + state["extra_areas"]
 
 
-def repair(settings, ctx, findings):
-    task = ctx["task"]
-    if ctx["repairs"] >= settings["limits"]["repairs"]:
-        raise Hold(f"{task['id']}: repairs exhausted. Still open: " + " | ".join(findings)[:600])
-    ctx["repairs"] += 1
-    ctx["feedback"] = findings
-    log(settings, "repair", task=task["id"], rev=task["rev"], run=ctx["run"], repair=ctx["repairs"], findings=findings)
-    build = Path(ctx["workdir"]) / "build"
-    return {"ctx": ctx, "agent": agent(settings, ctx, "build", build, build_brief(settings, ctx))}
+def open_findings(state):
+    """Numbered from 1. Numbers stay the same when the owner accepts one."""
+    return [(n, text) for n, text in enumerate(state["findings"], 1) if n not in state["accepted"]]
 
 
-def prepare(settings, data):
-    run = data.get("run")
-    require(isinstance(run, str) and re.fullmatch(r"[A-Za-z0-9_-]{6,80}", run), "Missing run id")
-    task = runnable_task(settings, str(data.get("task", "")))
-    repo = Repo(settings["project"])
-    base = repo.git("rev-parse", "--verify", "refs/heads/" + settings["target"] + "^{commit}")
-    workdir = Path(settings["work_dir"]) / f"{task['id']}-r{task['rev']}-{run[:12]}"
-    build, marker = workdir / "build", workdir / "prepared.json"
-    reuse, feedback = data.get("reuse"), []
-    if marker.exists():
-        base = json.loads(marker.read_text(encoding="utf-8"))["base"]
-    elif reuse:
-        require(isinstance(reuse, str) and re.fullmatch(r"[A-Za-z0-9_-]{6,80}", reuse), "Invalid run to reuse")
-        old = Path(settings["work_dir"]) / f"{task['id']}-r{task['rev']}-{reuse[:12]}"
-        require((old / "prepared.json").exists() and (old / "build").is_dir(), "No earlier work to reuse for that run")
-        base = json.loads((old / "prepared.json").read_text(encoding="utf-8"))["base"]
-        if build.exists():
-            shutil.rmtree(build, onerror=_force_remove)
-        workdir.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(old / "build", build, symlinks=True)
-        marker.write_text(json.dumps({"base": base, "reused": reuse}), encoding="utf-8")
+def fingerprints(settings):
+    """Workers are not locked in, so one could edit the tool. This makes it visible, it does not prevent it."""
+    def digest(*paths):
+        return hashlib.sha256(b"".join(Path(p).read_bytes() for p in paths)).hexdigest()
+    return {"the settings file": digest(settings["file"]),
+            "the helper": digest(*(HERE / f"{name}.py" for name in ("kaz", "record", "tasks", *MODULES)
+                                   if (HERE / f"{name}.py").is_file()))}
+
+
+def tool_changes(settings, state):
+    """A warning when the settings or the helper are not what they were when the run started."""
+    current = fingerprints(settings)
+    changed = [name for name, value in state["fingerprints"].items() if current[name] != value]
+    return f"{' and '.join(changed)} changed since run {state['run']} started." if changed else ""
+
+
+class Run:
+    """A run's state, and the moves between its stages.
+
+    A move changes the state and collects events; commit() saves both in one transaction and
+    then does the file work the new state asks for. If the process dies between the two, the
+    next command on the run finishes the file work first.
+    """
+
+    def __init__(self, settings, record, state):
+        self.settings, self.record, self.state, self.events = settings, record, state, []
+        self.folder = Path(state["folder"])
+        self.repo = Repo(settings["project"])
+
+    @property
+    def task(self):
+        return self.state["task"]
+
+    def tell(self, kind, actor, summary, **data):
+        self.events.append(rec.event(kind, actor, summary, task=self.task["id"], rev=self.task["rev"],
+                                     run=self.state["run"], data=data))
+
+    def commit(self):
+        self._save()
+        self.finish_file_work()
+
+    def _save(self):
+        self.record.write(self.events, self.state)
+        self.events = []
+        if self.folder.is_dir():  # a readable copy beside the work; the record is what counts
+            write_file(self.folder / "run.json", json.dumps(self.state, ensure_ascii=False, indent=1))
+
+    def finish_file_work(self):
+        state = self.state
+        if not state["todo"]:
+            return
+        worker = state["worker"]
+        folder = Path(worker["folder"])
+        fresh = state["todo"] == "handoff"
+        if fresh and worker["role"] == "check":
+            private_copy(self.settings["project"], folder, state["candidate"], state["ref"])
+        elif fresh and not state["copied"]:
+            restore = state.get("restore")  # runs started by an earlier version do not have it
+            if restore:
+                private_copy(self.settings["project"], folder, restore["commit"], restore["ref"], base=state["base"])
+            elif state["reuse"]:
+                _reset(folder)
+                shutil.copytree(state["reuse"], folder, symlinks=True, dirs_exist_ok=True)
+            else:
+                private_copy(self.settings["project"], folder, state["base"])
+            state["copied"] = True
+        open_desk(folder, worker["brief"], fresh=fresh)
+        state["todo"] = ""
+        self._save()
+
+    # ------------------------------------------------------------ rules that hold at every step
+
+    def require_current(self):
+        """The task is still what BUILD was asked to do, and the owner still wants it."""
+        key = self.task["id"]
+        task = task_list.load(self.settings["tasks"]).get(key)
+        require(task, f"{key} was removed from the list while it was running.")
+        require(task_list.signature(task) == self.state["signature"],
+                f"{key} changed in the list while it was running. Undo the change, or raise rev and prepare it again.")
+        held = held_by_list(self.state, task)
+        require(not held, held)
+
+    def require_independent_reviewer(self):
+        role = self.settings["roles"]["check"]
+        require(not provider_names(role) & set(self.state["builders"]),
+                f"{role['instanceId']} worked on this code, so it cannot review it. Choose another provider for CHECK.")
+
+    def require_candidate_in_place(self):
+        require(self.repo.resolve(self.state["ref"]) == self.state["candidate"],
+                f"The candidate reference {self.state['ref']} was moved or removed by something else")
+
+    # ------------------------------------------------------------ moves
+
+    def hand_off(self, role, outcome, correction=""):
+        state, limit = self.state, self.settings["limits"]["starts"]
+        if state["starts"] >= limit:
+            return self.park(f"The limit of {limit} worker starts for one task was reached.", resume=role)
+        state["starts"] += 1
+        spec = self.settings["roles"][role]
+        if role == "check":
+            state["reviews"] += 1
+            folder, write_brief = self.folder / f"review-{state['reviews']}", check_brief
+        else:
+            folder, write_brief = self.folder / "build", build_brief
+            state["builders"] = sorted({*state["builders"], *provider_names(spec)})
+        worker = {"role": role, "providerInstanceId": spec["instanceId"], "model": spec["model"],
+                  "options": spec.get("options", []), "runtimeMode": spec["runtimeMode"], "timeout": spec["timeout"],
+                  "folder": str(folder), "worker_message": worker_message(state, role, folder), "ref": "",
+                  "brief": write_brief(self.settings, self.repo, state, folder, correction)}
+        state.update(stage=role, outcome=outcome, worker=worker, todo="handoff", unanswered=0, recheck=False, hold=None)
+        self.tell("sent", "helper", f"Instructions for {role.upper()} on {spec['instanceId']} / {spec['model']}", **worker)
+
+    def ask_again(self, role, problem):
+        """The result file is unusable. The work itself was not judged, so this is not a repair."""
+        self.tell("received", role, f"Unusable result file: {problem}")
+        self.hand_off(role, f"{role.upper()}'s result file could not be used: {problem}.", correction=problem)
+
+    def no_result(self):
+        """Nothing new since the last answer: a repeated command, or a worker that left no result."""
+        state, role = self.state, self.state["stage"]
+        state["unanswered"] += 1
+        self.tell("received", role, f"No result file from {role.upper()} yet")
+        if state["unanswered"] >= self.settings["limits"]["starts"]:
+            self.park(f"{role.upper()} left no result file, asked {state['unanswered']} times.", resume=role)
+        self.commit()
+        note = (f"{role.upper()} has not written {DESK}/{RESULT}. If it is still working, wait. If it has ended, "
+                "start it again with the same message.")
+        return card(state) | ({"note": note} if state["stage"] == role else {})
+
+    def set_findings(self, findings, source):
+        self.state.update(findings=findings, findings_from=source, accepted=[])
+
+    def repair(self, findings, source):
+        state, limit = self.state, self.settings["limits"]["repairs"]
+        self.set_findings(findings, source)
+        if state["repairs"] >= limit:
+            return self.park(f"All {limit} repairs were used and points are still open.", resume="build")
+        state["repairs"] += 1
+        self.tell("repair", "helper", f"Repair {state['repairs']} of {limit}", findings=findings, source=source)
+        who = {"gate": "The gate", "review": "The reviewer"}.get(source, "Delivery")
+        self.hand_off("build", f"{who} found {len(findings)} point(s). Back to BUILD, repair {state['repairs']} of {limit}.")
+
+    def park(self, reason, *, resume, work=True, provider=""):
+        """Wait for the owner. `resume` is where a decision continues: build, check or gate.
+        `provider` is named when it is the one that cannot work now."""
+        self.state.update(stage="parked", outcome=reason, worker=None, todo="", recheck=False,
+                          hold={"resume": resume, "work": work, "provider": provider})
+        self.tell("parked", "helper", reason, findings=self.state["findings"], resume=resume)
+
+    def check_same_work_again(self, outcome):
+        self.state.update(stage="build", outcome=outcome, worker=None, todo="", recheck=True, seen=[], hold=None)
+
+    def finish(self, stage, outcome):
+        self.state.update(stage=stage, outcome=outcome, worker=None, todo="", recheck=False, hold=None)
+
+    def verify(self, outcome):
+        state = self.state
+        self.finish("verified", outcome)
+        self.tell("verified", "helper", outcome, candidate=state["candidate"], ref=state["ref"], base=state["base"],
+                  evidence=state["evidence"])
+
+
+# ---------------------------------------------------------------- answers
+
+def short(text, limit=300):
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def card(state, mode="running"):
+    """The short answer about a run. Built from saved state only, so asking again answers the same."""
+    task, stage = state["task"], state["stage"]
+    answer = {"task": task["id"], "title": task["title"], "rev": task["rev"], "run": state["run"], "stage": stage,
+              "outcome": short(state["outcome"], 700)}
+    findings = [f"{n}. {short(text)}" for n, text in open_findings(state)]
+    if findings and stage in ("build", "parked"):
+        answer["findings"] = findings[:12] + ([f"and {len(findings) - 12} more in history"] if len(findings) > 12 else [])
+    if stage == "verified":
+        answer |= {"candidate": state["candidate"], "ref": state["ref"]}
+    if stage == "parked" and state["hold"].get("provider"):
+        answer["provider_limit"] = state["hold"]["provider"]
+    answer |= next_step(state, mode, bool(findings))
+    cancel = state.get("cancel")
+    if cancel:
+        named = f" ({cancel['worker_ref']})" if cancel["worker_ref"] else ", if one was started"
+        answer |= {"cancel_worker": cancel, "worker_ref": cancel["worker_ref"],
+                   "next": f"Cancel this worker first: the {cancel['role'].upper()} worker of this run{named}. "
+                           "It must have ended before the next step. Then: " + answer["next"]}
+    return answer
+
+
+def next_step(state, mode, has_findings):
+    stage, run_id, worker = state["stage"], state["run"], state["worker"]
+    if stage == "verified":
+        return {"who_next": "orchestrator", "next": "Continue with the next task. When enough tasks are verified, or "
+                                                    "nothing else can start, publish them together. Run: kaz batch"}
+    if stage in FINISHED:
+        return {"who_next": "orchestrator", "next": "Nothing more happens in this run. Continue with the next task."}
+    if stage == "parked":
+        provider = state["hold"].get("provider")
+        if provider:
+            return {"who_next": "owner", "next": f"Work that uses other providers continues. When {provider} can work "
+                                                 "again, or the owner chose another provider in the settings, run: "
+                                                 f"kaz decide --run {run_id} --continue --reason TEXT"}
+        choices = ["--continue (try again with the owner's answer)", '--criteria "NEW TEXT"', "--allow-area PATH", "--drop"]
+        if state["findings_from"] == "review" and has_findings:
+            choices.insert(1, "--accept-finding N (it is fine as it is)")
+        return {"who_next": "owner", "next": f"The owner decides, then run: kaz decide --run {run_id} --reason TEXT "
+                                             f"with one of {', '.join(choices)}. Other tasks continue."}
+    if mode == "stopped":
+        return {"who_next": "owner", "stopped_by_owner": True, "worker_ref": worker["ref"] if worker else "",
+                "next": "Stopped by the owner. Cancel its worker if one is still running. "
+                        "Nothing moves until the owner says so and you run: kaz continue"}
+    if state["todo"]:
+        return {"who_next": "orchestrator",
+                "next": f"The last command was interrupted. Run it again, or: kaz gate --run {run_id}"}
+    if state["recheck"]:
+        return {"who_next": "orchestrator",
+                "next": f"Run: kaz gate --run {run_id}. It checks the work that is already there; start no worker."}
+    return {"who_next": stage,
+            "next": f"Send worker_message to {stage.upper()}. When it has ended, run: kaz {AFTER[stage]} --run {run_id}",
+            "worker": {k: v for k, v in worker.items() if k not in ("brief", "sent_at")}}
+
+
+def brief_list(cards):
+    """One line per run, for answers about many."""
+    keys = ("task", "title", "rev", "run", "stage", "outcome", "who_next", "stopped_by_owner", "provider_limit")
+    return [{k: c[k] for k in keys if k in c} | {"worker_ref": c.get("worker_ref") or c.get("worker", {}).get("ref", "")}
+            for c in cards]
+
+
+# ---------------------------------------------------------------- pause and stop
+
+def owner_mode(record):
+    """running, paused or stopped. The owner's last word in the record decides, so it outlives any session."""
+    events = record.events(kinds=("paused", "continued"))
+    if not events or events[-1]["kind"] == "continued":
+        return "running"
+    return "stopped" if events[-1]["data"]["stop"] else "paused"
+
+
+def working_runs(record, mode):
+    return brief_list(card(r, mode) for r in record.runs() if r["stage"] in WORKING)
+
+
+def run_mode(record):
+    """Whether the owner wants new tasks started without being asked each time."""
+    events = record.events(kinds=("mode",))
+    return events[-1]["data"]["mode"] if events else "single"
+
+
+def set_mode(record, wanted):
+    if wanted and wanted != run_mode(record):
+        record.write([rec.event("mode", "owner", MODES[wanted], data={"mode": wanted})])
+    mode = run_mode(record)
+    return {"run_mode": mode, "outcome": MODES[mode], "who_next": "orchestrator", "next": "Run: kaz next"}
+
+
+def pause(record, stop=False):
+    mode = owner_mode(record)
+    if mode == "running" or (stop and mode == "paused"):
+        mode = "stopped" if stop else "paused"
+        record.write([rec.event("paused", "owner", f"{mode.capitalize()} by the owner", data={"stop": stop})])
+    if mode == "paused":
+        return {"mode": mode, "outcome": "Paused. No new task starts; tasks already running finish.",
+                "who_next": "orchestrator", "next": "Finish the running tasks. To lift it, run: kaz continue",
+                "running": working_runs(record, mode)}
+    return {"mode": mode, "outcome": "Stopped. Nothing moves.", "who_next": "orchestrator",
+            "next": "Cancel the workers of these runs. To lift it, run: kaz continue", "cancel": working_runs(record, mode)}
+
+
+def lift_pause(record):
+    if owner_mode(record) != "running":
+        record.write([rec.event("continued", "owner", "Continued by the owner")])
+    return {"mode": "running", "outcome": "Nothing is paused.", "who_next": "orchestrator",
+            "next": "For each running task whose worker is no longer working, run kaz gate (stage build) or kaz verdict "
+                    "(stage check) and follow the answer. Then: kaz next", "running": working_runs(record, "running")}
+
+
+# ---------------------------------------------------------------- locking
+
+class Busy(Exception):
+    """Another command holds the lock."""
+
+
+@contextlib.contextmanager
+def lock(settings, name):
+    """One command at a time per name, normally a task id. A caller that gave up waiting for a long
+    gate and repeats it must not start a second one. The system frees the lock when the process
+    ends, however it ends."""
+    folder = Path(settings["home"]) / "work" / LOCKS
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / name).open("a+b") as stream:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Busy from None
+        yield  # closing the file releases the lock
+
+
+@contextlib.contextmanager
+def open_run(settings, record, run_id):
+    """The run, locked, with any interrupted file work completed."""
+    found = record.run(run_id)
+    require(found, f"There is no run {run_id}. See: kaz status")
+    with lock(settings, found["task"]["id"]):
+        run = Run(settings, record, record.run(run_id))  # read again: it may have moved before the lock
+        run.finish_file_work()
+        yield run
+
+
+# ---------------------------------------------------------------- choosing and starting
+
+def delivery_stages(record):
+    """{run: (published or merged, batch id)} for work that has left this computer."""
+    return {one["run"]: (batch["stage"], batch["batch"]) for batch in record.batches("published", "merged")
+            for one in batch["tasks"]}
+
+
+def is_outdated(state, tasks):
+    """The list asks for a newer revision than this run worked on."""
+    task = tasks.get(state["task"]["id"])
+    return bool(task) and int(task["rev"]) > int(state["task"]["rev"])
+
+
+def held_by_list(state, task):
+    """Why a started task must not go on, when the owner changed its state in the list since."""
+    now = task_list.effective_state(task)
+    # True: started against the list by an earlier version, which did not note the state.
+    if now == "ready" or state["forced"] is True or now == state["forced"]:
+        return ""
+    return f"{task['id']} is now {now} in the list, so its run waits. Set it back to ready, or drop the run."
+
+
+def held_runs(record, tasks):
+    """{run: reason} for started work that the list no longer wants done now."""
+    return {r["run"]: held_by_list(r, tasks[r["task"]["id"]]) for r in record.runs()
+            if r["stage"] in WORKING and r["task"]["id"] in tasks and held_by_list(r, tasks[r["task"]["id"]])}
+
+
+def activity(record, tasks):
+    """What the runs mean for choosing the next task. Only runs of a task's current revision count,
+    except work that is out for merging: it still changes the same files."""
+    facts, delivered, held = {}, delivery_stages(record), held_runs(record, tasks)
+    for state in record.runs():  # oldest first, so the newest run of a task wins
+        key, stage = state["task"]["id"], state["stage"]
+        out = delivered.get(state["run"], ("", ""))[0] if stage == "verified" else ""
+        if key in tasks and tasks[key]["rev"] != state["task"]["rev"] and out != "published":
+            continue
+        if state["run"] in held:
+            facts.pop(key, None)  # the list says what it is now; it occupies no worker and no files
+        elif stage in WORKING:
+            facts[key] = {"stage": "running", "areas": allowed_areas(state)}
+        elif stage == "parked":
+            facts[key] = {"stage": "parked", "areas": allowed_areas(state), "reason": short(state["outcome"], 200),
+                          "work": state["hold"]["work"]}
+        elif stage == "verified":
+            facts[key] = {"stage": out or "verified", "areas": allowed_areas(state)}
+        elif stage == "dropped":
+            # Still ready in the list, but the owner gave it up: it must not come back on its own.
+            facts[key] = {"stage": "parked", "work": False,
+                          "reason": "you dropped its last run. Postpone it, or start it again with prepare --force."}
+    return facts
+
+
+def next_tasks(settings, record, limit=30):
+    tasks, mode = task_list.load(settings["tasks"]), owner_mode(record)
+    facts = activity(record, tasks)
+    picked = task_list.eligible(tasks, facts, settings)
+    rows = {key: {"task": key, "title": tasks[key]["title"], "why": result["reason"]} for key, result in picked.status.items()}
+    rest = [rows[key] for key, result in picked.status.items() if result["status"] not in ("start", "done")]
+    answer = {"mode": mode, "run_mode": run_mode(record), "start": [rows[key] for key in picked.start], "not_now": rest[:limit]}
+    if len(rest) > limit:
+        answer["more"] = f"{len(rest) - limit} more, see: kaz list"
+    limited = sorted({r["hold"]["provider"] for r in record.runs() if r["stage"] == "parked" and r["hold"].get("provider")})
+    if limited:
+        answer["provider_limits"] = limited
+    unpublished = [key for key, result in picked.status.items() if result["status"] == "publish"]
+    if unpublished:
+        answer["to_publish"] = unpublished
+    if mode != "running":
+        return answer | {"start": [], "would_start": answer["start"], "who_next": "owner",
+                         "next": f"The owner has {mode} the work. Start nothing until they say so and you run: kaz continue"}
+    if picked.start:
+        return answer | {"who_next": "orchestrator", "next": f"Run: kaz prepare --task {picked.start[0]}"}
+    if unpublished:
+        return answer | {"who_next": "orchestrator",
+                         "next": f"Nothing new can start. {len(unpublished)} verified task(s) can be published. Run: kaz batch"}
+    return answer | {"who_next": "owner" if not any(f["stage"] == "running" for f in facts.values()) else "orchestrator",
+                     "next": "Nothing can start now. See the reasons, and kaz status for what is running."}
+
+
+def list_tasks(settings, record):
+    tasks = task_list.load(settings["tasks"])
+    return {"mode": owner_mode(record), "text": task_list.overview(tasks, activity(record, tasks), settings)}
+
+
+def nothing_to_change(command, tasks, args):
+    """Why an edit of the list has nothing to do, or an empty text. The owner's wish is already met."""
+    task = tasks.get(args.task)
+    if not task:
+        return ""
+    key, state = args.task, task["state"]
+    if command == "resume" and state != "postponed":
+        return {"ready": f"{key} is not postponed. It is already ready.", "done": f"{key} is already done.",
+                "decision": f"{key} is not postponed. It waits for the owner's decision.",
+                "draft": f"{key} is not postponed. It is a draft that the owner has not confirmed."}[state]
+    if command in ("postpone", "skip") and state in ("done", "draft") and not getattr(args, "cascade", False):
+        return f"{key} is {'already done' if state == 'done' else 'a draft'}, so it will not run anyway."
+    if command == "move":
+        if args.before == key:
+            return f"{key} is already where it is."
+        finished = [k for k in (key, args.before) if k in tasks and tasks[k]["state"] == "done"]
+        if finished:
+            return f"{finished[0]} is already done, so its place in the queue does not matter."
+    return ""
+
+
+def edit_list(settings, record, args, what, edit):
+    """One change by the owner to the task list, kept in the record of every task it touched."""
+    task_id, book = args.task, task_list.TaskFile(settings["tasks"])
+    needless, changed = nothing_to_change(args.command, book.tasks, args), []
+    if not needless:
+        try:
+            changed = edit(book)
+        except task_list.TaskError as exc:
+            raise Hold(" ".join(exc.problems), "The list was not changed. Tell the owner why and ask what they want "
+                                               "instead; the same command would be refused again.") from None
+    record.write([rec.event("decision", "owner", what if key == task_id else f"Changed together with {task_id}: {what}",
+                            task=key, data={"list": True, "changed": changed}) for key in changed])
+    answer = {"task": task_id, "outcome": what if changed else
+              (needless or "The list already says so.") + " Nothing needed doing.",
+              "changed": changed, "who_next": "orchestrator", "next": "Run: kaz next"}
+    held = held_runs(record, task_list.load(settings["tasks"]))
+    stopped_now = [r for r in record.runs() if r["task"]["id"] in changed and r["run"] in held]
+    if stopped_now:
+        refs = [r["worker"]["ref"] or f"the {r['stage'].upper()} worker of run {r['run']}" for r in stopped_now if r["worker"]]
+        answer["cancel"] = brief_list(card(r) for r in stopped_now)
+        answer["next"] = f"Cancel these workers if they are still running: {', '.join(refs)}. Then run: kaz next"
+    return answer
+
+
+def prepare(settings, record, task_id, reuse=None, force=False):
+    """Start a task, or report the run it already has."""
+    tasks = task_list.load(settings["tasks"])
+    require(task_id in tasks, f"Task {task_id} is not in the list")
+    # The second lock keeps two starts from each missing that the other takes the same files.
+    with lock(settings, task_id), lock(settings, "_start"):
+        existing, mode = existing_run(record.runs(task_id), tasks[task_id]["rev"], reuse), owner_mode(record)
+        if existing:
+            run = Run(settings, record, existing)
+            run.finish_file_work()
+            return card(run.state, mode) | {"note": "This run already existed; nothing new was started."}
+        refused = {"task": task_id, "title": tasks[task_id]["title"], "stage": "not_started"}
+        if mode != "running":
+            return refused | {"outcome": f"The owner has {mode} the work.", "who_next": "owner",
+                              "next": "Start nothing new until the owner says so and you run: kaz continue"}
+        facts = activity(record, tasks)
+        if reuse:  # the run to continue is no obstacle to itself
+            facts.pop(task_id, None)
+        picked = task_list.eligible(tasks, facts, settings)
+        reason = "" if task_id in picked.start else picked.status[task_id]["reason"]
+        if reason and not force:
+            return refused | {"outcome": reason, "who_next": "orchestrator",
+                              "next": "Start another task from kaz next. Only if the owner insists: prepare with --force"}
+        return start_run(settings, record, tasks[task_id], reuse, overruled=reason)
+
+
+def existing_run(runs, rev, reuse):
+    """The newest run of this revision that is still open, or already verified."""
+    for state in reversed(runs):
+        if state["task"]["rev"] == rev and state["run"] != reuse:
+            if state["stage"] not in FINISHED or (state["stage"] == "verified" and not reuse):
+                return state
+    return None
+
+
+def start_run(settings, record, task, reuse, overruled):
+    require(task["criteria"], f"{task['id']} needs acceptance criteria before it can run")
+    require(task["areas"].split(), f"{task['id']} needs the areas it may change")
+    runs = record.runs(task["id"])
+    if reuse:
+        earlier = next((r for r in runs if r["run"] == reuse and r["task"]["rev"] == task["rev"]), None)
+        source = earlier_work(settings, earlier) if earlier else None
+        require(source, f"Run {reuse} has no work on {task['id']} revision {task['rev']} to continue from")
+        base = earlier["base"]
     else:
-        if build.exists():
-            shutil.rmtree(build, onerror=_force_remove)
-        workdir.mkdir(parents=True, exist_ok=True)
-        run_git(["clone", "--quiet", "--local", "--no-checkout", settings["project"], str(build)], cwd=str(workdir))
-        run_git(["checkout", "--quiet", "--detach", base], cwd=str(build))
-        run_git(["remote", "remove", "origin"], cwd=str(build))
-        marker.write_text(json.dumps({"base": base}), encoding="utf-8")
-    if json.loads(marker.read_text(encoding="utf-8")).get("reused"):
-        feedback = ["Work from an earlier, interrupted attempt is already in this folder. Review it, complete it "
-                    "if anything is missing, run the tests, then submit."]
-    ctx = {"task": task, "signature": signature(task), "base": base, "run": run, "workdir": str(workdir),
-           "repairs": 0, "starts": 0, "seen": [], "feedback": feedback}
-    log(settings, "start", task=task["id"], rev=task["rev"], run=run, base=base)
-    return {"ctx": ctx, "title": f"{task['id']} | {task['title']}"[:120],
-            "agent": agent(settings, ctx, "build", build, build_brief(settings, ctx))}
+        base, source = target_tip(settings, Repo(settings["project"])), {}
+    forced = task_list.effective_state(task) if overruled else ""
+    run = Run(settings, record, new_state(settings, task, secrets.token_hex(4), base, forced=forced, **source))
+    replaced = [r for r in runs if r["stage"] not in FINISHED]
+    for state in replaced:
+        old = Run(settings, record, state)
+        old.finish("superseded", f"Replaced by run {run.state['run']}.")
+        old.tell("superseded", "helper", state["outcome"])
+        old.commit()
+    run.folder.mkdir(parents=True)
+    run.tell("start", "helper", "Started" + (f", continuing the work of run {reuse}" if reuse else ""),
+             base=base, title=task["title"], criteria=task["criteria"], areas=task["areas"])
+    if overruled:
+        run.tell("decision", "owner", f"Started although: {overruled}", forced=True)
+    run.hand_off("build", "Continuing earlier work with BUILD." if reuse else "Ready for BUILD.")
+    run.commit()
+    note = "Replaced run " + ", ".join(r["run"] for r in replaced) + ". Cancel its worker if one is still running."
+    return card(run.state) | ({"note": note} if replaced else {})
 
 
-def gate(settings, data):
-    ctx = data["ctx"]
-    still_current(settings, ctx)
-    task, base = ctx["task"], ctx["base"]
-    workdir = Path(ctx["workdir"])
-    build, index = workdir / "build", workdir / "gate.index"
-    repo = Repo(settings["project"])
-    reply = parse_reply(data.get("reply"))
-    findings = []
-    if reply and isinstance(reply.get("blocked"), str) and reply["blocked"].strip():
-        raise Hold(f"{task['id']}: BUILD could not proceed. " + reply["blocked"].strip()[:700])
-    if reply is None or not isinstance(reply.get("summary"), str):
-        findings.append("Your final reply was not the single JSON object that was asked for.")
-        reply = {}
+def abandoned_ref(state):
+    """Where clean keeps the unsaved work of a finished run before it deletes the folder."""
+    return f"refs/kazt3/abandoned/{state['task']['id']}-r{state['task']['rev']}-{state['run']}"
 
-    tree = repo.snapshot(base, build, index)
-    if tree == repo.git("rev-parse", base + "^{tree}"):
-        return repair(settings, ctx, findings + ["No change was made in the working copy."])
-    if tree in ctx["seen"]:
-        return repair(settings, ctx, findings + ["This is identical to an attempt that was already rejected."])
-    ctx["seen"].append(tree)
+
+def earlier_work(settings, state):
+    """The files of an earlier run: its working copy, or what clean saved of it. None when there is neither."""
+    copy = Path(state["folder"]) / "build"
+    if copy.is_dir():
+        return {"reuse": str(copy)}
+    ref = abandoned_ref(state)
+    saved = Repo(settings["project"]).resolve(ref)
+    return {"restore": {"commit": saved, "ref": ref}} if saved else None
+
+
+# ---------------------------------------------------------------- the worker itself
+
+def require_waiting_for(run, role):
+    state = run.state
+    require(state["stage"] == role and state["worker"],
+            f"Run {state['run']} is not waiting for {role.upper()} now. Its stage is {state['stage']}",
+            f"Nothing was changed. See: kaz status --task {run.task['id']}", "orchestrator")
+
+
+def remember_worker(run, role, ref):
+    """Store the Orchestrator's own name for the worker it started, so another session can find it."""
+    state, ref = run.state, " ".join(ref.split())
+    require(ref and len(ref) <= 200, "--ref needs a text of at most 200 characters")
+    require_waiting_for(run, role)
+    worker = state["worker"]
+    if worker["ref"] != ref:
+        restart = bool(worker["ref"])  # a second worker for the same instructions costs as much as the first
+        state["starts"] += restart
+        worker.update(ref=ref, sent_at=rec.now())
+        state["cancel"] = None
+        run.tell("worker", "orchestrator", f"{role.upper()} {'restarted' if restart else 'started'}: {ref}", role=role,
+                 ref=ref, providerInstanceId=worker["providerInstanceId"], restart=restart)
+        run.commit()
+    return {"task": run.task["id"], "title": run.task["title"], "run": state["run"], "stage": role,
+            "outcome": f"{role.upper()} is working.", "worker_ref": ref, "who_next": role,
+            "next": f"When it has ended, run: kaz {AFTER[role]} --run {state['run']}"}
+
+
+def worker_failed(run, role, reason, provider_limit=False):
+    """A worker could not do its work: not delegated, crashed, hung, or its provider refused.
+
+    A limit of the provider parks the run, because the next start would end the same way. Anything
+    else starts the role again, which counts as a start, until the limit of starts parks it.
+    """
+    state, reason, mode = run.state, " ".join(reason.split()), owner_mode(run.record)
+    require(reason, "Say what happened with --reason")
+    require_waiting_for(run, role)
+    worker = state["worker"]
+    require(not (Path(worker["folder"]) / DESK / RESULT).exists(),
+            f"{role.upper()} left a result before it ended, so its work can be judged.",
+            f"Run: kaz {AFTER[role]} --run {state['run']}", "orchestrator")
+    provider = worker["providerInstanceId"]
+    limited = provider_limit or bool(PROVIDER_LIMIT.search(reason))
+    run.tell("failed", "orchestrator", f"{role.upper()} on {provider} failed: {short(reason)}", role=role, reason=reason,
+             ref=worker["ref"], providerInstanceId=provider, provider_limit=limited)
+    if limited:
+        run.park(f"{provider} cannot work now: {reason}", resume=role, provider=provider)
+    else:
+        run.hand_off(role, f"{role.upper()} failed and starts again: {short(reason)}")
+        if state["stage"] == "parked":
+            state["outcome"] += f" The last one failed: {short(reason)}"
+    state["cancel"] = None
+    run.commit()
+    return card(state, mode)
+
+
+def module_runs(record):
+    """The latest event of every run that a command module keeps: {(role, run id): event}."""
+    return {(role, event["data"][role]): event for event in record.events() for role in MODULE_ROLES
+            if isinstance(event["data"].get(role), str) and "state" in event["data"]}
+
+
+def module_workers(record):
+    """Workers of command modules that are out now, as {(role, run id): worker}."""
+    return {key: event["data"]["state"]["worker"] for key, event in module_runs(record).items()
+            if event["data"]["state"].get("stage") == "out" and event["data"]["state"].get("worker")}
+
+
+def remember_module_worker(settings, record, role, run_id, ref):
+    """The same as remember_worker, for the run of a command module."""
+    ref = " ".join(ref.split())
+    require(ref and len(ref) <= 200, "--ref needs a text of at most 200 characters")
+    with lock(settings, f"_{role}"):  # the lock the module's own commands take
+        event = module_runs(record).get((role, run_id))
+        require(event, f"There is no {role} run {run_id}", f"See: kaz {role}-status", "orchestrator")
+        state = event["data"]["state"]
+        require(state.get("stage") == "out" and state.get("worker"), f"The {role} run {run_id} is not waiting for a worker",
+                f"Nothing was changed. See: kaz {role}-status", "orchestrator")
+        worker = state["worker"]
+        if worker.get("ref") != ref:
+            restart = bool(worker.get("ref"))
+            worker.update(ref=ref, sent_at=rec.now())
+            record.write([rec.event("worker", "orchestrator", f"{role.upper()} {'restarted' if restart else 'started'}: {ref}",
+                                    task=event["task"], data={
+                                        role: run_id, "state": state, "role": role, "ref": ref, "restart": restart,
+                                        "providerInstanceId": worker["providerInstanceId"]})])
+    return {"task": event["task"], "run": run_id, "stage": role, "outcome": f"{role.upper()} is working.", "worker_ref": ref,
+            "who_next": role, "next": f"When it has ended, run: kaz {role}-review --run {run_id}"}
+
+
+def overdue_workers(record):
+    """Workers that were started longer ago than their role's timeout. Nothing else enforces it."""
+    out = [({"task": state["task"]["id"], "title": state["task"]["title"], "rev": state["task"]["rev"], "run": state["run"],
+             "stage": state["stage"]}, state["worker"]) for state in record.runs() if state["stage"] in WORKING and state["worker"]]
+    out += [({"task": role.upper(), "run": run_id, "stage": role}, worker)
+            for (role, run_id), worker in module_workers(record).items()]
+    late = []
+    for row, worker in out:
+        minutes = int(rec.age(worker["sent_at"]) // 60) if worker.get("sent_at") else 0
+        if minutes and minutes * 60 >= seconds(worker["timeout"]) > 0:
+            late.append(row | {"worker_ref": worker["ref"], "minutes": minutes, "timeout": worker["timeout"]})
+    return late
+
+
+def overdue(record):
+    late = overdue_workers(record)
+    if not late:
+        return {"overdue": [], "outcome": "No worker is over its time.", "who_next": "orchestrator", "next": "Nothing to do."}
+    return {"overdue": late, "outcome": f"{len(late)} worker(s) are over their time.", "who_next": "orchestrator",
+            "next": "Look at each worker by its worker_ref. If it has ended, run kaz gate (stage build) or kaz verdict "
+                    "(stage check). If it hangs, cancel it, then run: kaz failed --run RUN --role STAGE --reason \"timed out\". "
+                    "For stage scout or audit, run its own review command after cancelling."}
+
+
+# ---------------------------------------------------------------- gate
+
+def moves_run(step):
+    """Around the two steps that move a run: respect a stop by the owner, warn if the tool itself changed."""
+    def guarded(run):
+        mode = owner_mode(run.record)
+        answer = card(run.state, mode) if mode == "stopped" else step(run) or card(run.state)
+        warning = tool_changes(run.settings, run.state)
+        return answer | ({"warning": f"{warning} If the owner did not do this, tell them now."} if warning else {})
+    return guarded
+
+
+@moves_run
+def gate(run):
+    """BUILD has ended: turn its working copy into a candidate commit and verify it."""
+    state = run.state
+    if state["stage"] != "build":
+        return None  # already decided
+    run.require_current()
+    run.require_independent_reviewer()
+    state["cancel"] = None
+    result, problem = read_result(run.folder / "build", build_result_problem)
+    if problem:
+        run.ask_again("build", problem)
+        return run.commit()
+    if result:
+        run.tell("received", "build", short(result["blocked"] or result["summary"]), result=result)
+    elif state["recheck"]:
+        result = state["last_result"]
+    else:
+        return run.no_result()
+
+    # Everything temporary lives in a folder of this call alone, so what a killed gate left behind,
+    # or still holds open, cannot affect this one.
+    for left_over in run.folder.glob("gate-*"):
+        discard(left_over)
+    scratch = run.folder / f"gate-{secrets.token_hex(3)}"
+    scratch.mkdir()
+    try:
+        judge(run, result, scratch)
+    finally:
+        discard(scratch)
+    return run.commit()
+
+
+def judge(run, result, scratch):
+    """Every hard rule, cheapest first. Ends in a repair, a hold, or a candidate handed to CHECK."""
+    state, settings, repo, task = run.state, run.settings, run.repo, run.task
+    base, state["outside"] = state["base"], []
+    tree = repo.snapshot(base, run.folder / "build", scratch / "index")
+    unchanged = tree == repo.git("rev-parse", base + "^{tree}")
+
+    def refuse(findings):
+        run.tell("gate", "helper", f"Not accepted, {len(findings)} finding(s)", findings=findings, tree=tree)
+        run.repair(findings, "gate")
+
+    if result["blocked"].strip():
+        run.set_findings([], "")
+        return run.park("BUILD could not proceed. " + result["blocked"].strip(), resume="build", work=not unchanged)
+    state["last_result"] = result
+    if unchanged:
+        return refuse(["No change was made in the working copy."])
+    if tree in state["seen"]:
+        return refuse(["This is identical to an attempt that was already rejected."])
+    state["seen"].append(tree)
     message = f"{task['title']}\n\nTask {task['id']} revision {task['rev']}. Prepared by KazT3, not yet reviewed."
     candidate = commit(repo, tree, base, message)
 
-    changed, removed_tests, lines = [], [], 0
-    for row in repo.git("diff", "--raw", "--no-renames", "--no-abbrev", base, candidate).splitlines():
-        meta, path = row.split("\t", 1)
-        _, new_mode, _, _, status = meta.split()
-        changed.append(path)
-        if new_mode not in ("100644", "100755", "000000"):
-            findings.append(f"{path}: links and nested repositories are not accepted.")
-        if status == "D" and matches(path, settings["test_paths"]):
-            removed_tests.append(path)
-    for row in repo.git("diff", "--numstat", "--no-renames", base, candidate).splitlines():
-        added, deleted, _ = row.split("\t", 2)
-        lines += sum(int(n) for n in (added, deleted) if n.isdigit())
-    areas = task["areas"].split()
-    outside = [p for p in changed if not matches(p, areas) and not matches(p, settings["test_paths"])]
-    guarded = [p for p in changed if matches(p, settings["protected"])]
-    if outside:
-        findings.append("Outside the allowed areas, revert these: " + ", ".join(outside[:20]))
-    if guarded:
-        findings.append("Protected paths must not change: " + ", ".join(guarded[:20]))
-    if removed_tests:
-        findings.append("Existing tests were deleted: " + ", ".join(removed_tests[:20]))
-    if lines > settings["max_changed_lines"]:
-        raise Hold(f"{task['id']}: the change is {lines} lines, above the limit of {settings['max_changed_lines']}. "
-                   "Split the task or raise the limit.")
-    public = (repo.git("diff", "--no-ext-diff", "--no-textconv", base, candidate, raw=True) + message
-              + "\n".join(changed)).casefold()
-    leaked = [w for w in settings["never_publish"] if w and w.casefold() in public]
-    if leaked:
-        findings.append("The change contains words that must never be published. Remove every mention of: "
-                        + ", ".join(leaked))
+    change = read_change(repo, settings, base, candidate)
+    if change["lines"] > settings["max_changed_lines"]:
+        reason = (f"The change is {change['lines']} lines, above the limit of {settings['max_changed_lines']}. "
+                  "Raise max_changed_lines in the settings and continue, or drop this and split the task.")
+        run.set_findings([], "")
+        run.tell("gate", "helper", reason, tree=tree)
+        return run.park(reason, resume="gate")
+    allowed = allowed_areas(state) + settings["test_paths"]
+    state["outside"] = [p for p in change["paths"] if not matches(p, allowed)]
+    findings = scope_findings(repo, settings, base, candidate, change, state["outside"], message)
     if findings:
-        return repair(settings, ctx, findings)
+        return refuse(findings)
 
-    evidence = [f"Only allowed areas changed ({len(changed)} files, {lines} lines)."]
-    scratch = workdir / "verify"
-    try:
-        tests = [p for p in changed if matches(p, settings["test_paths"]) and p not in removed_tests]
-        named = [p for p in reply.get("regression_tests", []) if isinstance(p, str) and p in tests]
-        need = task["kind"] in settings["require_regression_for"] and settings["regression"]
-        if need and not named:
-            findings.append("A fix needs a regression test. Add one under the project's test paths and list it "
-                            "in regression_tests.")
-        clean = scratch / "candidate"
-        _reset(clean)
-        repo.export(candidate, clean, workdir / "verify.index")
-        spec = settings["regression"] or {}
-        if need and named and spec.get("match"):
-            named = [p for p in named if matches(p, spec["match"])]
-            if not named:
-                findings.append("List at least one regression test file the project's test command can run ("
-                                + ", ".join(spec["match"]) + ").")
-        if need and named:
-            code, out = run_command(expand(spec["argv"], named), clean, spec.get("timeout", 600), settings)
-            if code != 0:
-                findings.append("The regression test does not pass on your change:\n" + out)
-            else:
-                before = scratch / "base"
-                _reset(before)
-                index2 = workdir / "base.index"
-                Path(index2).unlink(missing_ok=True)
-                repo.git("read-tree", base, index=index2)
-                for path in tests:
-                    mode, _, blob = repo.git("ls-tree", candidate, "--", path).split("\t")[0].split()
-                    repo.git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", index=index2)
-                repo.export(repo.git("write-tree", index=index2), before, workdir / "verify.index")
-                code, out = run_command(expand(spec["argv"], named), before, spec.get("timeout", 600), settings)
-                if code == 0:
-                    findings.append("The regression test also passes without your change, so it does not "
-                                    "prove the fix. Make it fail on the original code.")
-                elif code is None:
-                    findings.append("The regression test timed out on the original code.")
-                else:
-                    evidence.append("Regression test fails on the base and passes on the candidate: " + ", ".join(named))
-        if not findings:
-            for check in settings["checks"]:
-                if check.get("paths") and not any(matches(p, check["paths"]) for p in changed):
-                    continue
-                code, out = run_command(expand(check["argv"]), clean, check.get("timeout", 900), settings)
-                if code != 0:
-                    why = "timed out" if code is None else f"failed (exit {code})"
-                    findings.append(f"Check \"{check['name']}\" {why} on a clean copy of your change:\n" + out)
-                    break
-                evidence.append(f"Check \"{check['name']}\" passed on a clean copy.")
-    finally:
-        shutil.rmtree(scratch, onerror=_force_remove) if scratch.exists() else None
+    evidence = [f"Only allowed areas changed ({len(change['paths'])} files, {change['lines']} lines)."]
+    findings = run_project_checks(run, candidate, change, result["regression_tests"], scratch, evidence)
     if findings:
-        return repair(settings, ctx, findings)
+        return refuse(findings)
 
     ref = f"refs/kazt3/{task['id']}-r{task['rev']}"
     repo.git("update-ref", ref, candidate)
-    ctx.update(candidate=candidate, ref=ref, evidence=evidence, feedback=[])
-    review = workdir / f"review-{ctx['repairs']}"
-    if not (review / ".git").exists():
-        if review.exists():
-            shutil.rmtree(review, onerror=_force_remove)
-        run_git(["clone", "--quiet", "--local", "--no-checkout", settings["project"], str(review)], cwd=str(workdir))
-        run_git(["fetch", "--quiet", "origin", ref], cwd=str(review))
-        run_git(["checkout", "--quiet", "--detach", candidate], cwd=str(review))
-        run_git(["remote", "remove", "origin"], cwd=str(review))
-    diff = repo.git("diff", "--no-ext-diff", "--no-textconv", base, candidate, raw=True)
-    log(settings, "candidate", task=task["id"], rev=task["rev"], run=ctx["run"], candidate=candidate, evidence=evidence)
-    return {"ctx": ctx, "agent": agent(settings, ctx, "check", review, check_brief(settings, ctx, diff, evidence, changed))}
+    state.update(candidate=candidate, ref=ref, evidence=evidence, changed=change["paths"])
+    run.set_findings([], "")
+    run.tell("gate", "helper", "Passed", candidate=candidate, ref=ref, evidence=evidence, changed=change["paths"])
+    run.hand_off("check", f"The gate passed: {len(change['paths'])} files, {change['lines']} lines. Ready for CHECK.")
 
 
-def verdict(settings, data):
-    ctx = data["ctx"]
-    still_current(settings, ctx)
-    task = ctx["task"]
-    repo = Repo(settings["project"])
-    require(repo.git("rev-parse", "--verify", ctx["ref"]) == ctx["candidate"],
-            f"{task['id']}: the candidate reference moved during review")
-    reply = parse_reply(data.get("reply"))
-    require(reply is not None and set(reply) == {"commit", "verdict", "findings"},
-            f"{task['id']}: the reviewer's reply was not in the required form")
-    require(reply["commit"] == ctx["candidate"], f"{task['id']}: the reviewer answered about a different commit")
-    findings, kind = reply["findings"], reply["verdict"]
-    require(kind in ("PASS", "FIX", "HOLD") and isinstance(findings, list)
-            and all(isinstance(f, str) and f.strip() for f in findings) and (kind == "PASS") == (not findings),
-            f"{task['id']}: the reviewer's verdict was not valid")
-    if kind == "HOLD":
-        raise Hold(f"{task['id']}: the reviewer needs your decision. " + " | ".join(findings)[:600])
-    if kind == "FIX":
-        return repair(settings, ctx, [f[:800] for f in findings[:12]])
-    result = {"task": task["id"], "rev": task["rev"], "status": "verified", "candidate": ctx["candidate"],
-              "ref": ctx["ref"], "base": ctx["base"], "repairs": ctx["repairs"], "worker_starts": ctx["starts"],
-              "evidence": ctx["evidence"]}
-    for folder in Path(ctx["workdir"]).glob("review-*"):
-        t3_project(settings, "remove", folder)
-    t3_project(settings, "remove", Path(ctx["workdir"]) / "build")
-    log(settings, "verified", run=ctx["run"], **result)
-    return {"done": result}
+def read_change(repo, settings, base, candidate):
+    change = {"paths": [], "links": [], "removed_tests": [], "binary": [], "lines": 0}
+    for row in repo.git("diff", "--raw", "--no-renames", "--no-abbrev", base, candidate).splitlines():
+        meta, path = row.split("\t", 1)
+        _, new_mode, _, _, status = meta.split()
+        change["paths"].append(path)
+        if new_mode not in ("100644", "100755", "000000"):
+            change["links"].append(path)
+        if status == "D" and matches(path, settings["test_paths"]):
+            change["removed_tests"].append(path)
+    for row in repo.git("diff", "--numstat", "--no-renames", base, candidate).splitlines():
+        added, deleted, path = row.split("\t", 2)
+        if added == "-":
+            change["binary"].append(path)
+        change["lines"] += sum(int(n) for n in (added, deleted) if n.isdigit())
+    return change
 
 
-def write_workflow(settings_path, out):
-    code = (HERE / "kaz-task.ts").read_text(encoding="utf-8")
-    for key, value in (("KAZ_PYTHON", sys.executable), ("KAZ_HELPER", str(HERE / "kaz.py")),
-                       ("KAZ_SETTINGS", str(Path(settings_path).resolve()))):
-        code = code.replace(f'"{key}"', json.dumps(value))
-    Path(out).write_text(code, encoding="utf-8")
-    return {"written": str(Path(out).resolve())}
+def scope_findings(repo, settings, base, candidate, change, outside, message):
+    guarded = [p for p in change["paths"] if matches(p, settings["protected"])]
+    public = (repo.git("diff", "--no-ext-diff", "--no-textconv", base, candidate, raw=True) + message
+              + "\n".join(change["paths"])).casefold()
+    leaked = [w for w in settings["never_publish"] if w and w.casefold() in public]
+    return [text + ", ".join(items[:20]) for text, items in (
+        ("Links and nested repositories are not accepted: ", change["links"]),
+        ("Outside the allowed areas, revert these: ", outside),
+        ("Protected paths must not change: ", guarded),
+        ("Existing tests were deleted: ", change["removed_tests"]),
+        ("The change contains words that must never be published. Remove every mention of: ", leaked)) if items]
 
+
+def run_project_checks(run, candidate, change, named_tests, scratch, evidence):
+    """Run the project's own commands on clean copies. Returns findings, adds to evidence."""
+    settings, clean_copy = run.settings, scratch / "candidate"
+    run.repo.export(candidate, clean_copy, scratch / "index")
+    if run.task["kind"] in settings["require_regression_for"] and settings["regression"]:
+        findings = prove_regression(run, candidate, change, named_tests, clean_copy, scratch, evidence)
+        if findings:
+            return findings
+    for item in settings["checks"]:
+        if item.get("paths") and not any(matches(p, item["paths"]) for p in change["paths"]):
+            continue
+        code, out = run_command(expand(item["argv"]), clean_copy, item.get("timeout", 900), settings)
+        if code != 0:
+            why = "timed out" if code is None else f"failed (exit {code})"
+            return [f"Check \"{item['name']}\" {why} on a clean copy of your change:\n{out}"]
+        evidence.append(f"Check \"{item['name']}\" passed on a clean copy.")
+    return []
+
+
+def prove_regression(run, candidate, change, named_tests, clean_copy, scratch, evidence):
+    """A fix is proven by a test that fails on the base and passes on the candidate."""
+    spec, settings, repo = run.settings["regression"], run.settings, run.repo
+    tests = [p for p in change["paths"] if matches(p, settings["test_paths"]) and p not in change["removed_tests"]]
+    named = [p for p in named_tests if p in tests]
+    if not named:
+        return ["A fix needs a regression test. Add one under the project's test paths and list it in regression_tests."]
+    if spec.get("match"):
+        named = [p for p in named if matches(p, spec["match"])]
+        if not named:
+            return ["List at least one regression test file the project's test command can run ("
+                    + ", ".join(spec["match"]) + ")."]
+    command, timeout = expand(spec["argv"], named), spec.get("timeout", 600)
+    code, out = run_command(command, clean_copy, timeout, settings)
+    if code != 0:
+        return ["The regression test does not pass on your change:\n" + out]
+
+    # The base with only the candidate's test files added.
+    index, before = scratch / "base-index", scratch / "base"
+    repo.git("read-tree", run.state["base"], index=index)
+    for path in tests:
+        mode, _, blob = repo.git("ls-tree", candidate, "--", path).split("\t")[0].split()
+        repo.git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", index=index)
+    repo.export(repo.git("write-tree", index=index), before, scratch / "index")
+    code, _ = run_command(command, before, timeout, settings)
+    if code == 0:
+        return ["The regression test also passes without your change, so it does not prove the fix. "
+                "Make it fail on the original code."]
+    if code is None:
+        return ["The regression test timed out on the original code."]
+    evidence.append("Regression test fails on the base and passes on the candidate: " + ", ".join(named))
+    return []
+
+
+# ---------------------------------------------------------------- verdict
+
+@moves_run
+def verdict(run):
+    """CHECK has ended: read its verdict on the exact candidate it was given."""
+    state = run.state
+    if state["stage"] != "check":
+        return None  # already decided
+    run.require_current()
+    run.require_candidate_in_place()
+    state["cancel"] = None
+    candidate = state["candidate"]
+    result, problem = read_result(state["worker"]["folder"], lambda value: check_result_problem(value, candidate))
+    if problem:
+        run.ask_again("check", problem)
+        return run.commit()
+    if not result:
+        return run.no_result()
+    kind, findings = result["verdict"], result["findings"]
+    run.tell("received", "check", f"{kind}, {len(findings)} finding(s)", result=result)
+    run.tell("verdict", "helper", f"{kind} for {candidate[:10]}", candidate=candidate, findings=findings)
+    if kind == "PASS":
+        run.verify("Verified: the gate and the independent review both passed.")
+    elif kind == "FIX":
+        run.repair(findings, "review")
+    else:
+        run.set_findings(findings, "review")
+        run.park("The reviewer needs the owner's decision.", resume="build")
+    return run.commit()
+
+
+# ---------------------------------------------------------------- the owner's decisions
+
+def nothing_decided(run, why):
+    """Asked for a decision that changes nothing. Said plainly, so nobody believes it was recorded."""
+    return card(run.state, owner_mode(run.record)) | {"recorded": False, "outcome": why}
+
+
+def decide(run, *, reason, allow_areas=(), accept=(), criteria="", drop=False):
+    """Record what the owner decided and continue the run accordingly. The task list is not edited.
+
+    With none of the choices, the owner's reason is the answer and a parked run tries again.
+    """
+    state, reason = run.state, " ".join(reason.split())
+    require(reason, "Give the owner's reason with --reason")
+    if state["stage"] in ("dropped", "superseded") or (state["stage"] == "verified" and not drop):
+        return nothing_decided(run, f"Nothing to decide: this run is already {state['stage']}. Nothing was recorded.")
+    worker = state["worker"]
+    if drop:
+        drop_run(run, reason)
+    elif not apply_decision(run, reason, allow_areas, accept, criteria):
+        if allow_areas or accept or criteria:
+            return nothing_decided(run, "This was already decided. Nothing new was recorded.")
+        return nothing_decided(run, "Nothing to decide: the run is not waiting for the owner. Nothing was recorded. "
+                                    f"Its stage is {state['stage']}.")
+    if worker and (state["worker"] is not worker or state["todo"] == "brief"):
+        # Whatever it does now follows instructions that are no longer right.
+        state["cancel"] = {"role": worker["role"], "worker_ref": worker["ref"]}
+    run.commit()
+    return card(state, owner_mode(run.record))
+
+
+def drop_run(run, reason):
+    out, batch = delivery_stages(run.record).get(run.state["run"], ("", ""))
+    require(not out or run.state["stage"] != "verified", f"{run.task['id']} is already {out} in batch {batch}.",
+            f"To take it out before the merge, run: kaz eject --batch {batch} --task {run.task['id']} --reason TEXT",
+            "orchestrator")
+    run.finish("dropped", f"Dropped by the owner: {reason}")
+    run.tell("decision", "owner", run.state["outcome"], reason=reason, dropped=True)
+
+
+def apply_decision(run, reason, allow_areas, accept, criteria):
+    """Every decision but a drop. False when it changes nothing."""
+    state, details = run.state, {"reason": reason}
+    if allow_areas:
+        details["areas"] = [a for a in map(clean_area, allow_areas) if a not in allowed_areas(state)]
+        state["extra_areas"] += details["areas"]
+        effective, what = bool(details["areas"]), "These areas may also change: " + ", ".join(allow_areas)
+    elif accept:
+        details["accepted"] = accept_findings(state, accept)
+        effective, what = bool(details["accepted"]), "Accepted as it is, do not change it: " + " | ".join(details["accepted"])
+    elif criteria:
+        criteria = " ".join(criteria.split())
+        details |= {"criteria": criteria, "criteria_before": state["task"]["criteria"]}
+        effective, what = criteria != state["task"]["criteria"], "The acceptance criteria were changed to the text above"
+        state["task"]["criteria"] = criteria
+    else:
+        effective, what = False, "Try again"
+    if not effective and state["stage"] != "parked":
+        return False
+    state["decisions"].append(f"{what}. Owner's words: {reason}")
+    run.tell("decision", "owner", f"{short(what)}. {short(reason)}", **details)
+    if accept and not open_findings(state):
+        run.require_candidate_in_place()
+        run.verify("Verified: the gate passed and the owner accepted every point the reviewer raised.")
+    else:
+        continue_after_decision(run, new_criteria=bool(criteria))
+    return True
+
+
+def accept_findings(state, numbers):
+    require(state["findings_from"] == "review" and state["stage"] in ("parked", "build"),
+            "Only an open finding of the reviewer can be accepted. A rule of the gate is changed in the settings or "
+            "with --allow-area.")
+    count = len(state["findings"])
+    wrong = [str(n) for n in numbers if not 1 <= n <= count]
+    require(not wrong, f"There is no finding {', '.join(wrong)}. They are numbered 1 to {count}")
+    added = sorted(set(numbers) - set(state["accepted"]))
+    state["accepted"] += added
+    return [state["findings"][n - 1] for n in added]
+
+
+def continue_after_decision(run, new_criteria):
+    state, hold = run.state, run.state["hold"]
+    if hold:  # the owner has looked at it, so the limits count anew
+        state.update(repairs=0, starts=0, unanswered=0, seen=[])
+    now_allowed = any(matches(p, state["extra_areas"]) for p in state["outside"])
+    candidate_waits = state["stage"] == "check" or (hold and state["findings_from"] == "review")
+    if new_criteria and candidate_waits:
+        # The candidate was judged by the old text. It may already meet the new one.
+        run.set_findings([], "")
+        run.hand_off("check", "The owner changed the acceptance criteria. CHECK reviews the candidate again.")
+    elif now_allowed or (hold and hold["resume"] == "gate"):
+        run.check_same_work_again("The owner decided. BUILD's existing work is checked again.")
+    elif hold:
+        run.hand_off(hold["resume"], f"The owner decided. {hold['resume'].upper()} continues.")
+    elif state["stage"] == "build" and state["worker"]:
+        # BUILD already has the task: give it the new instructions, keep whatever it has done.
+        worker = state["worker"]
+        worker["brief"] = build_brief(run.settings, run.repo, state, Path(worker["folder"]))
+        state.update(todo="brief", outcome="The owner decided. BUILD's instructions were updated.")
+        run.tell("sent", "helper", "Updated instructions for BUILD", brief=worker["brief"], update=True)
+
+
+def clean_area(area):
+    path = area.strip().replace("\\", "/")
+    require(path and not re.search(r"\s", path) and not task_list.unsafe_area(path),
+            f"{area!r} is not a folder or file inside the project")
+    return path.removeprefix("./")
+
+
+# ---------------------------------------------------------------- reading the record
+
+def list_or_nothing(settings):
+    """The task list for reading answers. A list that is broken right now must not hide where the runs stand."""
+    try:
+        return task_list.load(settings["tasks"])
+    except task_list.TaskError:
+        return {}
+
+
+def seen_now(state, tasks, delivered):
+    """The state as it should be shown: verified work on an older revision will never be published."""
+    if state["stage"] == "verified" and state["run"] not in delivered and is_outdated(state, tasks):
+        return state | {"stage": "superseded",
+                        "outcome": f"The list now asks for revision {tasks[state['task']['id']]['rev']}, so this will not be published."}
+    return state
+
+
+def is_postponed(state, tasks):
+    task = tasks.get(state["task"]["id"])
+    return bool(task) and task_list.effective_state(task) == "postponed"
+
+
+def module_status(record, since=None):
+    """What the command modules add to status and report."""
+    found = {}
+    for module in command_modules()[0].values():
+        if hasattr(module, "status"):
+            found |= module.status(record, since)
+    return found
+
+
+def held_card(answer, reason):
+    """A started task that the owner has since postponed or finished in the list."""
+    ref = answer.get("worker_ref") or answer.get("worker", {}).get("ref", "")
+    kept = {key: value for key, value in answer.items() if key != "worker"}
+    return kept | {"stage": "held", "outcome": reason, "worker_ref": ref, "who_next": "orchestrator",
+                   "next": f"Cancel its worker if one is still running. When the owner wants it again: kaz resume {answer['task']}"}
+
+
+def status(settings, record, task_id=None):
+    if task_id:
+        return task_status(settings, record, task_id)
+    mode, tasks, delivered = owner_mode(record), list_or_nothing(settings), delivery_stages(record)
+    held = held_runs(record, tasks)
+    latest = [seen_now(r, tasks, delivered) for r in {r["task"]["id"]: r for r in record.runs()}.values()]
+    groups, counts = {}, {}
+    for state in latest:
+        stage = state["stage"]
+        group = ("held" if state["run"] in held else "working" if stage in WORKING else
+                 "postponed" if stage == "parked" and is_postponed(state, tasks) else stage)
+        groups.setdefault(group, []).append(state)
+        shown = stage if group == "working" else group
+        counts[shown] = counts.get(shown, 0) + 1
+    answer = {"mode": mode, "run_mode": run_mode(record), "counts": counts,
+              "working": brief_list(card(r, mode) for r in groups.get("working", [])),
+              "waiting_for_owner": brief_list(card(r) for r in groups.get("parked", []))}
+    if "held" in groups:
+        answer["held"] = brief_list(held_card(card(r, mode), held[r["run"]]) for r in groups["held"])
+    if "postponed" in groups:
+        answer["postponed_with_work"] = [r["task"]["id"] for r in groups["postponed"]]
+    others = [{"role": role, "run": run_id, "worker_ref": worker.get("ref", "")}
+              for (role, run_id), worker in module_workers(record).items()]
+    if others:
+        answer["other_workers"] = others
+    late = overdue_workers(record)
+    return answer | ({"overdue": late} if late else {}) | module_status(record)
+
+
+def task_status(settings, record, task_id):
+    mode, tasks, delivered = owner_mode(record), list_or_nothing(settings), delivery_stages(record)
+    runs = record.runs(task_id)
+    if not runs:
+        return {"task": task_id, "mode": mode, "outcome": "This task has not been started."}
+    state = seen_now(runs[-1], tasks, delivered)
+    answer, held = card(state, mode), held_runs(record, tasks).get(state["run"])
+    if held:
+        answer = held_card(answer, held)
+    if state["stage"] == "verified" and state["run"] in delivered:
+        out, batch = delivered[state["run"]]
+        answer |= {"delivery": f"{out} in batch {batch}",
+                   "next": "Nothing more to do for this task." if out == "merged" else f"Run: kaz ci --batch {batch}"}
+    recent = [f"{rec.local_time(e['time'])} {e['actor']}: {short(e['summary'], 160)}" for e in record.events(task=task_id)[-6:]]
+    return answer | {"mode": mode, "recent": recent}
+
+
+def since_time(date):
+    try:
+        return rec.day_start(date) if date else None
+    except ValueError:
+        raise Hold("--since needs a date like 2026-01-31") from None
+
+
+def report(settings, record, since=None):
+    start, tasks, delivered = since_time(since), list_or_nothing(settings), delivery_stages(record)
+    runs = {r["run"]: seen_now(r, tasks, delivered) for r in record.runs()}
+    starts = worker_starts(record, start)
+
+    def row(state):
+        return {"task": state["task"]["id"], "title": state["task"]["title"], "rev": state["task"]["rev"]}
+
+    def rows(stage, kind):
+        """Runs now in this stage that had this event in the period."""
+        when = {e["run"]: e["time"] for e in record.events(since=start, kinds=(kind,)) if e["run"] in runs}
+        return [(row(runs[run]) | {"when": rec.local_time(time)}, runs[run])
+                for run, time in when.items() if runs[run]["stage"] == stage]
+
+    parked_at = {e["run"]: rec.local_time(e["time"]) for e in record.events(kinds=("parked",))}
+    return {
+        "since": since or "the beginning", "mode": owner_mode(record),
+        "achieved": [one | {"candidate": r["candidate"], "ref": r["ref"], "delivery": delivered.get(r["run"], ("not published",))[0],
+                            "worker_starts": starts["by_task"].get(one["task"], 0)} for one, r in rows("verified", "verified")],
+        # Whatever still waits is shown, however long ago it was parked.
+        "waiting_for_owner": [row(r) | {"run": r["run"], "why": short(r["outcome"], 500), "since": parked_at[r["run"]]}
+                              for r in runs.values() if r["stage"] == "parked" and not is_postponed(r, tasks)],
+        "dropped": [one | {"why": short(r["outcome"])} for one, r in rows("dropped", "decision")],
+        "superseded": [one | {"why": r["outcome"]} for one, r in rows("superseded", "verified")],
+        "worker_starts": starts,
+    } | module_status(record, start or "")
+
+
+def worker_starts(record, start):
+    """Handoffs, plus the times a worker was started again for the same handoff."""
+    by_task, by_provider = {}, {}
+    for e in record.events(since=start, kinds=("sent", "worker")):
+        if (e["kind"] == "sent" and not e["data"].get("update")) or e["data"].get("restart"):
+            provider = e["data"].get("providerInstanceId", "not known")
+            by_task[e["task"]] = by_task.get(e["task"], 0) + 1
+            by_provider[provider] = by_provider.get(provider, 0) + 1
+    return {"total": sum(by_task.values()), "by_task": by_task, "by_provider": by_provider}
+
+
+def points_of(event):
+    """What the gate, the reviewer or a blocked BUILD actually said, short enough to pass on."""
+    data = event["data"]
+    if event["kind"] in ("gate", "verdict"):
+        found = data.get("findings", [])
+    elif event["kind"] == "received" and event["actor"] == "build":
+        found = [data.get("result", {}).get("blocked", "")]
+    else:
+        found = []
+    return [f"{n}. {short(text, 600)}" for n, text in enumerate(filter(str.strip, found), 1)]
+
+
+def history(record, task_id=None, full=False, limit=None, kinds="", since=None):
+    """One task's story in order, or everything that happened, newest first."""
+    wanted = tuple(filter(None, (kind.strip() for kind in kinds.split(","))))
+    unknown = [kind for kind in wanted if kind not in rec.KINDS]
+    require(not unknown, f"There is no event kind {', '.join(unknown)}. The kinds are: {', '.join(sorted(rec.KINDS))}")
+    require(limit is None or limit > 0, "--limit needs a number above 0")
+    keys = (() if task_id else ("task",)) + ("rev", "run", "actor", "kind", "summary") + (("data",) if full else ())
+    events = record.events(task=task_id, since=since_time(since), kinds=wanted, newest=limit or (None if task_id else 200))
+    shown = [{"time": rec.local_time(e["time"])} | {k: e[k] for k in keys}
+             | ({"findings": points_of(e)} if points_of(e) else {}) for e in events]
+    return {"task": task_id, "events": shown} if task_id else {"events": shown[::-1]}
+
+
+def note(settings, record, text):
+    """notes.md is the owner's to edit; the helper only adds lines to it."""
+    text = " ".join(text.split())
+    require(text, "The note is empty")
+    path = Path(settings["home"]) / "notes.md"
+    existing = path.read_text(encoding="utf-8-sig", errors="replace") if path.exists() else "# Project notes\n"
+    if f"- {text}" in existing.splitlines():
+        return {"outcome": "This note was already there.", "file": str(path)}
+    write_file(path, existing.rstrip("\n") + f"\n- {text}\n")
+    record.write([rec.event("note", "owner", text)])
+    return {"outcome": "Noted. Every later BUILD brief includes it.", "file": str(path)}
+
+
+# ---------------------------------------------------------------- setup
 
 def check(settings):
-    tasks = load_tasks(settings["tasks"])
-    repo = Repo(settings["project"])
-    base = repo.git("rev-parse", "--verify", "refs/heads/" + settings["target"] + "^{commit}")
-    ready = [t["id"] for t in tasks.values() if t["state"] == "ready" and t["criteria"] and t["areas"]]
+    tasks = task_list.load(settings["tasks"])
+    base = target_tip(settings, Repo(settings["project"]))
+    for module in command_modules()[0].values():
+        if hasattr(module, "check_settings"):
+            module.check_settings(settings)
     return {"ok": True, "project": settings["project"], "target": settings["target"], "base": base,
-            "tasks": len(tasks), "runnable": ready,
-            "roles": {k: v["instanceId"] + " / " + v["model"] for k, v in settings["roles"].items()},
+            "tasks": len(tasks), "runnable": task_list.eligible(tasks, {}, settings).start,
+            "roles": {k: v["instanceId"] + " / " + v["model"] for k, v in settings["roles"].items() if v and v.get("instanceId")},
             "checks": [c["name"] for c in settings["checks"]], "regression": bool(settings["regression"])}
+
+
+def doctor(settings_path):
+    """Look, change nothing. Each part is reported on its own, so one problem does not hide another."""
+    def look(action):
+        try:
+            return action()
+        except (Hold, task_list.TaskError, OSError, sqlite3.Error) as exc:
+            return f"PROBLEM: {exc}"
+
+    here = Path.cwd()
+    answer = {
+        "settings": "valid", "git": look(lambda: run_git(["version"], cwd=str(HERE)).strip()),
+        "session_folder": str(here), "modules": module_health(),
+        # What may influence an agent session started in this folder.
+        "instruction_files": [str(folder / name) for folder in (here, *here.parents) for name in AGENT_FILES
+                              if (folder / name).is_file()]}
+    try:
+        settings = load_settings(settings_path)
+    except Hold as exc:
+        return answer | {"settings": f"PROBLEM: {exc}"}
+    programs = [item["argv"][0] for item in [*settings["checks"], settings["regression"]] if item]
+    return answer | {
+        "project": settings["project"], "target": look(lambda: target_branch(settings)),
+        "tasks": look(lambda: f"{len(task_list.load(settings['tasks']))} in {settings['tasks']}"),
+        "home": look(lambda: writable_home(settings)),
+        "programs_not_found": sorted({p for p in programs if not shutil.which(expand([p])[0])}),
+        "changed_since_start": look(lambda: changes_in_open_runs(settings))}
+
+
+def target_branch(settings):
+    commit_id = Repo(settings["project"]).resolve(f"refs/heads/{settings['target']}^{{commit}}")
+    require(commit_id, f"branch {settings['target']} does not exist in the project")
+    return f"{settings['target']} at {commit_id[:10]}"
+
+
+def writable_home(settings):
+    place = Path(settings["home"])
+    while not place.is_dir() and place != place.parent:  # not there yet: the first command creates it
+        place = place.parent
+    with tempfile.TemporaryFile(dir=place):
+        return settings["home"]
+
+
+def changes_in_open_runs(settings):
+    if not record_path(settings).exists():
+        return []
+    with rec.Record(record_path(settings)) as record:
+        found = [tool_changes(settings, r) for r in record.runs() if r["stage"] not in FINISHED]
+    return [text for text in found if text]
 
 
 def detect(project):
@@ -661,42 +1867,248 @@ def _force_remove(func, path, _):
     func(path)
 
 
+def remove_tree(folder):
+    """Delete a folder, read-only files included, as Git leaves them on Windows."""
+    shutil.rmtree(folder, onexc=_force_remove)
+
+
+def work_folder(settings, name):
+    return Path(settings["home"]) / "work" / name
+
+
 def _reset(folder):
     if folder.exists():
-        shutil.rmtree(folder, onerror=_force_remove)
+        remove_tree(folder)
     folder.mkdir(parents=True)
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(prog="kaz")
-    parser.add_argument("command", choices=["prepare", "gate", "verdict", "workflow", "check", "detect"])
-    parser.add_argument("--settings")
-    parser.add_argument("--project")
-    parser.add_argument("--out")
+def discard(folder):
+    """Remove a temporary folder if possible. A program that still holds it open is no reason to fail."""
+    with contextlib.suppress(OSError):
+        remove_tree(folder)
+
+
+# ---------------------------------------------------------------- command modules
+
+def command_modules():
+    """({name: module}, {name: what is wrong}) for the optional modules beside this file."""
+    ready, broken = {}, {}
+    for name in MODULES:
+        if not (HERE / f"{name}.py").is_file():
+            continue
+        try:
+            module = importlib.import_module(name)
+            for command, (add_arguments, handler) in module.COMMANDS.items():
+                require(callable(add_arguments) and callable(handler), f"{command} is not complete")
+            ready[name] = module
+        except Exception as exc:  # whatever is wrong in there, the other commands must keep working
+            broken[name] = f"PROBLEM: {type(exc).__name__}: {exc}"
+    return ready, broken
+
+
+def module_health():
+    ready, broken = command_modules()
+    return {name: "ready" if name in ready else broken.get(name, "not installed") for name in MODULES}
+
+
+def add_module_commands(commands):
+    for module in command_modules()[0].values():
+        for name, (add_arguments, handler) in module.COMMANDS.items():
+            if name in commands.choices:
+                continue  # the commands of this file cannot be replaced
+            command = commands.add_parser(name, help=getattr(module, "HELP", {}).get(name))
+            add_settings_option(command)
+            add_arguments(command)
+            command.set_defaults(module_handler=handler)
+
+
+# ---------------------------------------------------------------- command line
+
+def add_settings_option(command):
+    # Left out here, a value given before the command stays in force.
+    command.add_argument("--settings", default=argparse.SUPPRESS, help="the settings file")
+
+
+def parse_arguments(argv):
+    parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command != "detect" and not args.settings:
+        parser.error("--settings is required")
+    return args
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="kaz")
+    parser.add_argument("--settings", help="the settings file; also accepted after the command")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def add(name, handler, help_text):
+        command = commands.add_parser(name, help=help_text)
+        add_settings_option(command)
+        command.set_defaults(handler=handler)
+        return command
+
+    add("next", lambda s, r, a: next_tasks(s, r), "what can start now, and why the rest cannot")
+    add("list", lambda s, r, a: list_tasks(s, r), "the whole task list as text")
+    add_list_edits(add)
+    add_run_commands(add)
+
+    command = add("pause", lambda s, r, a: pause(r, a.stop), "start nothing new")
+    command.add_argument("--stop", action="store_true", help="also stop the running work")
+    add("continue", lambda s, r, a: lift_pause(r), "lift a pause or a stop")
+    command = add("mode", lambda s, r, a: set_mode(r, a.wanted), "show or set whether tasks start without asking")
+    choice = command.add_mutually_exclusive_group()
+    choice.add_argument("--run-until-blocked", dest="wanted", action="store_const", const="run_until_blocked")
+    choice.add_argument("--single", dest="wanted", action="store_const", const="single")
+    add("overdue", lambda s, r, a: overdue(r), "workers that are over their time")
+    command = add("status", lambda s, r, a: status(s, r, a.task), "where the runs stand")
+    command.add_argument("--task", metavar="ID")
+    command = add("report", lambda s, r, a: report(s, r, a.since), "what was achieved and what it cost")
+    command.add_argument("--since", metavar="YYYY-MM-DD")
+    command = add("history", lambda s, r, a: history(r, a.task, a.full, a.limit, a.kinds, a.since),
+                  "the story of one task, or without --task the latest of everything")
+    command.add_argument("--task", metavar="ID")
+    command.add_argument("--limit", type=int, metavar="N", help="only the newest N (200 without --task)")
+    command.add_argument("--kinds", default="", metavar="A,B", help="only these kinds of events")
+    command.add_argument("--since", metavar="YYYY-MM-DD")
+    command.add_argument("--full", action="store_true", help="include every brief and result")
+    command = add("note", lambda s, r, a: note(s, r, a.text), "remember something about the project")
+    command.add_argument("text")
+    add("check", lambda s, r, a: check(s), "validate settings and task list")
+
+    # These two must work before there are valid settings, so they get neither settings nor record.
+    command = commands.add_parser("doctor", help="show what the tool sees")
+    add_settings_option(command)
+    command.set_defaults(alone=lambda a: doctor(a.settings))
+    command = commands.add_parser("detect", help="propose test commands for a project")
+    command.add_argument("--project", required=True)
+    command.set_defaults(alone=lambda a: detect(a.project))
+    add_module_commands(commands)
+    return parser
+
+
+def add_list_edits(add):
+    def add_edit(name, what, edit, help_text):
+        def handler(settings, record, args):
+            return edit_list(settings, record, args, what(args), lambda book: edit(book, args))
+        command = add(name, handler, help_text)
+        command.add_argument("task", metavar="ID")
+        return command
+
+    command = add_edit("postpone", lambda a: f"Postponed until {a.until}" if a.until else "Postponed",
+                       lambda book, a: book.postpone(a.task, a.until), "set a task aside")
+    command.add_argument("--until", metavar="YYYY-MM-DD", help="the day it returns by itself")
+    add_edit("resume", lambda a: "Resumed", lambda book, a: book.resume(a.task), "bring a postponed task back")
+    command = add_edit("move", lambda a: f"Moved before {a.before}", lambda book, a: book.move(a.task, a.before),
+                       "change the order")
+    command.add_argument("--before", metavar="ID", required=True)
+    command = add_edit("skip", lambda a: "Skipped, with everything that needs it" if a.cascade else "Skipped",
+                       lambda book, a: book.skip(a.task, a.cascade), "leave a task out until it is resumed")
+    command.add_argument("--cascade", action="store_true", help="also everything that needs it")
+    add_edit("done", lambda a: "Marked done", lambda book, a: book.mark_done(a.task), "mark a task as finished")
+
+
+def add_run_commands(add):
+    def add_for_run(name, step, help_text):
+        def handler(settings, record, args):
+            with open_run(settings, record, args.run) as run:
+                return step(run, args)
+        command = add(name, handler, help_text)
+        command.add_argument("--run", required=True)
+        return command
+
+    command = add("prepare", lambda s, r, a: prepare(s, r, a.task, a.reuse, a.force), "start a task")
+    command.add_argument("--task", metavar="ID", required=True)
+    command.add_argument("--reuse", metavar="RUN", help="continue from the working copy of an earlier run")
+    command.add_argument("--force", action="store_true", help="the owner wants it now although kaz next says no")
+
+    def sent(settings, record, args):
+        if args.role in MODULE_ROLES:
+            return remember_module_worker(settings, record, args.role, args.run, args.ref)
+        with open_run(settings, record, args.run) as run:
+            return remember_worker(run, args.role, args.ref)
+
+    command = add("sent", sent, "remember which worker was started")
+    command.add_argument("--run", required=True)
+    command.add_argument("--role", required=True, choices=WORKING + MODULE_ROLES)
+    command.add_argument("--ref", required=True, help="how to find the worker again, such as its task id")
+
+    command = add_for_run("failed", lambda run, a: worker_failed(run, a.role, a.reason, a.provider_limit),
+                          "a worker could not do its work")
+    command.add_argument("--role", required=True, choices=WORKING)
+    command.add_argument("--reason", required=True, help="what happened, such as the provider's own message")
+    command.add_argument("--provider-limit", action="store_true", help="the provider refuses work for now, such as a quota")
+
+    add_for_run("gate", lambda run, a: gate(run), "verify BUILD's work")
+    add_for_run("verdict", lambda run, a: verdict(run), "read the reviewer's result")
+
+    command = add_for_run("decide", lambda run, a: decide(
+        run, reason=a.reason, allow_areas=a.allow_area or (), accept=a.accept_finding or (), criteria=a.criteria or "",
+        drop=a.drop), "record the owner's decision")
+    choice = command.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--allow-area", nargs="+", action="extend", metavar="PATH", help="this run may also change these")
+    choice.add_argument("--accept-finding", nargs="+", action="extend", type=int, metavar="N", help="fine as it is")
+    choice.add_argument("--criteria", metavar="TEXT", help="new acceptance criteria for this run")
+    choice.add_argument("--continue", action="store_true", help="try again with the owner's answer")
+    choice.add_argument("--drop", action="store_true", help="give this run up")
+    command.add_argument("--reason", required=True, help="the owner's words")
+
+
+def record_path(settings):
+    return Path(settings["home"]) / "record.db"
+
+
+def open_record(settings):
+    """The record as a context manager, for commands that live in a module."""
+    return rec.Record(record_path(settings))
+
+
+def stopped(settings, args, exc):
+    """The answer when a command could not do its work. Recorded when there is a record to use."""
+    hold = exc if isinstance(exc, Hold) else Hold(str(exc))
+    reason, batch = str(hold), getattr(args, "batch", None)
+    task, rev, run_id = getattr(args, "task", None), None, getattr(args, "run", None)
+    answer = ({"task": task} if task else {}) | ({"batch": batch} if batch else {})
+    if settings:
+        with contextlib.suppress(sqlite3.Error, OSError), rec.Record(record_path(settings)) as record:
+            state = record.run(run_id) if run_id else None
+            if state:
+                task, rev = state["task"]["id"], state["task"]["rev"]
+                answer = {"task": task, "title": state["task"]["title"], "rev": rev, "run": run_id}
+            record.write([rec.event("hold", "helper", reason, task=task, rev=rev, run=run_id,
+                                    data={"command": args.command} | ({"batch": batch} if batch else {}))])
+    return answer | {"stage": "hold", "outcome": reason, "who_next": hold.who, "next": hold.next}
+
+
+def answer_to(args):
     settings = None
     try:
-        if args.command == "detect":
-            require(args.project, "Give --project with the folder to read")
-            sys.stdout.write(json.dumps(detect(args.project), ensure_ascii=False, indent=1))
-            return 0
-        require(args.settings, "Give --settings with the settings file")
+        if hasattr(args, "alone"):
+            return args.alone(args)
         settings = load_settings(args.settings)
-        if args.command == "workflow":
-            require(args.out, "Give --out with the workflow file to write")
-            answer = write_workflow(args.settings, args.out)
-        elif args.command == "check":
-            answer = check(settings)
-        else:
-            data = json.load(sys.stdin)
-            answer = {"prepare": prepare, "gate": gate, "verdict": verdict}[args.command](settings, data)
+        if hasattr(args, "module_handler"):
+            return args.module_handler(settings, args)
+        with open_record(settings) as record:
+            return args.handler(settings, record, args)
+    except Busy:
+        return {"stage": "busy", "outcome": "Another command is still working on this.", "who_next": "orchestrator",
+                "next": "Wait, then run the same command again."}
     except Hold as exc:
-        answer = {"hold": str(exc)}
-        if settings:
-            log(settings, "hold", command=args.command, reason=str(exc))
-    sys.stdout.write(json.dumps(answer, ensure_ascii=False))
+        return stopped(settings, args, exc)
+    except task_list.TaskError as exc:
+        return stopped(settings, args, " ".join(exc.problems))
+    except OSError as exc:
+        return stopped(settings, args, f"A file could not be used: {exc}")
+    except sqlite3.Error as exc:
+        return stopped(None, args, f"The record in the home folder cannot be used: {exc}")
+
+
+def main(argv=None):
+    json.dump(answer_to(parse_arguments(argv)), sys.stdout, ensure_ascii=False, indent=1)
+    sys.stdout.write("\n")
     return 0
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")  # titles may use any script, whatever the console's code page
     sys.exit(main())
