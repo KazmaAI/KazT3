@@ -6,11 +6,14 @@ Standard library only.
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,20 +24,28 @@ HERE = Path(__file__).resolve().parent
 # Isolated mode (python -I) does not put the script's own folder on the import path.
 sys.path.insert(0, str(HERE))
 import intake  # noqa: E402
+import minimum  # noqa: E402
 import tasks as tasklist  # noqa: E402
 from tasks import TaskError  # noqa: E402
 
-MIN_PYTHON = (3, 10)
+MIN_PYTHON = minimum.MINIMUM_PYTHON
+PUBLISH_GIT = (2, 40)  # combining tasks into one batch needs `git merge-tree --merge-base`
 CLEAN_INSTANCE = "kazOrchestrator"
 CLEAN_NAME = "KazT3 Orchestrator"
-ROLES = ("orchestrator", "build", "check", "audit")
+ROLES = ("orchestrator", "build", "check", "scout", "audit")
+OPTIONAL_ROLES = ("scout", "audit")
 ROLE_HELP = {
     "orchestrator": "Passes work around and reports to you. It never writes or reviews code.",
     "build": "Writes the change in its own private copy of the project.",
     "check": "Reviews BUILD's change. Must be a different provider from BUILD.",
-    "audit": "An extra, independent review. Leave the provider empty if you do not want one.",
+    "scout": "Optional. Reads your project and proposes “Done when” and areas for draft tasks. With no "
+             "provider here, CHECK's provider and model are used.",
+    "audit": "Optional. An extra reviewer, saved with your settings. This version does not start it on its own.",
 }
-TIMEOUTS = {"build": "45 minutes", "check": "20 minutes", "audit": "20 minutes"}
+TIMEOUTS = {"build": "45 minutes", "check": "20 minutes", "scout": "45 minutes", "audit": "20 minutes"}
+TIME_SUGGESTIONS = ["20 minutes", "45 minutes", "1 hour", "1 hour 30 minutes", "2 hours"]
+ACCESS_CHOICES = {"full-access": "Full access", "auto": "Auto", "auto-accept-edits": "Accept edits only",
+                  "approval-required": "Ask each time"}
 
 # Suggestions only: every field stays free text, because providers add models all the time.
 MODEL_SUGGESTIONS = {
@@ -53,6 +64,11 @@ PROVIDER_CLIS = {"claude": "claudeAgent", "codex": "codex", "agy": "antigravity"
 INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude", ".agents", ".mcp.json")
 PUBLISH_CHOICES = {"batch": "Ask me once for each batch", "task": "Ask me for every task",
                    "auto": "Publish without asking"}
+PUBLISH_ALIASES = {"per_batch": "batch", "per_task": "task", "automatic": "auto"}  # the helper takes these too
+MERGE_METHODS = {"merge": "Merge commit (keeps every commit)", "squash": "Squash into one commit",
+                 "rebase": "Rebase (commits added on top)"}
+ROUTINE_KINDS = {"fix": "Fixes", "finish": "Finishing unfinished work"}
+PROOF_KINDS = {"fix": "Fixes", "finish": "Finishing tasks", "new": "New features"}
 STATE_WORDS = {"ready": "Ready", "needs_you": "Needs you", "not_set_up": "Not set up"}
 
 
@@ -188,18 +204,28 @@ def _item(key, name, state, detail, purpose, how=""):
     return {"id": key, "name": name, "state": state, "detail": detail, "purpose": purpose, "how": how}
 
 
+def python_item(version=None):
+    """Whether this Python will do, in the words of `minimum`, which is the one place that decides."""
+    version = tuple(version or sys.version_info[:3])
+    problem = minimum.problem(version)
+    return _item("python", "Python", "needs_you" if problem else "ready",
+                 problem or "Version " + ".".join(map(str, version)),
+                 "Runs this window and the helper that keeps the rules.",
+                 "Install the newest Python from python.org, then start KazT3 again." if problem else "")
+
+
 def prerequisites(env):
     """Read-only look at what KazT3 needs. Nothing is installed or changed."""
-    items = []
-    version = ".".join(map(str, sys.version_info[:3]))
-    items.append(_item("python", "Python", "ready" if sys.version_info >= MIN_PYTHON else "needs_you",
-                       f"Version {version}", "Runs this window and the helper that keeps the rules.",
-                       "" if sys.version_info >= MIN_PYTHON else "Install Python 3.10 or newer from python.org."))
+    items = [python_item()]
     git = env.which("git")
     found = _version_of(git) if git else ""
+    version = re.search(r"(\d+)\.(\d+)", found)
+    old = bool(version) and (int(version[1]), int(version[2])) < PUBLISH_GIT
     items.append(_item("git", "Git", "ready" if found else "needs_you", found or "Not found",
                        "Gives every worker its own private copy of your project and keeps accepted work.",
-                       "" if found else "Install Git from git-scm.com, then press Check again."))
+                       "Install Git from git-scm.com, then press Check again." if not found else
+                       f"Publishing needs Git {PUBLISH_GIT[0]}.{PUBLISH_GIT[1]} or newer. Update it from "
+                       "git-scm.com before you publish." if old else ""))
     t3 = find_t3(env)
     items.append(_item("t3", "T3 Code", "ready" if t3 else "needs_you", t3 or "Not found",
                        "The desktop app where the Orchestrator runs and starts the workers.",
@@ -259,6 +285,12 @@ def role_from_form(name, form, choices, previous=None):
     role = dict(previous or {})
     role["instanceId"], role["model"] = form["instanceId"].strip(), form["model"].strip()
     driver = driver_of(role["instanceId"], choices)
+    if not driver and previous and previous.get("instanceId") == role["instanceId"]:
+        driver = previous.get("driver", "")
+    if driver:
+        role["driver"] = driver
+    else:
+        role.pop("driver", None)
     others = [o for o in role.get("options") or [] if o.get("id") not in EFFORT_OPTION.values()]
     if form.get("effort", "").strip():
         others.append({"id": EFFORT_OPTION.get(driver, "effort"), "value": form["effort"].strip()})
@@ -267,6 +299,10 @@ def role_from_form(name, form, choices, previous=None):
     else:
         role.pop("options", None)
     if name in TIMEOUTS:
+        if form.get("timeout", "").strip():
+            role["timeout"] = form["timeout"].strip()
+        if form.get("access", "").strip():
+            role["runtimeMode"] = form["access"].strip()
         role.setdefault("timeout", TIMEOUTS[name])
         # An unattended worker must not stop to ask; it can never exceed the Orchestrator's own access.
         role.setdefault("runtimeMode", "full-access")
@@ -291,8 +327,14 @@ def default_roles(choices):
     roles = {"orchestrator": role("orchestrator", CLEAN_INSTANCE, "claudeAgent"),
              "build": role("build", *build), "check": role("check", *check)}
     if check[0]:
-        roles["audit"] = role("audit", *check)
+        roles.update({name: role(name, *check) for name in OPTIONAL_ROLES})
     return roles
+
+
+def time_seconds(text):
+    """The length of a time such as "45 minutes" or "1 hour 30 minutes", read as the helper reads it."""
+    found = re.findall(r"(\d+)\s*(h|m|s)[a-z]*", str(text).casefold())
+    return sum(int(number) * {"h": 3600, "m": 60, "s": 1}[unit] for number, unit in found)
 
 
 def role_problems(roles, choices):
@@ -301,16 +343,22 @@ def role_problems(roles, choices):
         role = roles.get(name) or {}
         if not role.get("instanceId") or not role.get("model"):
             problems.append(f"Choose a provider and a model for {name.upper()}.")
-    audit = roles.get("audit") or {}
-    if audit.get("instanceId") and not audit.get("model"):
-        problems.append("Choose a model for AUDIT, or clear its provider to leave AUDIT out.")
-    build, check = (roles.get("build") or {}).get("instanceId"), (roles.get("check") or {}).get("instanceId")
-    if build and check:
-        same = build == check or (driver_of(build, choices) and driver_of(build, choices) == driver_of(check, choices))
-        if same:
+    for name in OPTIONAL_ROLES:
+        role = roles.get(name) or {}
+        if role.get("instanceId") and not role.get("model"):
+            problems.append(f"Choose a model for {name.upper()}, or clear its provider to leave {name.upper()} out.")
+    for name in TIMEOUTS:
+        role = roles.get(name) or {}
+        if role.get("instanceId") and role.get("timeout") and not time_seconds(role["timeout"]):
+            problems.append(f"Write the time limit of {name.upper()} like “45 minutes” or “1 hour”.")
+    build, check = (roles.get("build") or {}), (roles.get("check") or {})
+    first, second = build.get("instanceId"), check.get("instanceId")
+    if first and second:
+        drivers = [driver_of(one["instanceId"], choices) or one.get("driver", "") for one in (build, check)]
+        if first == second or (drivers[0] and drivers[0] == drivers[1]):
             problems.append("BUILD and CHECK must be on different providers, so the reviewer does not share "
                             "the builder's blind spots. Change one of them.")
-    for name in ("build", "check", "audit"):
+    for name in TIMEOUTS:
         if (roles.get(name) or {}).get("instanceId") == CLEAN_INSTANCE:
             problems.append(f"{name.upper()} cannot use {CLEAN_NAME}: that profile is not allowed to edit. "
                             "Choose another provider.")
@@ -413,6 +461,12 @@ def create_home(home, project, env):
 
 # ---------------------------------------------------------------- settings
 
+def default_delivery():
+    return {"remote": "origin", "branch_prefix": "kazt3/", "batch_size": 5, "pre_publish": None,
+            "merge_method": "merge", "routine": {"max_changed_lines": 200, "kinds": ["fix", "finish"]},
+            "ci": {"rerun_failed": 1, "required_checks": []}, "gh": ["gh"]}
+
+
 def default_settings():
     return {
         "home": "", "project": "", "target": "main", "tasks": "", "work_dir": "",
@@ -420,15 +474,28 @@ def default_settings():
         "checks": [], "regression": None, "test_paths": [], "require_regression_for": ["fix"],
         "protected": [".github/", "**/*.lock"], "never_publish": [], "max_changed_lines": 800,
         "limits": {"repairs": 3, "starts": 10}, "parallel": 2, "features_wait_for_fixes": False,
-        "publish": "batch", "auto_merge": False, "build_notes": "",
+        "publish": "batch", "auto_merge": False, "delivery": default_delivery(), "build_notes": "",
     }
 
 
 def merge(saved):
-    """Saved settings over the defaults. Keys the window does not know are kept as they are."""
-    merged = {**default_settings(), **(saved or {})}
+    """Saved settings over the defaults, as a separate copy. Keys the window does not know are kept."""
+    saved = copy.deepcopy(saved or {})
+    merged = {**default_settings(), **saved}
     merged["limits"] = {**default_settings()["limits"], **(merged.get("limits") or {})}
     merged["roles"] = dict(merged.get("roles") or {})
+    delivery = dict(saved.get("delivery") or {})
+    for key in ("publish", "auto_merge"):  # the helper also reads these from the block; the top level wins
+        if key in delivery:
+            value = delivery.pop(key)
+            if key not in saved:
+                merged[key] = value
+    merged["publish"] = PUBLISH_ALIASES.get(str(merged["publish"]), merged["publish"])
+    block = default_delivery()
+    for name in ("routine", "ci"):
+        block[name].update(delivery.pop(name, None) or {})
+    block.update(delivery)
+    merged["delivery"] = block
     return merged
 
 
@@ -461,8 +528,30 @@ def rule_problems(cfg):
     problems += _whole(limits.get("repairs"), 0, 3, "Repairs per task")
     problems += _whole(limits.get("starts"), 1, 100, "Worker starts per task")
     problems += _whole(cfg.get("parallel"), 1, 8, "Tasks at the same time")
-    if cfg.get("publish") not in PUBLISH_CHOICES:
+    return problems
+
+
+def delivery_problems(cfg):
+    """The same rules the helper applies to delivery, in words for the window."""
+    block = merge(cfg)["delivery"]
+    routine, ci, before = block["routine"], block["ci"], block["pre_publish"]
+    problems = []
+    if PUBLISH_ALIASES.get(str(cfg.get("publish")), cfg.get("publish")) not in PUBLISH_CHOICES:
         problems.append("Choose when KazT3 asks before publishing.")
+    if not re.fullmatch(r"[A-Za-z0-9_][\w./-]*", str(block["remote"])):
+        problems.append("Choose the Git remote to publish to, such as origin.")
+    if not re.fullmatch(r"([A-Za-z0-9_][\w-]*/?)*", str(block["branch_prefix"])):
+        problems.append("The branch prefix can have letters, digits, - and _, with single slashes between, "
+                        "such as kazt3/.")
+    problems += _whole(block["batch_size"], 1, 50, "Tasks in one batch")
+    if block["merge_method"] not in MERGE_METHODS:
+        problems.append("Choose how a pull request is merged.")
+    problems += _whole(routine.get("max_changed_lines"), 0, 100_000, "The line limit of a routine change")
+    problems += _whole(ci.get("rerun_failed"), 0, 10, "The number of CI re-runs")
+    if before is not None and not (isinstance(before, dict) and before.get("argv")):
+        problems.append("The check before publishing needs a command. Clear the field to have no check.")
+    if not block["gh"]:
+        problems.append("Give the GitHub CLI command, normally gh.")
     return problems
 
 
@@ -489,7 +578,8 @@ def settings_problems(cfg, choices):
         problems.append(f"The branch “{cfg.get('target')}” does not exist. Choose one of the project's branches.")
     if not cfg.get("home"):
         problems.append("Choose the KazT3 folder.")
-    return problems + test_problems(cfg) + role_problems(cfg.get("roles") or {}, choices) + rule_problems(cfg)
+    return (problems + test_problems(cfg) + role_problems(cfg.get("roles") or {}, choices) + rule_problems(cfg)
+            + delivery_problems(cfg))
 
 
 def save_settings(cfg, choices):
@@ -497,8 +587,12 @@ def save_settings(cfg, choices):
     problems = settings_problems(cfg, choices)
     if problems:
         raise SetupError("\n".join(problems))
-    saved = dict(cfg)
-    saved["roles"] = {name: role for name, role in cfg["roles"].items() if role.get("instanceId")}
+    saved = merge(cfg)
+    saved["roles"] = {}
+    for name, role in cfg["roles"].items():
+        if role.get("instanceId"):
+            driver = driver_of(role["instanceId"], choices)
+            saved["roles"][name] = {**role, "driver": driver} if driver else dict(role)
     path = settings_path(cfg["home"])
     _save_text(path, json.dumps(saved, indent=2, ensure_ascii=False) + "\n", "The settings")
     return path
@@ -511,7 +605,7 @@ def read_setup(home):
     except SetupError:
         data = {}  # only remembered answers, so starting them again is safe
     return {"draft": data.get("draft") or {}, "profile": data.get("profile") or "",
-            "confirmed": data.get("confirmed") or {}}
+            "confirmed": data.get("confirmed") or {}, "made_profile": data.get("made_profile") or ""}
 
 
 def save_setup(home, setup):
@@ -752,41 +846,179 @@ def task_rows(cfg, answers=()):
     return [{**tasks[key], "status": one["reason"]} for key, one in picked.status.items()]
 
 
-def log_entries(data, task="", problems_only=True):
-    """Failures, holds and decisions found anywhere in a report or history answer, newest first."""
-    routine = ("start", "sent", "worker", "received", "note", "clean", "verified", "paused", "continued")
-    bad = ("fail", "hold", "not accepted", "reject", "back", "park", "block")
-    entries = []
-    for parent, one, key in _walk(data):
-        keys = ("summary", "why", "reason", "outcome", "message")
-        summary = next((one[k] for k in keys if isinstance(one.get(k), str) and one[k]), None)
-        if not summary or (parent in ("", "data", "result") and not (one.get("kind") or one.get("event"))):
-            continue
-        kind = str(one.get("kind") or one.get("event") or parent).lower()
-        kind = {"waiting_for_owner": "parked"}.get(kind, kind)
-        if task and key and key != task:
-            continue
-        if problems_only and kind in routine:
-            continue
-        # A gate or a verdict matters here only when it did not pass.
-        if problems_only and kind in ("gate", "verdict") and not any(word in summary.lower() for word in bad):
-            continue
-        when = str(next((one[k] for k in ("time", "when", "since", "at", "date") if one.get(k)), ""))
-        entries.append({"time": when, "task": key or task, "kind": kind, "summary": summary,
-                        "detail": render(one)})
-    return sorted(reversed(entries), key=lambda e: e["time"], reverse=True)
+def _rows(answer, key):
+    """A list of dicts from a helper answer, or nothing when the answer is not what was expected."""
+    value = answer.get(key) if isinstance(answer, dict) else None
+    return [one for one in value if isinstance(one, dict)] if isinstance(value, list) else []
 
 
-def tasks_with_history(report, status):
-    """Ids of every task a worker was ever started for, so their histories can be read."""
-    found = []
-    for answer in (status, report):
-        for _, one, _ in _walk(answer):
-            if isinstance(one.get("task"), str):
-                found.append(one["task"])
-            if isinstance(one.get("by_task"), dict):
-                found.extend(str(key) for key in one["by_task"])
-    return list(dict.fromkeys(found))
+# -------- the log
+
+LOG_LIMIT = 200
+LOG_VIEWS = {
+    "Failures and holds": ("gate", "verdict", "ci", "hold", "failed", "parked", "repair", "left_out", "ejected",
+                           "closed"),
+    "Decisions": ("decision", "paused", "continued", "mode", "note"),
+    "Everything": (),
+}
+LOG_PERIODS = {"All time": None, "Today": 0, "Last 7 days": 6, "Last 30 days": 29}
+KIND_WORDS = {
+    "start": "Started", "sent": "Handed over", "worker": "Worker", "received": "Result", "gate": "Tests",
+    "verdict": "Review", "repair": "Sent back", "decision": "Your decision", "parked": "Needs you", "hold": "On hold",
+    "verified": "Verified", "superseded": "Replaced", "failed": "Failed", "paused": "Paused",
+    "continued": "Continued", "mode": "Run mode", "note": "Note", "clean": "Cleanup", "scout": "SCOUT",
+    "batch": "Batch", "left_out": "Left out", "published": "Published", "ci": "CI", "ejected": "Taken out",
+    "merged": "Merged", "closed": "Closed",
+}
+
+
+def history_args(task="", view="Failures and holds", period="All time", today=None):
+    """The arguments of the one `history` call that answers what the Log tab asks."""
+    args = ["--limit", str(LOG_LIMIT)]
+    if task:
+        args += ["--task", task]
+    if LOG_VIEWS[view]:
+        args += ["--kinds", ",".join(LOG_VIEWS[view])]
+    if LOG_PERIODS[period] is not None:
+        day = (today or dt.date.today()) - dt.timedelta(days=LOG_PERIODS[period])
+        args += ["--since", day.isoformat()]
+    return args
+
+
+def _passed(kind, summary):
+    """A test run, review or CI look that found nothing wrong."""
+    return (kind == "gate" and summary == "Passed" or kind == "verdict" and summary.startswith("PASS")
+            or kind == "ci" and bool(re.search(r"CI is green(?!;)|CI is running|no check yet", summary)))
+
+
+def log_rows(data, view="Failures and holds"):
+    """One row per event of a `history` answer, newest first."""
+    events = _rows(data, "events")
+    task = data.get("task") if isinstance(data, dict) else None
+    if task:  # the story of one task comes oldest first
+        events = events[::-1]
+    rows = []
+    for event in events:
+        kind, summary = str(event.get("kind", "")), str(event.get("summary", ""))
+        if view == "Failures and holds" and _passed(kind, summary):
+            continue
+        key = str(event.get("task") or task or "")
+        rows.append({"time": str(event.get("time", "")), "task": key, "kind": KIND_WORDS.get(kind, kind),
+                     "summary": summary, "detail": render({**event, **({"task": key} if key else {})})})
+    return rows
+
+
+# -------- what waits, and the run mode
+
+def mode_line(status):
+    """(one line, needs attention) about whether new work starts, from a `status` answer."""
+    if not isinstance(status, dict) or "mode" not in status:
+        return "Run mode: not known yet.", False
+    ask = ("keeps starting tasks until nothing can start" if status.get("run_mode") == "run_until_blocked"
+           else "asks you before each new task")
+    state = status.get("mode")
+    if state == "paused":
+        return f"Paused: no new task starts. Run mode: {ask}. Tell the Orchestrator “Continue” to go on.", True
+    if state == "stopped":
+        return f"Stopped: nothing moves. Run mode: {ask}. Tell the Orchestrator “Continue” to go on.", True
+    return f"Not paused. Run mode: {ask}.", False
+
+
+def batch_rows(cfg, report=None, status=None):
+    """Batches of verified work and what each waits for, newest last. Status knows best, so it comes last."""
+    found = {}
+    for answer in (report, status):
+        for one in _rows(answer, "batches"):
+            found[str(one.get("batch", ""))] = one
+    waits = {
+        "publishing": "Publishing" if cfg.get("publish") == "auto" else "Your yes to publish",
+        "the merge": "The merge" if cfg.get("auto_merge") else "Your yes to merge",
+        "a decision about the failed checks": "A decision about the failed checks",
+    }
+    stages = {"proposed": "Ready to publish", "published": "Published", "merged": "Merged"}
+    rows = []
+    for key, one in found.items():
+        waiting = str(one.get("waits_for", ""))
+        url = str(one.get("pull_request", ""))
+        rows.append({"batch": key, "tasks": ", ".join(str(t.get("task", "")) for t in _rows(one, "tasks")),
+                     "stage": stages.get(one.get("stage"), str(one.get("stage", ""))),
+                     "waits": waits.get(waiting, waiting[:1].upper() + waiting[1:]) or "Nothing",
+                     "url": url if url.startswith("https://") else ""})
+    return rows
+
+
+# -------- reliability
+
+def flaky_rows(data):
+    """(check, failed then passed, failed for real, not known yet, last seen), in the helper's ranking."""
+    return [(str(one.get("check", "")), one.get("flaky", 0), one.get("failed", 0), one.get("not_known_yet", 0),
+             str(one.get("last", ""))) for one in _rows(data, "checks")]
+
+
+def attention_rows(status):
+    """(task, what is wrong, detail) for workers over their time and work on hold."""
+    rows = []
+    for one in _rows(status, "overdue"):
+        name = f"{one.get('task', '')}  {one.get('title', '')}".strip()
+        rows.append((name, f"Late: {one.get('minutes', '?')} minutes",
+                     f"Its limit is {one.get('timeout', 'not set')}. Ask the Orchestrator for “Status” so it looks "
+                     "at this worker."))
+    for one in _rows(status, "held"):
+        name = f"{one.get('task', '')}  {one.get('title', '')}".strip()
+        rows.append((name, "On hold", str(one.get("outcome", ""))))
+    return rows
+
+
+def waiting_count(status):
+    return len(_rows(status, "waiting_for_owner"))
+
+
+# -------- SCOUT
+
+SCOUT_GUIDE = ("The Orchestrator can have a read-only worker (SCOUT) read your project and propose “Done when” and "
+               "areas for these drafts. Say “prepare the list” to the Orchestrator; nothing in your list changes "
+               "until you approve it.")
+SCOUT_PHRASE = "prepare the list"
+
+
+def draft_gaps(path):
+    """(how many drafts, how many of them lack “Done when” or areas). Finished rows are left out, as SCOUT does."""
+    tasks = tasklist.load(path)
+    finished = {entry["id"] for entries in intake.analyse(tasks)["groups"].values() for entry in entries
+                if {p["code"] for p in entry["problems"]} & {"done", "dropped"}}
+    drafts = [t for t in tasks.values() if t["state"] == "draft" and t["id"] not in finished]
+    return len(drafts), sum(1 for t in drafts if not (t["criteria"] and t["areas"]))
+
+
+def scout_view(home, data):
+    """{"line", "proposal"} from a `scout-status` answer: the latest run and its proposal file, if written."""
+    runs = _rows(data, "runs")
+    if not runs:
+        return {"line": "SCOUT has not been asked yet.", "proposal": None}
+    latest = runs[-1]
+    asked = latest.get("asked", 0)
+    if "proposed" in latest:
+        line = (f"Latest run: {asked} draft(s) asked, {latest.get('proposed', 0)} proposed, "
+                f"{latest.get('accepted', 0)} written to your list, {latest.get('refused', 0)} refused.")
+    elif latest.get("stage") == "scout is reading":
+        line = f"SCOUT is reading {asked} draft(s) now."
+    else:
+        line = f"Latest run: {asked} draft(s) asked, no proposal ({latest.get('stage', 'not known')})."
+    left = data.get("left_to_scout")
+    if isinstance(left, int) and left:
+        line += f" {left} draft(s) not looked at yet."
+    proposal = None
+    for run in reversed(runs):
+        if "proposed" not in run:
+            continue
+        named = run.get("proposal")  # the place the helper uses, unless its answer names another
+        candidate = Path(named) if named else Path(home) / "scout" / str(run.get("run", "")) / "proposal.md"
+        if candidate.is_file():
+            proposal = candidate
+            break
+    if proposal:
+        line += f"\nProposal: {proposal}"
+    return {"line": line, "proposal": proposal}
 
 
 def cleanup_preview(result):
@@ -961,6 +1193,224 @@ def list_action(path, action, task_id, until=""):
     raise SetupError(f"Unknown action {action}.")
 
 
+# ---------------------------------------------------------------- delivery
+
+def _without_secrets(url):
+    """A remote address as it may be shown: no user name, password or token."""
+    return re.sub(r"(?<=://)[^/@]*@", "", url).split("?")[0]
+
+
+def remote_list(project):
+    """[(name, address)] of the project's Git remotes."""
+    if not project or not Path(project).is_dir():
+        return []
+    try:
+        names = _git(project, "remote").stdout.split()
+        return [(name, _without_secrets(_git(project, "remote", "get-url", name).stdout.strip())) for name in names]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def remote_state(remotes, chosen):
+    """(tone, one sentence) about where finished work would go."""
+    if not remotes:
+        return "needs_you", ("Publishing is off: this project has no Git remote. To add one, run this in the project "
+                             "folder: git remote add origin <address of your repository>, then press Look again.")
+    address = dict(remotes).get(chosen)
+    if address is None:
+        return "needs_you", f"The project has no remote called “{chosen}”. Choose one from the list."
+    return "ok", f"Finished work is published to {chosen}: {address}"
+
+
+def gh_state(env, argv=("gh",), runner=subprocess.run):
+    """Whether the GitHub CLI is there and signed in. Nothing it prints is read or shown."""
+    words = [sys.executable if word == "{python}" else word for word in argv or ["gh"]]
+    program = env.which(words[0])
+    if not program and Path(words[0]).is_absolute() and Path(words[0]).is_file():
+        program = words[0]
+    if not program:
+        return {"state": "not_set_up", "text": "Not found. Install it from cli.github.com, run “gh auth login” once "
+                                               "in a terminal, then press Check again."}
+    quiet = dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
+    try:
+        done = runner([program, *words[1:], "auth", "status"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL, timeout=30, env=quiet, **_quiet())
+    except (OSError, subprocess.SubprocessError):
+        return {"state": "needs_you", "text": "Found, but its sign-in could not be checked. Check your connection, "
+                                              "then press Check again."}
+    if done.returncode == 0:
+        return {"state": "ready", "text": "Found and signed in."}
+    return {"state": "needs_you", "text": "Found, not signed in. Run “gh auth login” in a terminal, then press "
+                                          "Check again."}
+
+
+def check_suggestions(cfg, hints=()):
+    """Commands worth offering as the check before publishing: the confirmed tests, then what CI runs."""
+    found = [join_command(check.get("argv")) for check in cfg.get("checks") or []]
+    found += [str(hint).split(": ", 1)[-1] for hint in hints]
+    return list(dict.fromkeys(one for one in found if one))
+
+
+def pre_publish_from_text(command, seconds, previous=None):
+    if not command.strip():
+        return None
+    seconds = seconds.strip() or "1800"
+    if not seconds.isdigit() or not int(seconds):
+        raise SetupError("The time limit of the check before publishing must be a number of seconds.")
+    return {**(previous or {}), "argv": split_command(command), "timeout": int(seconds)}
+
+
+# ---------------------------------------------------------------- what KazT3 keeps outside the project
+
+def chosen_profile(env, setup):
+    return Path(setup.get("profile") or default_profile(env))
+
+
+def t3_backups(env):
+    folder = env.t3_settings.parent
+    return sorted(folder.glob(env.t3_settings.name + ".kazt3-*.bak")) if folder.is_dir() else []
+
+
+def kept_places(env, cfg, setup):
+    """What KazT3 keeps outside its folder and your project, each with the folder to open."""
+    profile, backups = chosen_profile(env, setup), t3_backups(env)
+    return [
+        {"name": "Note of where the KazT3 folder is", "path": env.pointer, "folder": env.pointer.parent,
+         "note": "One line of text." if env.pointer.is_file() else "Not written yet."},
+        {"name": "Orchestrator's clean profile", "path": profile, "folder": profile,
+         "note": "Its settings and sign-in." if profile.is_dir() else
+                 ("Not created yet." if uses_clean_profile(cfg) else "Not used: you chose another instance.")},
+        {"name": "Copies of T3's settings", "path": env.t3_settings.parent, "folder": env.t3_settings.parent,
+         "note": f"{len(backups)} copy(ies) made before KazT3 changed T3." if backups else
+                 "None: KazT3 has not changed T3's settings."},
+    ]
+
+
+HOME_ITEMS = ("settings.json", "setup.json", "tasks.csv", "tasks.import.csv", "record.db", "record.db-journal",
+              "record.db-wal", "record.db-shm", "notes.md", "orchestrator.md", "work", "scout")
+
+
+def _overlaps(one, other):
+    return _inside(one, other) or _inside(other, one)
+
+
+def profile_keep_reason(env, cfg, setup):
+    """Why the profile folder must not be deleted from here, or an empty text when it may be."""
+    profile = chosen_profile(env, setup)
+    if not profile.is_dir():
+        return "There is no profile folder yet."
+    ordinary = [env.user_home / ".claude"]
+    if env.environ.get("CLAUDE_CONFIG_DIR"):
+        ordinary.append(Path(env.environ["CLAUDE_CONFIG_DIR"]))
+    precious = [env.t3_settings, *ordinary]
+    precious += [Path(cfg[key]) for key in ("project", "home") if cfg.get(key)]
+    if (not profile.is_absolute() or profile.resolve() == Path(profile.anchor).resolve()
+            or _inside(env.user_home, profile) or (profile / ".git").exists()
+            or any(_overlaps(profile, one) for one in precious)):
+        return "It holds, or is part of, something that must not be deleted."
+    if str(profile) != setup.get("made_profile"):
+        return "KazT3 did not create it from an empty folder. Delete it yourself if you no longer need it."
+    if not profile_ready(profile):
+        return "Its settings were changed since KazT3 created it. Delete it yourself if you no longer need it."
+    return ""
+
+
+def home_keep_reason(env, cfg):
+    home = cfg.get("home")
+    if not home or not Path(home).is_dir():
+        return "There is no KazT3 folder."
+    home = Path(home)
+    if not ((home / "settings.json").is_file() or (home / "setup.json").is_file()):
+        return "It does not look like a KazT3 folder."
+    if (home.resolve() == Path(home.anchor).resolve() or _inside(env.user_home, home) or (home / ".git").exists()
+            or (cfg.get("project") and _overlaps(home, cfg["project"]))):
+        return "It holds, or is part of, something that must not be deleted."
+    return ""
+
+
+def uninstall_plan(env, cfg, setup, *, profile=False, home=False):
+    """Exactly what removing KazT3 would delete, what stays, and what only you can do. Changes nothing."""
+    plan = {"delete": [], "keep": [], "manual": []}
+    if env.pointer.is_file():
+        plan["delete"].append(("pointer", env.pointer))
+    folder = chosen_profile(env, setup)
+    why = profile_keep_reason(env, cfg, setup)
+    if profile and not why:
+        plan["delete"].append(("profile", folder))
+    elif folder.is_dir():
+        plan["keep"].append((str(folder), why or "You did not tick it."))
+    if cfg.get("home") and Path(cfg["home"]).is_dir():
+        base = Path(cfg["home"])
+        why = home_keep_reason(env, cfg)
+        if home and not why:
+            ours = [base / name for name in HOME_ITEMS] + sorted(base.glob("tasks.csv.*.bak"))
+            ours = [path for path in ours if path.exists() or path.is_symlink()]
+            plan["delete"] += [("home", path) for path in ours]
+            others = sorted(p.name for p in base.iterdir() if p not in ours)
+            if others:
+                plan["keep"].append((str(base), "These are not KazT3's: " + ", ".join(others)))
+            else:
+                plan["delete"].append(("home_folder", base))
+        else:
+            plan["keep"].append((str(base), why or "You did not tick it."))
+    if cfg.get("project"):
+        plan["keep"].append((str(cfg["project"]), "Your project. Work already accepted stays in its Git."))
+    copies = len(t3_backups(env))
+    plan["keep"].append((str(env.t3_settings), "T3's settings are never touched here"
+                         + (f", nor the {copies} copy(ies) beside them." if copies else ".")))
+    plan["manual"] = [f"In T3, remove the project called KazT3 and, under Settings, Providers, the instance "
+                      f"“{CLEAN_NAME}”.", f"Delete the program folder: {HERE.parent}"]
+    return plan
+
+
+def plan_text(plan):
+    words = {"pointer": "the note of where the KazT3 folder is", "profile": "the Orchestrator's profile folder",
+             "home": "KazT3 folder", "home_folder": "the KazT3 folder itself, once empty"}
+    out = ["WILL BE DELETED"]
+    out += [f"  {path}{os.sep if path.is_dir() else ''}\n      ({words[kind]})" for kind, path in plan["delete"]]
+    out += ["  nothing"] if not plan["delete"] else []
+    if any(kind == "home" and path.name == "work" for kind, path in plan["delete"]):
+        out += ["", "Working copies under work may hold unfinished work. Run Cleanup first: it saves such work",
+                "in your project's Git."]
+    out += ["", "STAYS"] + [f"  {what}\n      ({why})" for what, why in plan["keep"]]
+    out += ["", "LEFT FOR YOU"] + [f"  {one}" for one in plan["manual"]]
+    return "\n".join(out)
+
+
+def _remove(path):
+    def writable(function, target, _error):  # Git marks its files read-only
+        os.chmod(target, stat.S_IWRITE)
+        function(target)
+
+    if path.is_symlink() or path.is_junction():
+        path.rmdir() if path.is_junction() else path.unlink()  # the link only, never what it points to
+    elif path.is_dir():
+        shutil.rmtree(path, onexc=writable)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def uninstall(plan, *, confirmed=False, confirmed_home=False):
+    """Delete what the plan lists, and only that. Returns the problems, if any."""
+    if not confirmed:
+        raise SetupError("Nothing was deleted: removing KazT3 was not confirmed.")
+    if not confirmed_home and any(kind.startswith("home") for kind, _ in plan["delete"]):
+        raise SetupError("Nothing was deleted: deleting the KazT3 folder needs its own confirmation.")
+    problems = []
+    for kind, path in plan["delete"]:
+        try:
+            if kind == "home_folder":
+                path.rmdir()
+            else:
+                _remove(path)
+            if kind == "pointer" and path.parent.name == "KazT3" and not any(path.parent.iterdir()):
+                path.parent.rmdir()
+        except OSError as exc:
+            problems.append(f"{path} could not be deleted: {exc}. Close programs that use it, then delete it "
+                            "yourself.")
+    return problems
+
+
 # ---------------------------------------------------------------- the Orchestrator
 
 def uses_clean_profile(cfg):
@@ -1003,13 +1453,19 @@ def _refuse_own_profile(profile, env):
         raise SetupError("That is your everyday Claude profile. KazT3 will not change it. Choose a new folder.")
 
 
-def create_profile(profile, env):
-    """Write the clean profile's settings, never over an existing file."""
+def create_profile(profile, env, setup=None):
+    """Write the clean profile's settings, never over an existing file.
+
+    When the folder was new or empty, `setup` remembers that KazT3 made it, so it may later remove it.
+    """
     _refuse_own_profile(profile, env)
     path = Path(profile) / "settings.json"
     if path.exists():
         raise SetupError(f"{path} already exists, so it was left as it is. Choose another folder for a new profile.")
+    fresh = not Path(profile).exists() or Path(profile).is_dir() and not any(Path(profile).iterdir())
     _save_text(path, json.dumps(profile_settings(), indent=2) + "\n", "The profile")
+    if setup is not None and fresh:
+        setup["made_profile"] = str(Path(profile))
     return path
 
 
@@ -1104,6 +1560,32 @@ def first_message(home, cfg):
             "and kaz status.")
 
 
+def _same_path(one, other):
+    def plain(path):
+        return os.path.normcase(os.path.normpath(str(path)))
+
+    return plain(one) == plain(other)
+
+
+def provider_state(env, home, profile):
+    """"absent", "ready", or "other" when the instance in T3 points at another profile or KazT3 folder."""
+    if not any(one["id"] == CLEAN_INSTANCE for one in read_t3_instances(env.t3_settings)):
+        return "absent"
+    try:  # only the two values that say where it points; nothing else of T3's settings is read out
+        config = json.loads(env.t3_settings.read_text(encoding="utf-8-sig"))["providerInstances"][CLEAN_INSTANCE]
+        config = config["config"]
+        where, arguments = str(config["homePath"]), str(config["launchArgs"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "other"
+    wanted = slashed(Path(home) / "orchestrator.md")
+    normal = os.path.normcase(arguments.replace("\\", "/"))
+    return "ready" if _same_path(where, profile) and os.path.normcase(wanted) in normal else "other"
+
+
+def orchestrator_ready(steps):
+    return all(step["state"] == "ready" or step.get("skipped") for step in steps)
+
+
 def _step(key, title, state, detail, actions=()):
     return {"id": key, "title": title, "state": state, "detail": detail, "actions": list(actions)}
 
@@ -1119,7 +1601,8 @@ def orchestrator_steps(env, cfg, setup):
     if clean and not env.which("claude"):
         missing.append("Claude Code")
     steps = [_step("parts", "Programs", "needs_you" if missing else "ready",
-                   f"Missing: {', '.join(missing)}. See step 1." if missing else "Everything needed is installed.")]
+                   f"Missing: {', '.join(missing)}. See “Check this computer”." if missing
+                   else "Everything needed is installed.")]
 
     blocking, warnings = home_problems(home, cfg.get("project"), env)
     steps.append(_step("home", "KazT3 folder", "needs_you" if blocking else "ready",
@@ -1137,27 +1620,43 @@ def orchestrator_steps(env, cfg, setup):
                        [("copy_instructions", "Copy into the folder")]))
 
     if clean:
-        ready = profile_ready(profile)
-        steps.append(_step("profile", "Clean profile", "ready" if ready else "not_set_up",
-                           f"Profile folder: {profile}. It keeps your personal memory and instruction files away "
-                           "from the Orchestrator.", [("create_profile", "Create the profile")]))
-        signed = (Path(profile) / ".credentials.json").is_file() or confirmed.get("signed_in")
+        if profile_ready(profile):
+            state, detail, actions = "ready", f"Profile folder: {profile}.", []
+        elif (Path(profile) / "settings.json").is_file():
+            state, actions = "needs_you", []
+            detail = (f"{profile} holds a settings file without the protections KazT3 needs. Choose a new, empty "
+                      "folder above.")
+        else:
+            state, actions = "not_set_up", [("create_profile", "Create the profile")]
+            detail = f"Profile folder: {profile}."
+        steps.append(_step("profile", "Clean profile", state,
+                           detail + " It keeps your personal memory and instruction files away from the "
+                                    "Orchestrator.", actions))
+        signed = ((Path(profile) / ".credentials.json").is_file()
+                  or confirmed.get("signed_in") in (True, str(profile)))
         steps.append(_step("signin", "Sign in (only you can)", "ready" if signed else "needs_you",
+                           "Signed in." if signed else
                            "Copy the command, run it in a PowerShell window, sign in in the browser, then close "
-                           "that window.", [("copy_signin", "Copy the sign-in command"),
-                                            ("confirm:signed_in", "I have signed in")]))
-        present = any(one["id"] == CLEAN_INSTANCE for one in read_t3_instances(env.t3_settings))
-        steps.append(_step("provider", "Orchestrator provider in T3", "ready" if present else "not_set_up",
-                           f"T3 has the “{CLEAN_NAME}” instance." if present else
-                           "T3 needs one extra Claude instance that uses the clean profile. You see the exact "
-                           "change before anything is written.",
-                           [] if present else [("add_provider", "Add it to T3…"),
-                                               ("copy_provider", "Copy the values")]))
+                           "that window.", [] if signed else [("copy_signin", "Copy the sign-in command"),
+                                                              ("confirm:signed_in", "I have signed in")]))
+        present = provider_state(env, home, profile)
+        steps.append(_step("provider", "Orchestrator provider in T3",
+                           {"ready": "ready", "other": "needs_you", "absent": "not_set_up"}[present],
+                           {"ready": f"T3 has the “{CLEAN_NAME}” instance, pointing at this setup.",
+                            "other": f"T3 has a “{CLEAN_NAME}” instance, but it points at another profile or KazT3 "
+                                     "folder. In T3 (Settings, then Providers) correct it with the copied values, "
+                                     "or remove it there and add it again here.",
+                            "absent": "T3 needs one extra Claude instance that uses the clean profile. You see the "
+                                      "exact change before anything is written."}[present],
+                           {"ready": [], "other": [("copy_provider", "Copy the values")],
+                            "absent": [("add_provider", "Add it to T3…"), ("copy_provider", "Copy the values")]}
+                           [present]))
     else:
-        steps.append(_step("profile", "Clean profile", "not_set_up",
-                           f"Skipped: the Orchestrator uses “{chosen}”, an instance you already have, so your "
-                           "personal instruction files and memory can reach it. To use a clean profile, choose "
-                           f"{CLEAN_INSTANCE} for the Orchestrator in step 5."))
+        skipped = _step("profile", "Clean profile", "not_set_up",
+                        f"Skipped: the Orchestrator uses “{chosen}”, an instance you already have, so your personal "
+                        "instruction files and memory can reach it. To use a clean profile, choose "
+                        f"{CLEAN_INSTANCE} for the Orchestrator on the Workers step.")
+        steps.append({**skipped, "skipped": True})
 
     added = confirmed.get("project_added")
     steps.append(_step("project", "KazT3 folder as a T3 project", "ready" if added else "needs_you",

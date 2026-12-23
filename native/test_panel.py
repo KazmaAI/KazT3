@@ -3,6 +3,7 @@
 Everything is fictional and lives in temporary folders. Nothing here reads the real T3 settings,
 runs `t3`, or starts a worker.
 """
+import datetime as dt
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import minimum  # noqa: E402
 import panel_logic as logic  # noqa: E402
 import tasks as tasklist  # noqa: E402
 from panel_logic import SetupError  # noqa: E402
@@ -97,6 +99,7 @@ class Case(unittest.TestCase):
                    regression=logic.regression_from_text("{python} -m unittest {tests}",
                                                          {"match": ["*.py"]}),
                    test_paths=["tests/", "**/test_*.py"])
+        cfg["delivery"]["pre_publish"] = logic.pre_publish_from_text("{python} -m unittest discover", "900")
         logic.start_from_example(home)
         return cfg, choices
 
@@ -122,6 +125,67 @@ class SettingsTests(Case):
         for check in saved["checks"]:
             self.assertTrue({"name", "argv", "timeout"} <= set(check))
         self.assertEqual(path, Path(cfg["home"]) / "settings.json")
+
+    def test_every_role_driver_and_delivery_setting_survives_a_round_trip(self):
+        cfg, choices = self.filled_settings()
+        cfg["roles"]["scout"] = logic.role_from_form(
+            "scout", {"instanceId": "codex", "model": "gpt-x", "effort": "high", "timeout": "1 hour",
+                      "access": "auto"}, choices, cfg["roles"]["scout"])
+        cfg.update(publish="task", auto_merge=True)
+        cfg["delivery"] = {"remote": "upstream", "branch_prefix": "work/kite-", "batch_size": 3,
+                           "pre_publish": {"argv": ["make", "test"], "timeout": 60}, "merge_method": "squash",
+                           "routine": {"max_changed_lines": 25, "kinds": ["fix"]},
+                           "ci": {"rerun_failed": 2, "required_checks": ["build / tests"]}, "gh": ["gh"]}
+        logic.save_settings(cfg, choices)
+        loaded = logic.load_settings(cfg["home"])
+        self.assertEqual(loaded["delivery"], cfg["delivery"])
+        self.assertEqual((loaded["publish"], loaded["auto_merge"]), ("task", True))
+        self.assertEqual({name: role["driver"] for name, role in loaded["roles"].items()},
+                         {"orchestrator": "claudeAgent", "build": "codex", "check": "claudeAgent",
+                          "scout": "codex", "audit": "claudeAgent"})
+        scout = loaded["roles"]["scout"]
+        self.assertEqual((scout["timeout"], scout["runtimeMode"]), ("1 hour", "auto"))
+        self.assertEqual(scout["options"], [{"id": "reasoningEffort", "value": "high"}])
+        result = logic.run_helper("check", settings=logic.settings_path(cfg["home"]))
+        self.assertTrue(result.ok, result.problem)
+
+    def test_optional_roles_can_be_left_out(self):
+        cfg, choices = self.filled_settings()
+        for name in logic.OPTIONAL_ROLES:
+            del cfg["roles"][name]
+        saved = json.loads(logic.save_settings(cfg, choices).read_text(encoding="utf-8"))
+        self.assertEqual(set(saved["roles"]), {"orchestrator", "build", "check"})
+        self.assertTrue(logic.run_helper("check", settings=logic.settings_path(cfg["home"])).ok)
+        cfg["roles"]["scout"] = {"instanceId": "codex", "model": ""}
+        self.assertIn("SCOUT", " ".join(logic.role_problems(cfg["roles"], choices)))
+        cfg["roles"]["scout"] = {"instanceId": "codex", "model": "m", "timeout": "soon"}
+        self.assertIn("time limit of SCOUT", " ".join(logic.role_problems(cfg["roles"], choices)))
+
+    def test_earlier_settings_gain_delivery_and_drivers(self):
+        cfg, choices = self.filled_settings()
+        old = {key: value for key, value in cfg.items() if key not in ("delivery", "publish", "auto_merge")}
+        old["roles"] = {name: {k: v for k, v in role.items() if k != "driver"} for name, role in cfg["roles"].items()}
+        old["delivery"] = {"publish": "per_task", "auto_merge": True, "remote": "fork", "ci": {"rerun_failed": 0}}
+        logic.settings_path(cfg["home"]).write_text(json.dumps(old), encoding="utf-8")
+        loaded = logic.load_settings(cfg["home"])
+        self.assertEqual((loaded["publish"], loaded["auto_merge"], loaded["delivery"]["remote"]), ("task", True, "fork"))
+        self.assertEqual(loaded["delivery"]["ci"], {"rerun_failed": 0, "required_checks": []})
+        self.assertNotIn("publish", loaded["delivery"])
+        saved = json.loads(logic.save_settings(loaded, choices).read_text(encoding="utf-8"))
+        self.assertEqual(saved["roles"]["build"]["driver"], "codex")
+
+    def test_delivery_mistakes_are_named_in_plain_words(self):
+        cfg = logic.default_settings()
+        self.assertEqual(logic.delivery_problems(cfg), [])
+        cfg.update(publish="never")
+        cfg["delivery"].update(remote="", branch_prefix="/x", batch_size=0, merge_method="octopus", gh=[],
+                               pre_publish={"timeout": 5})
+        cfg["delivery"]["routine"]["max_changed_lines"] = "many"
+        cfg["delivery"]["ci"]["rerun_failed"] = -1
+        self.assertEqual(len(logic.delivery_problems(cfg)), 9)
+        copy = logic.merge(cfg)
+        copy["delivery"]["routine"]["kinds"].append("new")
+        self.assertNotIn("new", cfg["delivery"]["routine"]["kinds"])  # an edited copy changes nothing else
 
     def test_defaults_suggest_two_providers_and_a_clean_orchestrator(self):
         roles = logic.default_roles(logic.instance_choices(self.env))
@@ -221,6 +285,12 @@ class ComputerTests(Case):
             self.assertTrue(items[name]["how"] and items[name]["purpose"])
         self.assertEqual(items["python"]["state"], "ready")
 
+    def test_an_older_git_is_usable_but_named_for_publishing(self):
+        for said, warned in (("git version 2.39.1", True), ("git version 2.40.0.windows.1", False)):
+            with mock.patch.object(logic, "_version_of", return_value=said):
+                item = next(one for one in logic.prerequisites(self.env) if one["id"] == "git")
+            self.assertEqual((item["state"], "2.40" in item["how"]), ("ready", warned), said)
+
     def test_t3_is_found_in_the_usual_place(self):
         app = self.root / "local" / "Programs" / "t3code"
         app.mkdir(parents=True)
@@ -261,6 +331,176 @@ class ComputerTests(Case):
         self.assertFalse((project / "kazt3").exists())
         _, warnings = logic.home_problems(dirty / "sub", project, self.env)
         self.assertIn("AGENTS.md", " ".join(warnings))
+
+
+    def test_the_minimum_python_comes_from_one_place(self):
+        self.assertEqual(logic.MIN_PYTHON, minimum.MINIMUM_PYTHON)
+        older = (minimum.MINIMUM_PYTHON[0], minimum.MINIMUM_PYTHON[1] - 1, 0)
+        item = logic.python_item(older)
+        self.assertEqual(item["state"], "needs_you")
+        self.assertEqual(item["detail"], minimum.problem(older))
+        self.assertTrue(item["how"])
+        self.assertEqual(logic.python_item((*minimum.MINIMUM_PYTHON, 0))["state"], "ready")
+        launcher = (HERE / "kazt3.cmd").read_text(encoding="ascii")
+        self.assertIn("minimum.py", launcher)
+        self.assertNotRegex(launcher, r"\b3\.\d")
+
+    def test_the_window_says_so_when_python_is_too_old(self):
+        import panel
+        shown = []
+        with mock.patch.object(panel.minimum, "problem", return_value="KazT3 needs a newer Python."), \
+                mock.patch.object(panel.tk, "Tk"), \
+                mock.patch.object(panel.messagebox, "showerror", lambda *a, **k: shown.append(a[1])):
+            self.assertEqual(panel.too_old(), 1)
+        self.assertEqual(len(shown), 1)
+        self.assertIn("KazT3 needs a newer Python.", shown[0])
+
+    @unittest.skipUnless(os.name == "nt", "the launcher is for Windows")
+    def test_the_launcher_reaches_the_helper(self):
+        done = subprocess.run(["cmd", "/c", str(HERE / "kazt3.cmd"), "--help"], capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("usage: kaz", done.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "the launcher is for Windows")
+    def test_the_launcher_says_in_one_sentence_that_python_is_too_old(self):
+        shutil.copy2(HERE / "kazt3.cmd", self.root)
+        rule = (HERE / "minimum.py").read_text(encoding="utf-8")
+        raised = rule.replace("MINIMUM_PYTHON = %r" % (minimum.MINIMUM_PYTHON,), "MINIMUM_PYTHON = (99, 0)")
+        self.assertNotEqual(raised, rule)
+        (self.root / "minimum.py").write_text(raised, encoding="utf-8")
+        done = subprocess.run(["cmd", "/c", str(self.root / "kazt3.cmd"), "status"], capture_output=True, text=True,
+                              timeout=60, stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("KazT3 needs Python 99.0 or newer", done.stdout)
+
+
+# ---------------------------------------------------------------- delivery
+
+FAKE_GH = """
+import sys
+print("Logged in to github.com account fictional-person (token gho_fictional)")
+sys.exit(0 if sys.argv[1:] == ["signed-in", "auth", "status"] else 1)
+"""
+
+
+class DeliveryTests(Case):
+    def test_remotes_are_listed_without_their_secrets(self):
+        project = make_project(self.root)
+        self.assertEqual(logic.remote_list(project), [])
+        tone, words = logic.remote_state([], "origin")
+        self.assertEqual(tone, "needs_you")
+        self.assertIn("Publishing is off", words)
+        self.assertIn("git remote add origin", words)
+        for name, url in (("origin", f"https://someone:{SECRET}@example.invalid/kite/bakery.git"),
+                          ("backup", "git@example.invalid:kite/bakery.git")):
+            subprocess.run(["git", "remote", "add", name, url], cwd=project, check=True, capture_output=True)
+        remotes = logic.remote_list(project)
+        self.assertEqual([name for name, _ in remotes], ["backup", "origin"])
+        self.assertNotIn(SECRET, repr(remotes))
+        self.assertEqual(dict(remotes)["origin"], "https://example.invalid/kite/bakery.git")
+        self.assertEqual(logic.remote_state(remotes, "origin")[0], "ok")
+        self.assertIn("no remote called “gone”", logic.remote_state(remotes, "gone")[1])
+        self.assertEqual(logic.remote_list(""), [])
+
+    def test_the_github_cli_state_never_shows_the_account(self):
+        fake = self.root / "fake_gh.py"
+        fake.write_text(FAKE_GH, encoding="utf-8")
+        for argument, state, words in (("signed-in", "ready", "Found and signed in."),
+                                       ("signed-out", "needs_you", "not signed in")):
+            found = logic.gh_state(self.env, ["{python}", str(fake), argument])
+            self.assertEqual(found["state"], state)
+            self.assertIn(words, found["text"])
+            self.assertNotIn("fictional", found["text"])
+        missing = logic.gh_state(self.env, ["gh"])  # the pretend computer has no gh
+        self.assertEqual(missing["state"], "not_set_up")
+        self.assertIn("cli.github.com", missing["text"])
+
+        def slow(*args, **kwargs):
+            raise subprocess.TimeoutExpired(args[0], 30)
+
+        self.env.which = lambda name: name
+        self.assertIn("could not be checked", logic.gh_state(self.env, ["gh"], runner=slow)["text"])
+
+    def test_the_check_before_publishing(self):
+        cfg = {"checks": [{"name": "tests", "argv": ["make", "test"]}]}
+        self.assertEqual(logic.check_suggestions(cfg, ["ci.yml: make test", "ci.yml: make lint"]),
+                         ["make test", "make lint"])
+        self.assertIsNone(logic.pre_publish_from_text("  ", "60"))
+        self.assertEqual(logic.pre_publish_from_text("make test", "", {"argv": ["old"], "timeout": 5}),
+                         {"argv": ["make", "test"], "timeout": 1800})
+        with self.assertRaises(SetupError):
+            logic.pre_publish_from_text("make test", "soon")
+
+    def test_batches_say_what_they_wait_for(self):
+        report = {"batches": [
+            {"batch": "a1", "stage": "merged", "tasks": [{"task": "T000"}], "pull_request": "https://example.invalid/1"},
+            {"batch": "b2", "stage": "proposed", "waits_for": "publishing", "tasks": [{"task": "T001"}]}]}
+        status = {"batches": [{"batch": "b2", "stage": "published", "waits_for": "the merge",
+                               "tasks": [{"task": "T001"}, {"task": "T002"}], "pull_request": "file:///etc"}]}
+        rows = logic.batch_rows({"auto_merge": False}, report, status)
+        self.assertEqual([(r["batch"], r["tasks"], r["stage"], r["waits"]) for r in rows],
+                         [("a1", "T000", "Merged", "Nothing"),
+                          ("b2", "T001, T002", "Published", "Your yes to merge")])
+        self.assertEqual((rows[0]["url"], rows[1]["url"]), ("https://example.invalid/1", ""))
+        self.assertEqual(logic.batch_rows({"publish": "batch"}, report)[1]["waits"], "Your yes to publish")
+        self.assertEqual(logic.batch_rows({"publish": "auto"}, report)[1]["waits"], "Publishing")
+        self.assertEqual(logic.batch_rows({}, None, "text"), [])
+
+    def test_the_run_mode_and_pause_are_said_plainly(self):
+        self.assertIn("asks you before each new task",
+                      logic.mode_line({"mode": "running", "run_mode": "single"})[0])
+        line, attention = logic.mode_line({"mode": "paused", "run_mode": "run_until_blocked"})
+        self.assertTrue(attention and line.startswith("Paused") and "until nothing can start" in line)
+        self.assertTrue(logic.mode_line({"mode": "stopped"})[0].startswith("Stopped"))
+        self.assertIn("not known", logic.mode_line(None)[0])
+
+
+class ReliabilityTests(Case):
+    def test_flaky_checks_keep_the_helpers_ranking(self):
+        data = {"checks": [{"check": "unit / windows", "flaky": 3, "failed": 1, "not_known_yet": 0, "last": "today"},
+                           {"check": "lint", "flaky": 0, "failed": 2}]}
+        self.assertEqual(logic.flaky_rows(data),
+                         [("unit / windows", 3, 1, 0, "today"), ("lint", 0, 2, 0, "")])
+        self.assertEqual(logic.flaky_rows(None), [])
+
+    def test_late_and_held_work(self):
+        status = {"overdue": [{"task": "T001", "title": "Oven", "minutes": 50, "timeout": "45 minutes"}],
+                  "held": [{"task": "T002", "title": "Flour", "outcome": "You postponed it."}],
+                  "waiting_for_owner": [{"task": "T003"}]}
+        rows = logic.attention_rows(status)
+        self.assertEqual([(r[0], r[1]) for r in rows],
+                         [("T001  Oven", "Late: 50 minutes"), ("T002  Flour", "On hold")])
+        self.assertIn("45 minutes", rows[0][2])
+        self.assertEqual(logic.waiting_count(status), 1)
+        self.assertEqual(logic.attention_rows({}), [])
+
+
+class ScoutTests(Case):
+    def test_drafts_that_lack_details_are_counted(self):
+        source = self.root / "bakery-plans.md"
+        source.write_text(SOURCE_LIST, encoding="utf-8")
+        logic.import_list(source, self.root)
+        # B0 was finished in the source list, so it is left out. B1 and B2 are complete; B3 and B4 are not.
+        self.assertEqual(logic.draft_gaps(self.root / "tasks.csv"), (4, 2))
+
+    def test_the_latest_proposal_is_shown_with_its_file(self):
+        self.assertIn("not been asked", logic.scout_view(self.root, {"runs": []})["line"])
+        folder = self.root / "scout" / "ab12"
+        data = {"runs": [{"run": "ab12", "stage": "reviewed", "asked": 4, "proposed": 3, "accepted": 1,
+                          "refused": 1}], "left_to_scout": 2}
+        self.assertIsNone(logic.scout_view(self.root, data)["proposal"])  # no file written
+        folder.mkdir(parents=True)
+        (folder / "proposal.md").write_text("# Proposal", encoding="utf-8")
+        found = logic.scout_view(self.root, data)
+        self.assertEqual(found["proposal"], folder / "proposal.md")
+        for words in ("4 draft(s) asked", "3 proposed", "1 written", "1 refused", "2 draft(s) not looked at",
+                      "proposal.md"):
+            self.assertIn(words, found["line"])
+        data["runs"].append({"run": "cd34", "stage": "scout is reading", "asked": 2})
+        later = logic.scout_view(self.root, data)
+        self.assertIn("reading 2 draft(s)", later["line"])
+        self.assertEqual(later["proposal"], folder / "proposal.md")  # the last finished one stays reachable
 
 
 # ---------------------------------------------------------------- the task list
@@ -416,7 +656,7 @@ class HelperTests(Case):
             with self.assertRaises(SetupError):
                 logic.proposal(self.run_fake(command))
         self.assertFalse(logic.cleanup_preview(self.run_fake("words"))["understood"])
-        self.assertEqual(logic.log_entries(None), [])
+        self.assertEqual(logic.log_rows(None), [])
 
     def test_real_helper_answers_are_understood(self):
         cfg, choices = self.filled_settings()
@@ -432,6 +672,16 @@ class HelperTests(Case):
         self.assertIsInstance(history.data["events"], list, history.problem)
         cleanup = logic.run_helper("clean", "--dry-run", settings=path)
         self.assertTrue(logic.cleanup_preview(cleanup)["understood"], cleanup.problem or cleanup.text)
+        for view in logic.LOG_VIEWS:  # every filter the Log tab offers is one the helper takes
+            for period in logic.LOG_PERIODS:
+                args = logic.history_args("", view, period)
+                history = logic.run_helper("history", *args, settings=path)
+                self.assertTrue(history.ok, f"{view}/{period}: {history.problem}")
+        flaky = logic.run_helper("flaky", settings=path)
+        self.assertEqual(logic.flaky_rows(flaky.data), [], flaky.problem)
+        scout = logic.run_helper("scout-status", settings=path)
+        self.assertTrue(scout.ok, scout.problem)
+        self.assertIn("not been asked", logic.scout_view(cfg["home"], scout.data)["line"])
 
     def test_a_real_run_shows_up_in_overview_log_and_cleanup(self):
         """`prepare` and `gate` are local and deterministic, so this starts no AI worker."""
@@ -455,32 +705,45 @@ class HelperTests(Case):
         self.assertTrue(gated.ok, gated.problem)
 
         self.assertIn("T001", views()["Needs you"])
-        history = logic.run_helper("history", "--task", "T001", settings=path)
-        entries = logic.log_entries([history.data])
-        self.assertIn("parked", [e["kind"] for e in entries])
-        self.assertEqual({e["task"] for e in entries}, {"T001"})
-        self.assertIn("oven sensor", " ".join(e["summary"] for e in entries))
-        report = logic.run_helper("report", settings=path)
-        status = logic.run_helper("status", settings=path)
-        self.assertEqual(logic.tasks_with_history(report.data, status.data), ["T001"])
+        for task in ("T001", ""):
+            history = logic.run_helper("history", *logic.history_args(task), settings=path)
+            entries = logic.log_rows(history.data)
+            self.assertIn("Needs you", [e["kind"] for e in entries])
+            self.assertEqual({e["task"] for e in entries}, {"T001"})
+            self.assertIn("oven sensor", " ".join(e["summary"] for e in entries))
+        everything = logic.run_helper("history", *logic.history_args("", "Everything"), settings=path)
+        self.assertGreater(len(logic.log_rows(everything.data, "Everything")), len(entries))
+        self.assertEqual(logic.log_rows(everything.data, "Everything")[-1]["kind"], "Started")  # oldest last
         preview = logic.cleanup_preview(logic.run_helper("clean", "--dry-run", settings=path))
         self.assertEqual((preview["remove"], len(preview["keep"])), ([], 1))
         self.assertIn("decision", preview["keep"][0][1])
 
-    def test_log_keeps_problems_and_puts_the_newest_first(self):
-        data = [{"task": "T001", "events": [
-            {"time": "2027-01-01 09:00", "kind": "sent", "summary": "Handed to BUILD"},
-            {"time": "2027-01-01 09:10", "kind": "gate", "summary": "Passed"},
-            {"time": "2027-01-01 09:20", "kind": "gate", "summary": "Not accepted, 2 finding(s)"},
-            {"time": "2027-01-01 09:20", "kind": "repair", "summary": "Repair 1 of 3"}]},
-            {"waiting_for_owner": [{"task": "T002", "why": "Needs a folder.", "since": "2027-01-02 08:00"}]}]
-        entries = logic.log_entries(data)
-        self.assertEqual([e["kind"] for e in entries], ["parked", "repair", "gate"])
-        self.assertEqual([e["task"] for e in entries], ["T002", "T001", "T001"])
-        self.assertEqual(len(logic.log_entries(data, problems_only=False)), 5)
-        self.assertEqual([e["task"] for e in logic.log_entries(data, task="T002")], ["T002"])
-        self.assertEqual(logic.tasks_with_history({"worker_starts": {"by_task": {"T009": 2}}},
-                                                  {"working": [{"task": "T001"}]}), ["T001", "T009"])
+    def test_the_log_asks_once_with_the_chosen_filters(self):
+        day = dt.date(2027, 3, 10)
+        self.assertEqual(logic.history_args(today=day),
+                         ["--limit", "200", "--kinds", ",".join(logic.LOG_VIEWS["Failures and holds"])])
+        self.assertEqual(logic.history_args("T001", "Everything", "Last 7 days", today=day),
+                         ["--limit", "200", "--task", "T001", "--since", "2027-03-04"])
+        self.assertEqual(logic.history_args("", "Decisions", "Today", today=day)[2:],
+                         ["--kinds", "decision,paused,continued,mode,note", "--since", "2027-03-10"])
+
+    def test_log_keeps_what_did_not_pass_and_the_order_given(self):
+        newest_first = [
+            {"time": "2027-01-01 09:30", "task": "T001", "kind": "verdict", "summary": "FIX for 0123456789"},
+            {"time": "2027-01-01 09:25", "task": "T001", "kind": "verdict", "summary": "PASS for 0123456789"},
+            {"time": "2027-01-01 09:20", "task": "T001", "kind": "gate", "summary": "Not accepted, 2 finding(s)"},
+            {"time": "2027-01-01 09:20", "task": "T001", "kind": "gate", "summary": "Passed"},
+            {"time": "2027-01-01 09:10", "task": None, "kind": "ci", "summary": "Batch a1: CI is green"},
+            {"time": "2027-01-01 09:05", "task": None, "kind": "ci", "summary": "Batch a1: CI is green; flaky: unit"}]
+        rows = logic.log_rows({"events": newest_first})
+        self.assertEqual([(r["kind"], r["summary"]) for r in rows],
+                         [("Review", "FIX for 0123456789"), ("Tests", "Not accepted, 2 finding(s)"),
+                          ("CI", "Batch a1: CI is green; flaky: unit")])
+        self.assertEqual(len(logic.log_rows({"events": newest_first}, "Everything")), 6)
+        one_task = {"task": "T002", "events": [{"time": "1", "kind": "sent", "summary": "first"},
+                                               {"time": "2", "kind": "hold", "summary": "second"}]}
+        rows = logic.log_rows(one_task, "Everything")
+        self.assertEqual([(r["task"], r["summary"]) for r in rows], [("T002", "second"), ("T002", "first")])
 
     def test_cleanup_preview_lists_both_sides(self):
         answer = {"outcome": "Would remove 1, kept 1.", "would_remove": ["T001-r1-ab"],
@@ -568,6 +831,52 @@ class OrchestratorTests(Case):
         self.assertIn(logic.slashed(HERE / "kaz.py"), text)
         self.assertIn(logic.slashed(self.home / "settings.json"), text)
 
+    def test_the_installed_command_line_runs_both_ways(self):
+        cfg, choices = self.filled_settings_elsewhere()
+        text = logic.install_instructions(cfg["home"]).read_text(encoding="utf-8")
+        line = next(one.strip() for one in text.splitlines() if "kaz.py" in one and one.startswith("    "))
+        words = logic.split_command(line)
+        self.assertEqual(words[-2], "--settings")
+        for argv in ([*words, "status"], [*words[:-2], "status", *words[-2:]]):
+            done = subprocess.run(argv, capture_output=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout.decode("utf-8"))["mode"], "running")
+
+    def filled_settings_elsewhere(self):
+        cfg, choices = self.filled_settings()
+        logic.save_settings(cfg, choices)
+        return cfg, choices
+
+    def test_steps_do_not_claim_more_than_is_true(self):
+        cfg = logic.with_home(logic.default_settings(), self.home)
+        cfg["roles"] = logic.default_roles(logic.instance_choices(self.env))
+        setup = {"draft": {}, "profile": str(self.profile), "confirmed": {}}
+
+        def steps():
+            return {s["id"]: s for s in logic.orchestrator_steps(self.env, cfg, setup)}
+
+        self.assertFalse(logic.orchestrator_ready(steps().values()))
+        self.profile.mkdir(parents=True)
+        (self.profile / "settings.json").write_text("{}", encoding="utf-8")
+        self.assertEqual((steps()["profile"]["state"], steps()["profile"]["actions"]), ("needs_you", []))
+        (self.profile / "settings.json").unlink()
+        logic.create_profile(self.profile, self.env)
+        self.assertEqual(steps()["profile"]["actions"], [])
+        setup["confirmed"]["signed_in"] = str(self.root / "another-profile")
+        self.assertEqual(steps()["signin"]["state"], "needs_you")
+        setup["confirmed"]["signed_in"] = str(self.profile)
+        self.assertEqual(steps()["signin"]["state"], "ready")
+        logic.add_provider_instance(self.env, self.root / "another-home", self.profile, apply=True)
+        self.assertEqual(steps()["provider"]["state"], "needs_you")
+        self.assertIn("points at another", steps()["provider"]["detail"])
+        cfg["roles"]["orchestrator"]["instanceId"] = "claudeAgent"
+        self.assertTrue(steps()["profile"]["skipped"])
+        logic.install_instructions(self.home)
+        setup["confirmed"].update(project_added=True, project_settings=True, session=True, message=True)
+        now = steps()
+        with mock.patch.object(logic, "find_t3", return_value="t3"):
+            self.assertTrue(logic.orchestrator_ready(steps().values()), {k: v["state"] for k, v in now.items()})
+
     def test_steps_show_their_state(self):
         cfg = logic.with_home(logic.default_settings(), self.home)
         cfg["roles"] = logic.default_roles(logic.instance_choices(self.env))
@@ -595,6 +904,87 @@ class OrchestratorTests(Case):
         self.assertIn("orchestrator.md", logic.first_message(self.home, cfg))
 
 
+# ---------------------------------------------------------------- where things are kept, and removal
+
+class RemovalTests(Case):
+    def setUp(self):
+        super().setUp()
+        self.cfg, self.choices = self.filled_settings()
+        logic.save_settings(self.cfg, self.choices)
+        self.home, self.project = Path(self.cfg["home"]), Path(self.cfg["project"])
+        self.setup = {"draft": {}, "profile": "", "confirmed": {}, "made_profile": ""}
+        self.profile = logic.default_profile(self.env)
+        logic.create_profile(self.profile, self.env, self.setup)
+        (self.profile / ".credentials.json").write_text("{}", encoding="utf-8")
+        (self.home / "work" / "T001-r1-ab").mkdir()
+        locked = self.home / "work" / "T001-r1-ab" / "object"  # as Git leaves its files
+        locked.write_text("x", encoding="utf-8")
+        locked.chmod(0o444)
+        logic.add_provider_instance(self.env, self.home, self.profile, apply=True)
+
+    def snapshot(self):
+        return {str(p) for p in self.root.rglob("*")}
+
+    def plan(self, **wanted):
+        return logic.uninstall_plan(self.env, self.cfg, self.setup, **wanted)
+
+    def test_the_three_places_are_shown(self):
+        places = {p["name"]: p for p in logic.kept_places(self.env, self.cfg, self.setup)}
+        self.assertEqual([p["path"] for p in places.values()],
+                         [self.env.pointer, self.profile, self.env.t3_settings.parent])
+        self.assertIn("1 copy", places["Copies of T3's settings"]["note"])
+
+    def test_the_plan_lists_exactly_what_goes_and_changes_nothing(self):
+        before = self.snapshot()
+        only = self.plan()
+        self.assertEqual(only["delete"], [("pointer", self.env.pointer)])
+        both = self.plan(profile=True, home=True)
+        self.assertEqual({(kind, path.name) for kind, path in both["delete"]},
+                         {("pointer", "home.txt"), ("profile", ".claude-kazt3"), ("home", "settings.json"),
+                          ("home", "tasks.csv"), ("home", "work"), ("home_folder", "kite-home")})
+        shown = logic.plan_text(both)
+        for _, path in both["delete"]:
+            self.assertIn(str(path), shown)
+        self.assertIn("Cleanup first", shown)
+        self.assertIn(str(self.env.t3_settings), shown.split("STAYS")[1])
+        self.assertIn(str(self.project), shown.split("STAYS")[1])
+        self.assertNotIn(str(self.project), [str(path) for _, path in both["delete"]])
+        with self.assertRaises(SetupError):
+            logic.uninstall(both)
+        with self.assertRaises(SetupError):
+            logic.uninstall(both, confirmed=True)  # the KazT3 folder needs its own yes
+        self.assertEqual(self.snapshot(), before)
+
+    def test_removal_deletes_only_what_was_listed(self):
+        project_before = sorted(p.name for p in self.project.rglob("*") if p.is_file())
+        t3_before = sorted((p.name, p.read_bytes()) for p in self.env.t3_settings.parent.iterdir())
+        (self.home / "my-own-notes.txt").write_text("mine", encoding="utf-8")
+        plan = self.plan(profile=True, home=True)
+        self.assertNotIn("home_folder", [kind for kind, _ in plan["delete"]])
+        self.assertIn("my-own-notes.txt", logic.plan_text(plan))
+        self.assertEqual(logic.uninstall(plan, confirmed=True, confirmed_home=True), [])
+        self.assertFalse(self.env.pointer.exists() or self.profile.exists())
+        self.assertEqual([p.name for p in self.home.iterdir()], ["my-own-notes.txt"])
+        self.assertEqual(sorted(p.name for p in self.project.rglob("*") if p.is_file()), project_before)
+        self.assertEqual(sorted((p.name, p.read_bytes()) for p in self.env.t3_settings.parent.iterdir()), t3_before)
+
+    def test_a_folder_kazt3_did_not_make_is_never_offered(self):
+        self.setup["made_profile"] = ""
+        self.assertIn("did not create", logic.profile_keep_reason(self.env, self.cfg, self.setup))
+        self.assertEqual([kind for kind, _ in self.plan(profile=True)["delete"]], ["pointer"])
+        for dangerous in (self.env.user_home, self.env.user_home / ".claude", self.project, self.home, self.root):
+            dangerous.mkdir(exist_ok=True)
+            setup = {**self.setup, "profile": str(dangerous), "made_profile": str(dangerous)}
+            self.assertIn("must not be deleted", logic.profile_keep_reason(self.env, self.cfg, setup), dangerous)
+        mine = self.root / "has-files"
+        mine.mkdir()
+        (mine / "letter.txt").write_text("keep", encoding="utf-8")
+        setup = {}
+        logic.create_profile(mine, self.env, setup)
+        self.assertNotIn("made_profile", setup)
+        self.assertTrue(logic.home_keep_reason(self.env, {**self.cfg, "home": str(self.root)}))
+
+
 # ---------------------------------------------------------------- the widgets
 
 def tk_root():
@@ -605,6 +995,12 @@ def tk_root():
         raise unittest.SkipTest(f"no window can be opened here: {exc}") from None
     root.withdraw()
     return root
+
+
+def all_text(widget):
+    """Every label and button text inside a widget."""
+    own = [str(widget.cget("text"))] if widget.winfo_class() in ("TLabel", "TButton") else []
+    return " ".join(own + [all_text(child) for child in widget.winfo_children()])
 
 
 class WindowTests(Case):
@@ -662,12 +1058,19 @@ class WindowTests(Case):
         app.view.advance()
         self.step(app, root, "rules")
         app.view.advance()
+        section = self.step(app, root, "delivery")
+        self.assertIn("Publishing is off", section.remote_note.cget("text"))
+        self.assertIn("Not found", section.gh_note.cget("text"))
+        self.assertEqual(section.check.get(), "")
+        self.assertTrue(section.check.cget("values"))
+        app.view.advance()
         section = self.step(app, root, "tasks")
         section.import_file(source)
         section.table.view.selection_set("B1")
         root.update()
         section.save_row()
         section.confirm_all()
+        self.assertIn("Prepare with SCOUT", all_text(section.scout))
         self.assertEqual(tasklist.load(home / "tasks.csv")["B1"]["state"], "ready")
         app.view.advance()
         section = self.step(app, root, "orchestrator")
@@ -708,7 +1111,35 @@ class WindowTests(Case):
 
         app.show_tab("settings")
         app.view.sections[3].numbers["parallel"].set("4")
+        delivery = app.view.sections[4]
+        delivery.publish.set("auto")
+        delivery.merge.set(True)
+        delivery.prefix.delete(0, "end")
+        delivery.prefix.insert(0, "kite/")
+        delivery.batch.set("2")
+        delivery.check.set("make test")
+        delivery.method.set(logic.MERGE_METHODS["rebase"])
+        delivery.kinds["finish"].set(False)
+        delivery.rerun.set("3")
+        delivery.required.insert("1.0", "unit\nlint")
+        app.view.sections[1].proof["new"].set(True)
+        limit, access = app.view.sections[2].extras["build"]
+        limit.set("2 hours")
+        app.view.sections[2].fields["audit"][0].set("")
+        for title in app.view.anchors:
+            app.view.jump(title)
+            root.update()
         app.view.save()
+        now = logic.load_settings(home)
+        self.assertEqual((now["publish"], now["auto_merge"]), ("auto", True))
+        self.assertEqual(now["delivery"]["branch_prefix"], "kite/")
+        self.assertEqual((now["delivery"]["batch_size"], now["delivery"]["merge_method"]), (2, "rebase"))
+        self.assertEqual(now["delivery"]["pre_publish"], {"argv": ["make", "test"], "timeout": 1800})
+        self.assertEqual(now["delivery"]["routine"]["kinds"], ["fix"])
+        self.assertEqual(now["delivery"]["ci"], {"rerun_failed": 3, "required_checks": ["unit", "lint"]})
+        self.assertEqual(now["require_regression_for"], ["fix", "new"])
+        self.assertEqual(now["roles"]["build"]["timeout"], "2 hours")
+        self.assertNotIn("audit", now["roles"])
         self.assertEqual(logic.load_settings(home)["parallel"], 4)
         self.assertEqual(logic.load_settings(home)["checks"], saved["checks"])
 
@@ -721,6 +1152,109 @@ class WindowTests(Case):
         # opening the window again goes straight to the everyday view
         again = self.next_start(panel)
         self.assertIsInstance(again.view, panel.OverviewTab)
+
+    def finished_app(self, answers):
+        """The everyday window on a finished setup, with a helper that gives the prepared answers."""
+        cfg, choices = self.filled_settings()
+        logic.save_settings(cfg, choices)
+        logic.write_pointer(self.env, cfg["home"])
+        panel, root, app = self.open_app()
+        asked = []
+
+        def helper(command, *args, **kwargs):
+            asked.append((command, *args))
+            return logic.Result(True, answers.get(command, {}), "{}")
+
+        app.helper = helper
+        return panel, root, app, cfg, asked
+
+    def test_batches_reliability_log_and_scout_are_shown(self):
+        proposal = self.root / "proposal.md"
+        answers = {
+            "status": {"mode": "paused", "run_mode": "run_until_blocked",
+                       "batches": [{"batch": "b2", "stage": "published", "waits_for": "CI",
+                                    "tasks": [{"task": "T001"}], "pull_request": "https://example.invalid/7"}],
+                       "held": [{"task": "T002", "title": "Flour", "outcome": "You postponed it."}]},
+            "report": {}, "flaky": {"checks": [{"check": "unit", "flaky": 2, "failed": 0}]},
+            "history": {"events": [{"time": "t", "task": "T001", "kind": "hold", "summary": "Stopped here"}]},
+            "scout-status": {"runs": [{"run": "ab", "stage": "reviewed", "asked": 1, "proposed": 1, "accepted": 0,
+                                       "refused": 0, "proposal": str(proposal)}]},
+        }
+        proposal.write_text("# Proposal", encoding="utf-8")
+        panel, root, app, cfg, asked = self.finished_app(answers)
+
+        app.show_tab("overview")
+        root.update()
+        view = app.view
+        self.assertIn("Paused", view.mode.cget("text"))
+        self.assertEqual(view.batches.view.item("b2", "values")[2], "CI")
+        view.batches.view.selection_set("b2")
+        root.update()
+        with mock.patch.object(panel.webbrowser, "open") as opened:
+            view.open_pull_request()
+        opened.assert_called_once_with("https://example.invalid/7")
+
+        app.show_tab("reliability")
+        root.update()
+        self.assertEqual(len(app.view.late.view.get_children()), 1)
+        self.assertEqual(app.view.flaky.view.item("0", "text"), "unit")
+
+        asked.clear()
+        app.show_tab("log")
+        root.update()
+        self.assertEqual([one[0] for one in asked], ["history"])  # one call
+        self.assertEqual(app.view.entries[0]["summary"], "Stopped here")
+        app.view.task.set("T001")
+        app.view.show_kinds.set("Everything")
+        app.view.refresh()
+        self.assertEqual(asked[-1], ("history", "--limit", "200", "--task", "T001"))
+
+        app.show_tab("tasks")
+        root.update()
+        box = app.view.scout
+        self.assertEqual(box.proposal, proposal)
+        with mock.patch.object(panel, "open_folder") as opened:
+            box.open()
+        opened.assert_called_once_with(proposal)
+        box.copy()
+        self.assertEqual(root.clipboard_get(), "prepare the list")
+        self.assertNotIn("scout-prepare", [one[0] for one in asked])  # the window never starts a worker
+        self.assertEqual(self.errors, [])
+
+    def test_removing_kazt3_from_the_window_needs_each_yes(self):
+        panel, root, app, cfg, _ = self.finished_app({})
+        home = Path(cfg["home"])
+        app.show_tab("settings")
+        root.update()
+        app.ask_removal = lambda: None
+        app.remove_kazt3()
+        self.assertTrue(self.env.pointer.is_file())
+        app.ask_removal = lambda: {"profile": False, "home": True}
+        app.confirm = lambda *_: False  # the second question, about the KazT3 folder
+        app.remove_kazt3()
+        self.assertTrue(self.env.pointer.is_file() and (home / "settings.json").is_file())
+        app.ask_removal = lambda: {"profile": False, "home": False}
+        app.remove_kazt3()
+        root.update()
+        self.assertFalse(self.env.pointer.exists())
+        self.assertTrue((home / "settings.json").is_file())
+        self.assertEqual(app.view.key, "parts")
+        self.assertIn("removed", app.message.cget("text"))
+        self.assertEqual(self.errors, [])
+
+    def test_the_removal_window_lists_what_it_will_delete(self):
+        panel, root, app, cfg, _ = self.finished_app({})
+        seen = []
+
+        def look(window):
+            boxes = [w for w in window.winfo_children()[0].winfo_children() if w.winfo_class() == "Text"]
+            seen.append(boxes[0].get("1.0", "end"))
+            window.destroy()
+
+        with mock.patch.object(root, "wait_window", look):
+            self.assertIsNone(app.ask_removal())
+        self.assertIn(str(self.env.pointer), seen[0])
+        self.assertTrue(self.env.pointer.is_file())
 
     def test_closing_the_wizard_midway_loses_nothing(self):
         project = make_project(self.root)

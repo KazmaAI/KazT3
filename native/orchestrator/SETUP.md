@@ -42,8 +42,20 @@ the same way; that costs one more folder and sign-in each.
 ## Steps
 
 ### 1. Check the parts [SOURCE]
-T3 Code v0.1.17, Python 3.12 or newer, Git, Claude Code, and two providers signed in, because BUILD
-and CHECK must differ.
+- T3 Code v0.1.17 and Claude Code.
+- Python 3.12 or newer. `native/minimum.py` is the one place that sets the minimum.
+- Git. Version 2.40 or newer for combining tasks into one pull request.
+- Two providers signed in, because BUILD and CHECK must differ.
+- For publishing: see "Publishing and merging" below.
+
+The roles, under `roles` in the settings (the setup window writes them):
+
+| Role | Needed | What it does |
+|---|---|---|
+| `build` | yes | writes the change |
+| `check` | yes, on another provider than `build` | reviews it |
+| `scout` | optional | proposes "done when" and areas for draft tasks. Without it, SCOUT uses CHECK's provider and model |
+| `audit` | optional | accepted and saved, but no command starts it yet |
 
 ### 2. Make `<home>`
 - Not inside any Git repository. **[SOURCE]** (Codex reads instruction files from the
@@ -61,9 +73,9 @@ helper line, using full paths and forward slashes, for example:
 
     "<python.exe>" -I -B "<tool>/native/kaz.py" --settings "<home>/settings.json"
 
-The instructions tell the Orchestrator to put each command **before** `--settings`; the helper
-does not accept `--settings` first. Only the instance below reads this file. **[SOURCE]** Copy it
-again after updating the tool.
+The helper accepts `--settings` before or after the command, and the Orchestrator adds each command
+at the end of this line. Only the instance below reads this file. **[SOURCE]** Copy it again after
+updating the tool.
 
 ### 4. Make the profile and sign in [SOURCE]
 PowerShell:
@@ -103,7 +115,7 @@ Environment variables of the instance:
 | `CLAUDE_CODE_DISABLE_AUTO_MEMORY` | `1` | no memory that changes over time |
 | `ENABLE_CLAUDEAI_MCP_SERVERS` | `false` | no account connectors |
 | `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS` | `1` | no built-in skills |
-| `BASH_DEFAULT_TIMEOUT_MS` | `7200000` | `kaz gate` runs tests and can be long |
+| `BASH_DEFAULT_TIMEOUT_MS` | `7200000` | `kaz gate` and `kaz batch` run tests and can be long |
 | `BASH_MAX_TIMEOUT_MS` | `7200000` | same |
 
 The same thing as a `providerInstances` entry, if you prefer the settings file (use the screen
@@ -146,9 +158,8 @@ New thread in the `<home>` project, in the project folder itself (not a new work
 Full access means the Orchestrator and every worker can reach anything your Windows account
 can. KazT3 controls what work is *accepted*, not what a worker can touch.
 
-The setup window sets the workers' `runtimeMode` to `full-access`. In a settings file written by
-hand, set it for BUILD and CHECK: when it is left out the helper uses `auto`, and a narrower mode
-can stop a worker to ask for approval. **[SOURCE]**
+Workers get `full-access` as their `runtimeMode`, from the setup window and also when a settings
+file leaves it out. A narrower mode set there can stop a worker to ask for approval. **[SOURCE]**
 
 ### 10. First message
 Send this and read the answer before any real task:
@@ -164,13 +175,31 @@ Edit, Write or Agent tool. If anything else appears, stop and fix it.
 For a harder test, add a made-up marker line to your personal instruction file yourself, start a
 new Orchestrator thread, ask it to repeat the marker (it should not know it), then remove the line.
 
-Then say **Start** for one proposed task, or **Run until blocked**.
+Then say **Start** for one proposed task, or **Run until blocked**. The helper remembers which of
+the two you said, so a new session carries on the same way. A list of drafts is prepared first:
+SCOUT proposes, and nothing becomes ready without your yes.
+
+## Publishing and merging
+
+The Orchestrator publishes verified work as one pull request and reads CI. This needs:
+
+- A Git remote in your project (`origin`, or the name in `delivery.remote`) that already has your
+  target branch.
+- The GitHub CLI, `gh`, installed and signed in (`gh auth login`), under the same Windows account.
+  `delivery.gh` names it if it is not simply `gh`.
+
+With the defaults it asks you before publishing each batch and again before merging. `publish`
+(`batch`, `task` or `auto`) and `auto_merge` (off; routine batches only) change that. Without a
+remote or `gh`, verified work still waits safely in your project's Git.
 
 ## Things to know
 
-- Nothing publishes or merges yet. Verified work waits in your project's Git as
-  `refs/kazt3/<task>-r<rev>`. Merge it yourself, then tell the Orchestrator "mark ID done". Until
-  then, tasks that would change the same files wait.
+- Verified work waits in your project's Git as `refs/kazt3/<task>-r<rev>` until its pull request
+  is merged. Until then, tasks that would change the same files wait. If you bring the work into the
+  target branch yourself, without the pull request, tell the Orchestrator "mark ID done".
+- KazT3 never moves your own branches. After a merge, update your branch yourself.
+- The Orchestrator cannot wake itself for a worker that hangs. If nothing happens for longer than
+  a worker's time limit, ask it for **Status**. **[UNVERIFIED]**
 - A new Orchestrator thread can take over from the record. It cannot check or cancel workers the
   old thread started; it reads their threads instead. **[SOURCE]**
 - T3's **Stop** button on the Orchestrator thread also stops its workers. **[SOURCE]**

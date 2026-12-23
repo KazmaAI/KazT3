@@ -14,11 +14,30 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, ttk
 
 # Isolated mode (python -I) does not put the script's own folder on the import path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import minimum  # noqa: E402
+
+
+def too_old():
+    """Say on screen that this Python is too old, before loading anything that could not run on it."""
+    sentence = f"{minimum.problem()} Install the newest Python from python.org, then start KazT3 again."
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("KazT3 could not start", sentence, parent=root)
+    except tk.TclError:
+        print(sentence, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__" and minimum.problem():
+    sys.exit(too_old())
+
 import panel_logic as logic  # noqa: E402
 from panel_logic import SetupError, TaskError  # noqa: E402
 
@@ -80,6 +99,29 @@ def text_box(parent, height, mono=False):
     return box
 
 
+def choice(parent, values, chosen, width):
+    """A drop-down of fixed choices. `values` maps what is saved to what is shown."""
+    widget = ttk.Combobox(parent, state="readonly", width=width, values=list(values.values()))
+    widget.set(values.get(chosen, chosen))
+    return widget
+
+
+def chosen_key(widget, values):
+    return next((key for key, shown in values.items() if shown == widget.get()), widget.get())
+
+
+def number(text):
+    text = text.strip()
+    return int(text) if text.isdigit() else text  # a non-number is reported by the rules
+
+
+def open_file_or_folder(app, path):
+    """Open something KazT3 keeps, or say why there is nothing to open yet."""
+    if not Path(path).exists():
+        return app.say(f"{path} does not exist yet.", "warn")
+    app.attempt(lambda: open_folder(path))
+
+
 def put(box, value, readonly=False):
     box.configure(state="normal")
     box.delete("1.0", "end")
@@ -121,19 +163,35 @@ class Table(ttk.Frame):
 
 
 class ScrollPage(ttk.Frame):
-    """A page that scrolls when the window is too small for it."""
+    """A page that scrolls when the window is too small for it.
 
-    def __init__(self, parent):
+    With `stretch`, the page is also at least as tall as the window, so a list on it can fill the space.
+    Call `fit` after its content has grown or shrunk.
+    """
+
+    def __init__(self, parent, stretch=False):
         super().__init__(parent)
+        self.stretch = stretch
         self.canvas = tk.Canvas(self, background=PAGE, highlightthickness=0, borderwidth=0)
         bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.inner = ttk.Frame(self.canvas, padding=(28, 22))
-        window = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        self.window = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
         self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(window, width=e.width))
+        self.canvas.bind("<Configure>", self.resized)
+
+    def resized(self, event):
+        self.canvas.itemconfigure(self.window, width=event.width)
+        if self.stretch:
+            self.fit()
+
+    def fit(self):
+        self.inner.update_idletasks()
+        height = max(self.inner.winfo_reqheight(), self.canvas.winfo_height())
+        self.canvas.itemconfigure(self.window, height=height)
+        self.canvas.configure(scrollregion=(0, 0, self.canvas.winfo_width(), height))
 
     def scroll(self, steps):
         if self.inner.winfo_reqheight() > self.canvas.winfo_height():
@@ -141,6 +199,13 @@ class ScrollPage(ttk.Frame):
 
     def top(self):
         self.canvas.yview_moveto(0)
+
+    def reveal(self, widget):
+        """Scroll just far enough that a widget lying directly on the page is visible to its end."""
+        self.update_idletasks()
+        end, visible = widget.winfo_y() + widget.winfo_height(), self.canvas.winfo_height()
+        if end > self.canvas.canvasy(0) + visible:
+            self.canvas.yview_moveto((end - visible + 8) / max(self.inner.winfo_height(), 1))
 
 
 class TaskForm(ttk.Frame):
@@ -372,6 +437,12 @@ class TestsSection(Section):
         ttk.Label(line, text="Only for test files like (optional)", style="Muted.TLabel").pack(side="left", padx=(0, 8))
         self.match = ttk.Entry(line)
         self.match.pack(side="left", fill="x", expand=True)
+        line = row(parent)
+        ttk.Label(line, text="A new test must prove", style="Muted.TLabel").pack(side="left", padx=(0, 12))
+        self.proof = {}
+        for kind, title in logic.PROOF_KINDS.items():
+            self.proof[kind] = tk.BooleanVar(value=kind in (self.cfg.get("require_regression_for") or []))
+            ttk.Checkbutton(line, text=title, variable=self.proof[kind]).pack(side="left", padx=(0, 16))
         subheading(parent, "Where the tests live", "Folders and patterns, separated by spaces.")
         self.paths = ttk.Entry(parent)
         self.paths.pack(fill="x")
@@ -464,6 +535,7 @@ class TestsSection(Section):
             if match:
                 regression["match"] = match
         self.cfg["regression"] = regression
+        self.cfg["require_regression_for"] = [kind for kind, wanted in self.proof.items() if wanted.get()]
         self.cfg["test_paths"] = self.paths.get().split()
         self.cfg["build_notes"] = get(self.build_notes).strip()
 
@@ -488,27 +560,42 @@ class WorkersSection(Section):
         grid.columnconfigure(2, weight=1)
         for column, text in enumerate(("Role", "Provider instance", "Model", "Effort")):
             ttk.Label(grid, text=text, style="Muted.TLabel").grid(row=0, column=column, sticky="w", padx=(0, 10))
-        self.fields = {}
+        self.fields, self.extras = {}, {}
         for index, name in enumerate(logic.ROLES):
-            line = 1 + index * 2
-            form = logic.role_form(self.cfg["roles"].get(name))
-            ttk.Label(grid, text=name.upper(), style="Head.TLabel").grid(row=line, column=0, sticky="w", padx=(0, 14))
-            provider = ttk.Combobox(grid, values=list(self.choices), width=20)
-            model = ttk.Combobox(grid, width=24)
-            effort = ttk.Combobox(grid, width=9)
+            line = 1 + index * 3
+            role = self.cfg["roles"].get(name)
+            form = logic.role_form(role)
+            ttk.Label(grid, text=name.upper(), style="Head.TLabel").grid(row=line, column=0, sticky="w",
+                                                                         padx=(0, 14), pady=(14, 0))
+            provider = ttk.Combobox(grid, values=list(self.choices), width=18)
+            model = ttk.Combobox(grid, width=22)
+            effort = ttk.Combobox(grid, width=8)
             for column, (widget, value) in enumerate(zip((provider, model, effort),
                                                          (form["instanceId"], form["model"], form["effort"])), 1):
                 widget.set(value)
-                widget.grid(row=line, column=column, sticky="ew", padx=(0, 10), pady=(8, 0))
+                widget.grid(row=line, column=column, sticky="ew", padx=(0, 10), pady=(14, 0))
                 widget.bind("<<ComboboxSelected>>", lambda e, k=name: self.changed(k, e.widget), add="+")
                 widget.bind("<KeyRelease>", lambda e, k=name: self.changed(k, e.widget), add="+")
             label(grid, logic.ROLE_HELP[name], "Muted.TLabel").grid(row=line + 1, column=1, columnspan=3, sticky="ew")
             self.fields[name] = (provider, model, effort)
             self.suggest(name)
+            if name in logic.TIMEOUTS:
+                more = ttk.Frame(grid)
+                more.grid(row=line + 2, column=1, columnspan=3, sticky="w", pady=(4, 0))
+                ttk.Label(more, text="Time limit", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+                limit = ttk.Combobox(more, width=16, values=logic.TIME_SUGGESTIONS)
+                limit.set((role or {}).get("timeout", logic.TIMEOUTS[name]))
+                limit.pack(side="left", padx=(0, 16))
+                ttk.Label(more, text="Access", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+                access = choice(more, logic.ACCESS_CHOICES, (role or {}).get("runtimeMode", "full-access"), 16)
+                access.pack(side="left")
+                self.extras[name] = (limit, access)
         self.message = label(parent, "")
-        self.message.pack(fill="x", pady=(14, 4))
-        label(parent, f"“{logic.CLEAN_INSTANCE}” is a separate, clean Claude profile for the Orchestrator; "
-                      "step 8 sets it up.", "Muted.TLabel").pack(fill="x")
+        self.message.pack(fill="x", pady=(16, 4))
+        label(parent, "With any access other than Full access, a worker nobody is watching can stop at a permission "
+                      f"question.\n“{logic.CLEAN_INSTANCE}” is a separate, clean Claude profile for the "
+                      "Orchestrator; the Orchestrator step sets it up.", "Muted.TLabel").pack(fill="x")
+        self.collect()
         self.validate()
 
     def suggest(self, name):
@@ -516,13 +603,18 @@ class WorkersSection(Section):
         driver = logic.driver_of(provider.get().strip(), self.choices)
         model.configure(values=logic.MODEL_SUGGESTIONS.get(driver, []))
         effort.configure(values=logic.EFFORT_LEVELS.get(driver, [""]))
+        if name in logic.OPTIONAL_ROLES:  # an empty provider leaves the role out
+            provider.configure(values=["", *self.choices])
 
     def changed(self, name, widget):
         provider, model, effort = self.fields[name]
         if widget is provider:
             self.suggest(name)
             offered = model.cget("values")
-            if offered and provider.get() in self.choices and model.get() not in offered:
+            if not provider.get():
+                model.set("")
+                effort.set("")
+            elif offered and provider.get() in self.choices and model.get() not in offered:
                 model.set(offered[0])  # a model of the previous provider would not run
                 effort.set("")
         self.collect()
@@ -538,8 +630,11 @@ class WorkersSection(Section):
         roles = {}
         for name, (provider, model, effort) in self.fields.items():
             form = {"instanceId": provider.get(), "model": model.get(), "effort": effort.get()}
-            if name == "audit" and not form["instanceId"].strip():
+            if name in logic.OPTIONAL_ROLES and not form["instanceId"].strip():
                 continue
+            if name in self.extras:
+                limit, access = self.extras[name]
+                form.update(timeout=limit.get(), access=chosen_key(access, logic.ACCESS_CHOICES))
             roles[name] = logic.role_from_form(name, form, self.choices, self.cfg["roles"].get(name))
         self.cfg["roles"] = roles
 
@@ -591,22 +686,9 @@ class RulesSection(Section):
         ttk.Checkbutton(parent, text="New features wait while any fix is stuck", variable=self.wait).pack(anchor="w")
         label(parent, "Off: a stuck task is parked alone and everything else continues.",
               "Muted.TLabel").pack(fill="x", padx=(26, 0))
-        subheading(parent, "Publishing", "Takes effect when KazT3 publishes work; this version of the helper does "
-                                         "not publish yet, so nothing leaves your computer through it.")
-        self.publish = tk.StringVar(value=self.cfg.get("publish", "batch"))
-        for value, text in logic.PUBLISH_CHOICES.items():
-            ttk.Radiobutton(parent, text=text, value=value, variable=self.publish).pack(anchor="w")
-        self.merge = tk.BooleanVar(value=self.cfg.get("auto_merge", False))
-        ttk.Checkbutton(parent, text="Merge routine fixes automatically", variable=self.merge).pack(anchor="w",
-                                                                                                    pady=(8, 0))
-        label(parent, "Off by default. Applies only to routine fixes, never to new features.",
-              "Muted.TLabel").pack(fill="x", padx=(26, 0))
 
     def collect(self):
-        numbers = {}
-        for key, spin in self.numbers.items():
-            text = spin.get().strip()
-            numbers[key] = int(text) if text.isdigit() else text  # a non-number is reported by rule_problems
+        numbers = {key: number(spin.get()) for key, spin in self.numbers.items()}
         self.cfg["max_changed_lines"] = numbers["max_changed_lines"]
         self.cfg["limits"] = {**(self.cfg.get("limits") or {}), "repairs": numbers["repairs"],
                               "starts": numbers["starts"]}
@@ -614,11 +696,202 @@ class RulesSection(Section):
         self.cfg["protected"] = logic.lines(get(self.boxes["protected"]))
         self.cfg["never_publish"] = logic.lines(get(self.boxes["never_publish"]))
         self.cfg["features_wait_for_fixes"] = bool(self.wait.get())
-        self.cfg["publish"] = self.publish.get()
-        self.cfg["auto_merge"] = bool(self.merge.get())
 
     def problems(self):
         return logic.rule_problems(self.cfg)
+
+
+class DeliverySection(Section):
+    def build(self, parent):
+        heading(parent, "Delivery",
+                "How finished, checked work reaches your project. KazT3 combines verified tasks into one batch and "
+                "publishes it as one pull request, so your automatic builds (CI) run once for all of them.")
+        block = logic.merge(self.cfg)["delivery"]
+
+        subheading(parent, "Where to publish", "The remote must already have your target branch.")
+        line = row(parent)
+        ttk.Label(line, text="Git remote", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        self.remote = ttk.Combobox(line, state="readonly", width=24)
+        self.remote.pack(side="left", padx=(0, 8))
+        self.remote.set(block["remote"])
+        self.remote.bind("<<ComboboxSelected>>", lambda e: self.show_remote())
+        button(line, "Look again", self.look)
+        self.remote_note = label(parent, "")
+        self.remote_note.pack(fill="x", pady=(2, 4))
+        line = row(parent)
+        ttk.Label(line, text="Branch names start with", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        self.prefix = ttk.Entry(line, width=24, font="KazMono")
+        self.prefix.insert(0, block["branch_prefix"])
+        self.prefix.pack(side="left")
+
+        subheading(parent, "GitHub CLI", "Opens the pull request and reads the CI results, with its own sign-in.")
+        self.gh_note = label(parent, "")
+        self.gh_note.pack(fill="x")
+        line = row(parent)
+        ttk.Label(line, text="Command", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        self.gh = ttk.Entry(line, width=36, font="KazMono")
+        self.gh.insert(0, logic.join_command(block["gh"]))
+        self.gh.pack(side="left", padx=(0, 8))
+        button(line, "Check again", self.check_gh)
+
+        subheading(parent, "When to ask you before publishing")
+        self.publish = tk.StringVar(value=self.cfg.get("publish", "batch"))
+        for value, text in logic.PUBLISH_CHOICES.items():
+            ttk.Radiobutton(parent, text=text, value=value, variable=self.publish).pack(anchor="w")
+        line = row(parent, pady=(8, 0))
+        ttk.Label(line, text="Tasks in one batch, at most").pack(side="left", padx=(0, 8))
+        self.batch = ttk.Spinbox(line, from_=1, to=50, width=6)
+        self.batch.set(block["batch_size"])
+        self.batch.pack(side="left", padx=(0, 12))
+        ttk.Label(line, text="Asking for every task makes each batch one task.",
+                  style="Muted.TLabel").pack(side="left")
+
+        subheading(parent, "Check before publishing (optional)",
+                   "Run once on the combined tasks before anything leaves your computer. Leave it empty for none.")
+        self.before = dict(block["pre_publish"] or {})
+        self.check = ttk.Combobox(parent, font="KazMono",
+                                  values=logic.check_suggestions(self.cfg, self.app.hints.get("ci_hints", [])))
+        self.check.set(logic.join_command(self.before.get("argv")))
+        self.check.pack(fill="x")
+        line = row(parent)
+        ttk.Label(line, text="Time limit in seconds", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        self.seconds = ttk.Entry(line, width=8)
+        self.seconds.insert(0, str(self.before.get("timeout", 1800)))
+        self.seconds.pack(side="left")
+
+        subheading(parent, "Merging")
+        self.merge = tk.BooleanVar(value=bool(self.cfg.get("auto_merge")))
+        ttk.Checkbutton(parent, text="Merge routine fixes automatically (off unless you turn it on)",
+                        variable=self.merge).pack(anchor="w")
+        label(parent, "Routine means a small fix that changes no build, dependency, sign-in, security or database "
+                      "files; KazT3 never deploys anything, but if your project deploys by itself after a merge, "
+                      "leave this off.", "Muted.TLabel").pack(fill="x", padx=(26, 0))
+        line = row(parent, padx=(26, 0))
+        ttk.Label(line, text="Routine: at most").pack(side="left", padx=(0, 8))
+        self.lines = ttk.Spinbox(line, from_=0, to=100000, width=8)
+        self.lines.set(block["routine"]["max_changed_lines"])
+        self.lines.pack(side="left", padx=(0, 8))
+        ttk.Label(line, text="changed lines, and only").pack(side="left", padx=(0, 12))
+        self.kinds = {}
+        for kind, title in logic.ROUTINE_KINDS.items():
+            self.kinds[kind] = tk.BooleanVar(value=kind in block["routine"]["kinds"])
+            ttk.Checkbutton(line, text=title, variable=self.kinds[kind]).pack(side="left", padx=(0, 12))
+        line = row(parent)
+        ttk.Label(line, text="How pull requests are merged", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        self.method = choice(line, logic.MERGE_METHODS, block["merge_method"], 36)
+        self.method.pack(side="left")
+
+        subheading(parent, "When CI fails")
+        line = row(parent)
+        ttk.Label(line, text="Run the failed jobs again").pack(side="left", padx=(0, 8))
+        self.rerun = ttk.Spinbox(line, from_=0, to=10, width=6)
+        self.rerun.set(block["ci"]["rerun_failed"])
+        self.rerun.pack(side="left", padx=(0, 8))
+        ttk.Label(line, text="time(s) before anyone tries to fix them").pack(side="left")
+        label(parent, "CI checks that must pass, one name per line. Empty means every check.",
+              "Muted.TLabel").pack(fill="x", pady=(6, 4))
+        self.required = text_box(parent, 3, mono=True)
+        self.required.pack(fill="x")
+        put(self.required, "\n".join(block["ci"]["required_checks"]))
+        self.remotes = []
+        self.look()
+        self.check_gh()
+
+    def look(self):
+        self.remotes = logic.remote_list(self.cfg.get("project"))
+        self.remote.configure(values=[name for name, _ in self.remotes])
+        if self.remotes and self.remote.get() == "":
+            self.remote.set(self.remotes[0][0])
+        self.show_remote()
+
+    def show_remote(self):
+        tone, text = logic.remote_state(self.remotes, self.remote.get())
+        self.remote_note.configure(text=text, style=tone + ".TLabel")
+
+    def check_gh(self):
+        try:
+            argv = logic.split_command(self.gh.get()) or ["gh"]
+        except SetupError as exc:
+            return self.app.say(str(exc), "error")
+        self.gh_note.configure(text="Checking…", style="Muted.TLabel")
+
+        def done(found):
+            self.gh_note.configure(text="GitHub CLI: " + found["text"],
+                                   style=("ok" if found["state"] == "ready" else "needs_you") + ".TLabel")
+
+        self.app.background(lambda: logic.gh_state(self.app.env, argv), done, "Asking the GitHub CLI…")
+
+    def collect(self):
+        block = logic.merge(self.cfg)["delivery"]
+        block.update(remote=self.remote.get().strip(), branch_prefix=self.prefix.get().strip(),
+                     batch_size=number(self.batch.get()), merge_method=chosen_key(self.method, logic.MERGE_METHODS),
+                     gh=logic.split_command(self.gh.get()) or ["gh"],
+                     pre_publish=logic.pre_publish_from_text(self.check.get(), self.seconds.get(), self.before))
+        block["routine"].update(max_changed_lines=number(self.lines.get()),
+                                kinds=[kind for kind, wanted in self.kinds.items() if wanted.get()])
+        block["ci"].update(rerun_failed=number(self.rerun.get()), required_checks=logic.lines(get(self.required)))
+        self.cfg.update(delivery=block, publish=self.publish.get(), auto_merge=bool(self.merge.get()))
+
+    def problems(self):
+        return logic.delivery_problems(self.cfg)
+
+
+class ScoutBox(ttk.Frame):
+    """How many drafts still lack details, and what SCOUT has proposed. It never starts a worker."""
+
+    def __init__(self, app, parent, cfg, resized=lambda: None):
+        super().__init__(parent)
+        self.app, self.cfg, self.proposal, self.resized = app, cfg, None, resized
+
+    def refresh(self):
+        """Fill the box, or leave it empty when there is nothing to say."""
+        for child in self.winfo_children():
+            child.destroy()
+        self.proposal = None
+        try:
+            drafts, lacking = logic.draft_gaps(Path(self.cfg["home"]) / "tasks.csv")
+        except (TaskError, KeyError):
+            drafts = 0
+        if not drafts:
+            self.configure(height=1)
+            return self.resized()
+        line = row(self, pady=(4, 2))
+        self.open_button = button(line, "Open the proposal", self.open, side="right", padx=0)
+        self.open_button.state(["disabled"])
+        button(line, "Copy “prepare the list”", self.copy, side="right")
+        label(line, f"Prepare with SCOUT: {lacking} of {drafts} draft(s) lack “Done when” or areas",
+              "Head.TLabel", wrap=False).pack(side="left")
+        label(self, logic.SCOUT_GUIDE, "Muted.TLabel").pack(fill="x")
+        self.latest = label(self, "", "Muted.TLabel")
+        self.latest.pack(fill="x", pady=(0, 4))
+        self.resized()
+        settings = logic.settings_path(self.cfg["home"])
+        if not settings.is_file():
+            self.latest.configure(text="Say it once setup is finished.")
+            return
+        home, latest, opener = self.cfg["home"], self.latest, self.open_button
+
+        def done(result):
+            if not latest.winfo_exists():
+                return
+            if not result.ok:
+                latest.configure(text=f"What SCOUT has done is not known. {result.problem}", style="needs_you.TLabel")
+            else:
+                found = logic.scout_view(home, result.data)
+                self.proposal = found["proposal"]
+                latest.configure(text=found["line"])
+                opener.state(["!disabled"] if self.proposal else ["disabled"])
+            self.resized()
+
+        self.app.background(lambda: self.app.helper("scout-status", settings=settings), done, "Reading the record…")
+
+    def copy(self):
+        self.app.clipboard(logic.SCOUT_PHRASE)
+        self.app.say("Copied. Paste it into the Orchestrator thread in T3.", "ok")
+
+    def open(self):
+        if self.proposal:
+            open_file_or_folder(self.app, self.proposal)
 
 
 class ListSection(Section):
@@ -632,6 +905,8 @@ class ListSection(Section):
         button(line, "Import a list…", self.choose)
         button(line, "Start from the example", self.example)
         button(line, "Confirm all that are ready", self.confirm_all, side="right", padx=0)
+        self.scout = ScoutBox(self.app, parent, self.cfg)
+        self.scout.pack(fill="x", pady=(4, 0))
         self.headline = label(parent, "", "Head.TLabel")
         self.headline.pack(fill="x", pady=(8, 0))
         self.blocking = label(parent, "", "needs_you.TLabel")
@@ -680,6 +955,7 @@ class ListSection(Section):
             self.table.view.see(keep)
         else:
             self.form.load(None)
+        self.scout.refresh()
         self.app.refresh_marks()
 
     def chosen(self):
@@ -828,8 +1104,7 @@ class OrchestratorSection(Section):
                 buttons = row(body, pady=0)
                 for key, text in step["actions"]:
                     button(buttons, text, lambda k=key: self.act(k))
-        self.app.orchestrator_state = ("ready" if all(s["state"] != "needs_you" for s in self.steps) and
-                                       self.steps[2]["state"] == "ready" else "needs_you")
+        self.app.orchestrator_state = "ready" if logic.orchestrator_ready(self.steps) else "needs_you"
         self.app.refresh_marks()
 
     def act(self, key):
@@ -839,12 +1114,15 @@ class OrchestratorSection(Section):
         env, home = self.app.env, self.cfg["home"]
         profile = self.setup["profile"] or str(logic.default_profile(env))
         if key.startswith("confirm:"):
-            self.setup["confirmed"][key.split(":", 1)[1]] = True
+            name = key.split(":", 1)[1]
+            self.setup["confirmed"][name] = profile if name == "signed_in" else True
             self.app.save_progress()
         elif key == "copy_instructions":
             self.app.say(f"Copied to {logic.install_instructions(home)}.", "ok")
         elif key == "create_profile":
-            self.app.say(f"Profile settings written to {logic.create_profile(profile, env)}.", "ok")
+            written = logic.create_profile(profile, env, self.setup)
+            self.app.save_progress()
+            self.app.say(f"Profile settings written to {written}.", "ok")
         elif key == "copy_signin":
             self.app.clipboard(logic.signin_command(profile))
             self.app.say("Sign-in command copied. Paste it into a new PowerShell window.", "ok")
@@ -882,9 +1160,11 @@ class OrchestratorSection(Section):
 STEPS = (("parts", "Check this computer", PartsSection), ("project", "Your project", ProjectSection),
          ("home", "KazT3 folder", HomeSection), ("tests", "Tests", TestsSection),
          ("workers", "Workers", WorkersSection), ("rules", "Rules", RulesSection),
+         ("delivery", "Delivery", DeliverySection),
          ("tasks", "Task list", ListSection), ("orchestrator", "Orchestrator", OrchestratorSection))
 PRIMARY = {"parts": "Continue", "project": "Use this project", "home": "Create folder and continue",
            "tests": "Confirm these tests", "workers": "Use these workers", "rules": "Use these rules",
+           "delivery": "Use these delivery settings",
            "tasks": "Use this list", "orchestrator": "Finish setup"}
 
 
@@ -978,6 +1258,8 @@ class Wizard(ttk.Frame):
                 "tests": "not_set_up" if not cfg.get("checks") else
                          "needs_you" if logic.test_problems(cfg) else "ready",
                 "workers": workers, "rules": "ready" if done.get("rules") else "not_set_up",
+                "delivery": "not_set_up" if not done.get("delivery") else
+                            "needs_you" if logic.delivery_problems(cfg) else "ready",
                 "tasks": tasks, "orchestrator": app.orchestrator_state}
 
     def refresh_marks(self):
@@ -1001,8 +1283,8 @@ class Wizard(ttk.Frame):
         key, app = self.key, self.app
         if key == "home":
             self.use_home()
-        if key == "rules":
-            app.setup["confirmed"]["rules"] = True
+        if key in ("rules", "delivery"):
+            app.setup["confirmed"][key] = True
         app.setup["confirmed"]["reached"] = max(self.index + 1, app.setup["confirmed"].get("reached", 0))
         app.save_progress()
         if key == "orchestrator":
@@ -1038,7 +1320,7 @@ class Wizard(ttk.Frame):
         choices = logic.instance_choices(app.env)
         path = logic.save_settings(app.cfg, choices)
         if not Path(app.cfg["tasks"]).is_file():
-            raise SetupError("There is no task list yet. Go to step 7, Task list.")
+            raise SetupError("There is no task list yet. Go to the Task list step.")
         logic.write_pointer(app.env, app.cfg["home"])
         app.save_progress()  # the answers now live in settings.json
 
@@ -1051,8 +1333,11 @@ class Wizard(ttk.Frame):
             count = ""
             if isinstance(runnable, list):
                 count = (f" {len(runnable)} task(s) can start." if runnable else
-                         " No task can start yet: confirm your drafts on the Tasks tab.")
-            app.say(f"Setup is complete and the check passed.{count} {NO_RUN_BUTTON}", "ok")
+                         " No task can start yet: confirm your drafts on the Tasks tab, or first tell the "
+                         "Orchestrator “prepare the list”.")
+            left = "" if app.orchestrator_state == "ready" else (" Some Orchestrator steps on this page are still "
+                                                                "open; finish them before you start work.")
+            app.say(f"Setup is complete and the check passed.{count}{left} {NO_RUN_BUTTON}", "ok")
             self.primary.configure(text="Open KazT3", command=lambda: app.show_main())
 
         app.background(lambda: app.helper("check", settings=path), done, "Checking the setup…")
@@ -1092,32 +1377,71 @@ class OverviewTab(Tab):
         label(line, "Overview", "Title.TLabel", wrap=False).pack(side="left")
         button(line, "Refresh", self.refresh, side="right", padx=0)
         label(self, NO_RUN_BUTTON, "Muted.TLabel").pack(fill="x", pady=(6, 2))
+        self.mode = label(self, "", "Head.TLabel")
+        self.mode.pack(fill="x", pady=(2, 0))
         self.note = label(self, "")
         self.note.pack(fill="x")
         self.hint = label(self, "", "needs_you.TLabel")
         self.hint.pack(fill="x")
-        self.table = Table(self, [("why", "Why", 520, True)], 18, tree=("Task", 360), scale=self.app.scale)
+        self.batch_area = ttk.Frame(self)
+        self.batch_area.pack(fill="x")
+        line = row(self.batch_area, pady=(6, 2))
+        label(line, "Batches", "Head.TLabel", wrap=False).pack(side="left")
+        self.batch_note = label(line, "", "Muted.TLabel", wrap=False)
+        self.batch_note.pack(side="left", padx=(12, 0))
+        self.open_pr = button(line, "Open the pull request", self.open_pull_request, side="right", padx=0)
+        self.batches = Table(self.batch_area, [("tasks", "Tasks", 200, True), ("stage", "Stage", 130, False),
+                                               ("waits", "Waits for", 300, True)],
+                             3, tree=("Batch", 110), scale=self.app.scale)
+        self.batches.view.bind("<<TreeviewSelect>>", lambda e: self.pick_batch())
+        self.table = Table(self, [("why", "Why", 520, True)], 12, tree=("Task", 360), scale=self.app.scale)
         self.table.pack(fill="both", expand=True, pady=(8, 0))
+        self.urls = {}
         self.refresh()
 
     def refresh(self):
         self.draw([])
+        self.show_batches(None, None)
 
         def done(results):
             report, status = results
             answers = [r.data for r in (report, status) if r.ok]
             self.draw(answers)
+            state = status.data if status.ok else None
+            text, attention = logic.mode_line(state)
+            self.mode.configure(text=text, style="needs_you.TLabel" if attention else "Head.TLabel")
+            self.show_batches(report.data if report.ok else None, state)
             problem = report.problem or status.problem
-            mode = status.data.get("mode") if status.ok and isinstance(status.data, dict) else "running"
-            if problem:
-                self.note.configure(text=f"What is in progress is not known. {problem}", style="needs_you.TLabel")
-            elif mode in ("paused", "stopped"):
-                self.note.configure(text=f"You {mode} the work. Tell the Orchestrator “Continue” to go on.",
-                                    style="needs_you.TLabel")
-            else:
-                self.note.configure(text="")
+            self.note.configure(text=f"What is in progress is not known. {problem}" if problem else "",
+                                style="needs_you.TLabel")
 
         self.app.background(lambda: from_record(self.app), done, "Reading the record…")
+
+    def show_batches(self, report, status):
+        rows = logic.batch_rows(self.cfg, report, status)
+        self.batches.clear()
+        self.urls = {r["batch"]: r["url"] for r in rows}
+        for item in rows:
+            self.batches.view.insert("", "end", iid=item["batch"], text=item["batch"],
+                                     values=(item["tasks"], item["stage"], item["waits"]))
+        if rows:
+            self.batches.view.configure(height=min(len(rows), 3))
+            self.batches.pack(fill="x")
+            self.batch_note.configure(text="")
+            self.open_pr.pack(side="right")
+        else:
+            self.batches.pack_forget()
+            self.open_pr.pack_forget()
+            self.batch_note.configure(text="None yet. Verified tasks are combined into a batch before publishing.")
+        self.open_pr.state(["disabled"])
+
+    def pick_batch(self):
+        self.open_pr.state(["!disabled"] if self.urls.get(self.batches.selected()) else ["disabled"])
+
+    def open_pull_request(self):
+        url = self.urls.get(self.batches.selected())
+        if url:
+            webbrowser.open(url)
 
     def draw(self, answers):
         self.table.clear()
@@ -1126,7 +1450,8 @@ class OverviewTab(Tab):
             drafts = sum(len(rows) for name, rows in sections if name == "Not confirmed yet")
             startable = any(rows for name, rows in sections if name == "Can start now")
             self.hint.configure(text=f"Nothing can start yet: {drafts} task(s) are still drafts. On the Tasks tab, "
-                                     "check each one and set its State to ready." if drafts and not startable else "")
+                                     "check each one and set its State to ready, or first tell the Orchestrator "
+                                     "“prepare the list”." if drafts and not startable else "")
         except TaskError as exc:
             self.note.configure(text="The task list has a problem:\n" + "\n".join(exc.problems), style="error.TLabel")
             return
@@ -1141,25 +1466,30 @@ class OverviewTab(Tab):
 
 class TasksTab(Tab):
     def build(self):
-        self.configure(padding=(28, 18))
-        line = row(self, pady=0)
+        bottom = ttk.Frame(self, padding=(28, 8))  # packed first so the buttons stay visible in a small window
+        bottom.pack(side="bottom", fill="x")
+        ttk.Separator(self).pack(side="bottom", fill="x")
+        self.page = ScrollPage(self, stretch=True)
+        self.page.pack(fill="both", expand=True)
+        inner = self.page.inner
+        line = row(inner, pady=0)
         label(line, "Tasks", "Title.TLabel", wrap=False).pack(side="left")
         button(line, "Refresh", self.refresh, side="right", padx=0)
         button(line, "Import a list…", lambda: self.app.show_setup("tasks"), side="right")
         button(line, "Open the folder", lambda: open_folder(self.cfg["home"]), side="right")
-        self.note = label(self, "", "error.TLabel")
+        self.note = label(inner, "", "error.TLabel")
         self.note.pack(fill="x")
+        self.scout = ScoutBox(self.app, inner, self.cfg, self.page.fit)
+        self.scout.pack(fill="x")
         self.answers = []
-        bottom = ttk.Frame(self)  # packed first so the buttons stay visible in a small window
-        bottom.pack(side="bottom", fill="x")
-        self.table = Table(self, [("order", "Order", 60, False), ("kind", "Kind", 60, False),
-                                  ("state", "State", 80, False), ("status", "Where it stands", 340, True)],
-                           7, tree=("Task", 340), scale=self.app.scale)
+        self.table = Table(inner, [("order", "Order", 60, False), ("kind", "Kind", 60, False),
+                                   ("state", "State", 80, False), ("status", "Where it stands", 340, True)],
+                           6, tree=("Task", 340), scale=self.app.scale)
         self.table.pack(fill="both", expand=True, pady=6)
         self.table.view.bind("<<TreeviewSelect>>", lambda e: self.pick())
-        self.form = TaskForm(bottom)
+        self.form = TaskForm(inner)
         self.form.pack(fill="x")
-        line = row(bottom, pady=(8, 0))
+        line = row(bottom, pady=(0, 4))
         button(line, "Save changes", self.save, "Primary.TButton")
         button(line, "Move up", lambda: self.move(-1))
         button(line, "Move down", lambda: self.move(1))
@@ -1176,6 +1506,7 @@ class TasksTab(Tab):
 
     def refresh(self):
         self.draw()
+        self.scout.refresh()
 
         def done(results):
             self.answers = [r.data for r in results if r.ok]
@@ -1203,7 +1534,10 @@ class TasksTab(Tab):
             self.form.load(None)
 
     def pick(self):
-        self.form.load(self.rows.get(self.table.selected()))
+        task = self.rows.get(self.table.selected())
+        self.form.load(task)
+        if task:
+            self.page.reveal(self.form)
 
     def change(self, action, said):
         def act():
@@ -1212,6 +1546,8 @@ class TasksTab(Tab):
                 raise SetupError("Select a task in the table first.")
             changed = action(key)
             self.draw(key)
+            if changed:
+                self.scout.refresh()
             self.app.say(said(key) if changed else "Nothing to change.", "ok")
 
         self.app.attempt(act)
@@ -1247,6 +1583,9 @@ class SettingsTab(Tab):
         button(foot, "Save changes", self.save, "Primary.TButton", side="right", padx=0)
         button(foot, "Run health check", self.health, side="right")
         button(foot, "Orchestrator setup", lambda: self.app.show_setup("orchestrator"))
+        jumps = ttk.Frame(self, padding=(28, 10, 28, 0))
+        jumps.pack(side="top", fill="x")
+        ttk.Label(jumps, text="Go to", style="Muted.TLabel").pack(side="left", padx=(0, 8))
         self.page = ScrollPage(self)
         self.page.pack(fill="both", expand=True)
         inner = self.page.inner
@@ -1256,10 +1595,38 @@ class SettingsTab(Tab):
         button(line, "Open another KazT3 folder…", self.other)
         button(line, "Set up a new one…", lambda: self.app.new_setup())
         self.edited = logic.merge(self.cfg)
-        self.sections = []
-        for kind in (ProjectSection, TestsSection, WorkersSection, RulesSection):
-            ttk.Separator(inner).pack(fill="x", pady=20)
+        self.sections, self.anchors = [], {}
+        for title, kind in (("Project", ProjectSection), ("Tests", TestsSection), ("Workers", WorkersSection),
+                            ("Rules", RulesSection), ("Delivery", DeliverySection)):
+            self.anchor(inner, title)
             self.sections.append(kind(self.app, inner, self.edited))
+        self.anchor(inner, "Files and removal")
+        self.build_places(inner)
+        for title in self.anchors:
+            button(jumps, title, lambda t=title: self.jump(t), padx=(0, 4))
+
+    def anchor(self, inner, title):
+        line = ttk.Separator(inner)
+        line.pack(fill="x", pady=20)
+        self.anchors[title] = line
+
+    def jump(self, title):
+        self.update_idletasks()
+        height = max(self.page.inner.winfo_reqheight(), 1)
+        self.page.canvas.yview_moveto(self.anchors[title].winfo_y() / height)
+
+    def build_places(self, inner):
+        heading(inner, "Where KazT3 keeps things",
+                "Besides the KazT3 folder above, KazT3 keeps these outside your project.")
+        for place in logic.kept_places(self.app.env, self.cfg, self.app.setup):
+            line = row(inner, pady=6)
+            button(line, "Open", lambda p=place["folder"]: open_file_or_folder(self.app, p), side="right", padx=0)
+            label(line, place["name"], "Head.TLabel").pack(fill="x")
+            label(line, f"{place['path']}\n{place['note']}", "Muted.TLabel").pack(fill="x")
+        subheading(inner, "Remove KazT3 from this computer",
+                   "Deletes what KazT3 keeps outside your project. You see the exact list and confirm it first. Your "
+                   "project and T3's settings are never deleted.")
+        button(row(inner), "Remove KazT3…", self.app.remove_kazt3)
 
     def save(self):
         def act():
@@ -1294,76 +1661,139 @@ class SettingsTab(Tab):
 
 class LogTab(Tab):
     ALL = "All tasks"
-    MOST = 60  # histories read for the combined view, newest work first
 
     def build(self):
         self.configure(padding=(28, 18))
         label(self, "Log", "Title.TLabel", wrap=False).pack(anchor="w")
-        label(self, "What failed, what is on hold and what was decided, newest first.",
+        label(self, "What happened, newest first. Select a line to read more.",
               "Muted.TLabel").pack(fill="x", pady=(4, 6))
         line = row(self)
-        ttk.Label(line, text="Task", style="Muted.TLabel").pack(side="left", padx=(0, 8))
-        self.task = ttk.Combobox(line, state="readonly", width=14, values=[self.ALL, *self.ids()])
-        self.task.set(self.ALL)
-        self.task.pack(side="left", padx=(0, 16))
-        self.task.bind("<<ComboboxSelected>>", lambda e: self.refresh())
-        self.problems = tk.BooleanVar(value=True)
-        ttk.Checkbutton(line, text="Only problems and decisions", variable=self.problems,
-                        command=self.draw).pack(side="left")
+        self.task = self.filter(line, "Task", [self.ALL, *self.ids()], 12)
+        self.show_kinds = self.filter(line, "Show", list(logic.LOG_VIEWS), 20)
+        self.period = self.filter(line, "Since", list(logic.LOG_PERIODS), 14)
         button(line, "Refresh", self.refresh, side="right", padx=0)
         self.note = label(self, "", "Muted.TLabel")
         self.note.pack(fill="x")
         self.detail = text_box(self, 8, mono=True)
         self.detail.pack(side="bottom", fill="x", pady=(8, 0))
         self.table = Table(self, [("time", "When", 140, False), ("task", "Task", 70, False),
-                                  ("kind", "What", 90, False), ("summary", "Summary", 520, True)],
+                                  ("kind", "What", 110, False), ("summary", "Summary", 500, True)],
                            10, scale=self.app.scale)
         self.table.pack(fill="both", expand=True)
         self.table.view.bind("<<TreeviewSelect>>", lambda e: self.pick())
-        self.data, self.entries = [], []
+        self.entries = []
         self.refresh()
 
-    def fetch(self, chosen):
-        """The answers to show: one task's history, or the histories of all tasks that were worked on."""
-        path = logic.settings_path(self.cfg["home"])
-        if chosen:
-            result = self.app.helper("history", "--task", chosen, settings=path)
-            return ([result.data] if result.ok else []), result.problem
-        report, status = from_record(self.app)
-        problem = report.problem or status.problem
-        ids = logic.tasks_with_history(report.data if report.ok else None, status.data if status.ok else None)
-        histories = [self.app.helper("history", "--task", key, settings=path) for key in ids[:self.MOST]]
-        data = [h.data for h in histories if h.ok]
-        if not data and report.ok:
-            data = [report.data]
-        if len(ids) > self.MOST:
-            problem = problem or f"Showing {self.MOST} of {len(ids)} tasks. Choose a task to see any other."
-        return data, problem
+    def filter(self, line, title, values, width):
+        ttk.Label(line, text=title, style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        box = ttk.Combobox(line, state="readonly", width=width, values=values)
+        box.set(values[0])
+        box.pack(side="left", padx=(0, 16))
+        box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        return box
 
     def refresh(self):
-        chosen = "" if self.task.get() == self.ALL else self.task.get()
+        task = "" if self.task.get() == self.ALL else self.task.get()
+        view = self.show_kinds.get()
+        args = logic.history_args(task, view, self.period.get())
+        path = logic.settings_path(self.cfg["home"])
+        self.draw(None, view)
 
-        def done(answer):
-            self.data, problem = answer
-            self.note.configure(text=problem, style="needs_you.TLabel")
-            self.draw()
+        def done(result):
+            self.draw(result, view)
 
-        self.app.background(lambda: self.fetch(chosen), done, "Reading the record…")
+        self.app.background(lambda: self.app.helper("history", *args, settings=path), done, "Reading the record…")
 
-    def draw(self):
-        chosen = "" if self.task.get() == self.ALL else self.task.get()
-        self.entries = logic.log_entries(self.data, chosen, self.problems.get())
+    def draw(self, result, view):
+        data = result.data if result is not None and result.ok else None
+        self.entries = logic.log_rows(data, view)
         self.table.clear()
         for index, entry in enumerate(self.entries):
             self.table.view.insert("", "end", iid=str(index), values=(
                 entry["time"], entry["task"], entry["kind"], entry["summary"]))
+        note, style = "", "Muted.TLabel"
+        if result is not None and not result.ok:
+            note, style = result.problem, "needs_you.TLabel"
+        elif data and len(data.get("events") or []) >= logic.LOG_LIMIT:
+            note = f"Only the newest {logic.LOG_LIMIT} entries were read. Choose a task or a later “Since” for others."
+        self.note.configure(text=note, style=style)
         put(self.detail, "Select a line for the details." if self.entries else
-            "Nothing to show yet. Failures, holds and decisions appear here once work has run.", readonly=True)
+            "Nothing to show for this choice. Entries appear once the Orchestrator has started work.", readonly=True)
 
     def pick(self):
         key = self.table.selected()
         if key:
             put(self.detail, self.entries[int(key)]["detail"], readonly=True)
+
+
+class ReliabilityTab(Tab):
+    def build(self):
+        self.configure(padding=(28, 18))
+        line = row(self, pady=0)
+        label(line, "Reliability", "Title.TLabel", wrap=False).pack(side="left")
+        button(line, "Refresh", self.refresh, side="right", padx=0)
+        label(self, "What is costing time: work that is late or on hold, and CI checks that fail without a reason.",
+              "Muted.TLabel").pack(fill="x", pady=(4, 0))
+        subheading(self, "Late or on hold")
+        self.late_note = label(self, "", "Muted.TLabel")
+        self.late_note.pack(fill="x", pady=(0, 4))
+        self.late = Table(self, [("what", "What", 140, False), ("detail", "Detail", 500, True)],
+                          5, tree=("Task", 300), scale=self.app.scale)
+        self.late.pack(fill="both", expand=True)
+        self.late.view.bind("<<TreeviewSelect>>", lambda e: self.pick())
+        self.late_detail = label(self, "")
+        self.late_detail.pack(fill="x")
+        subheading(self, "Flaky checks", "Checks that failed and then passed with no change. The worst come first.")
+        self.flaky_note = label(self, "", "Muted.TLabel")
+        self.flaky_note.pack(fill="x", pady=(0, 4))
+        self.flaky = Table(self, [("flaky", "Failed, then passed", 150, False), ("failed", "Really failed", 110, False),
+                                  ("pending", "Not known yet", 110, False), ("last", "Last seen", 150, False)],
+                           6, tree=("Check", 340), scale=self.app.scale)
+        self.flaky.pack(fill="both", expand=True)
+        self.rows = []
+        self.refresh()
+
+    def refresh(self):
+        path = logic.settings_path(self.cfg["home"])
+        self.late.clear()
+        self.flaky.clear()
+        self.late_detail.configure(text="")
+
+        def done(results):
+            status, flaky = results
+            self.draw_late(status)
+            self.draw_flaky(flaky)
+
+        self.app.background(lambda: (self.app.helper("status", settings=path), self.app.helper("flaky", settings=path)),
+                            done, "Reading the record…")
+
+    def draw_late(self, result):
+        if not result.ok:
+            self.late_note.configure(text=result.problem, style="needs_you.TLabel")
+            return
+        self.rows = logic.attention_rows(result.data)
+        for index, (name, what, detail) in enumerate(self.rows):
+            self.late.view.insert("", "end", iid=str(index), text=name, values=(what, detail))
+        text = "" if self.rows else "Nothing is late or on hold."
+        waiting = logic.waiting_count(result.data)
+        if waiting:
+            text = f"{text} {waiting} task(s) wait for your decision; see Overview.".strip()
+        self.late_note.configure(text=text, style="Muted.TLabel")
+
+    def draw_flaky(self, result):
+        if not result.ok:
+            self.flaky_note.configure(text=result.problem, style="needs_you.TLabel")
+            return
+        rows = logic.flaky_rows(result.data)
+        for index, (check, *values) in enumerate(rows):
+            self.flaky.view.insert("", "end", iid=str(index), text=check, values=values)
+        self.flaky_note.configure(text="" if rows else "No check has failed in CI so far.", style="Muted.TLabel")
+
+    def pick(self):
+        key = self.late.selected()
+        if key:
+            name, what, detail = self.rows[int(key)]
+            self.late_detail.configure(text=f"{name} — {what.lower()}. {detail}")
 
 
 class CleanupTab(Tab):
@@ -1411,14 +1841,16 @@ class CleanupTab(Tab):
                 why = why or ("Finished or dropped; nothing in it would be lost." if key == "remove" else "")
                 self.table.view.insert(group, "end", text=what, values=(why,))
         count = len(self.found["remove"])
-        self.note.configure(text=f"{count} working copies can be removed." if count else "There is nothing to remove.",
+        copies = "1 working copy" if count == 1 else f"{count} working copies"
+        self.note.configure(text=f"{copies} can be removed." if count else "There is nothing to remove.",
                             style="ok.TLabel")
         self.clean_button.state(["!disabled"] if count else ["disabled"])
 
     def clean(self):
         count = len(self.found["remove"])
-        if not count or not self.app.confirm("Clean up", f"Delete {count} working copies for good? This cannot be "
-                                                         "undone. Accepted work stays in your project's Git."):
+        copies = "1 working copy" if count == 1 else f"{count} working copies"
+        if not count or not self.app.confirm("Clean up", f"Delete {copies} for good? This cannot be undone. "
+                                                         "Accepted work stays in your project's Git."):
             return
         path = logic.settings_path(self.cfg["home"])
 
@@ -1431,7 +1863,7 @@ class CleanupTab(Tab):
 
 
 TABS = (("overview", "Overview", OverviewTab), ("tasks", "Tasks", TasksTab), ("settings", "Settings", SettingsTab),
-        ("log", "Log", LogTab), ("cleanup", "Cleanup", CleanupTab))
+        ("log", "Log", LogTab), ("reliability", "Reliability", ReliabilityTab), ("cleanup", "Cleanup", CleanupTab))
 
 
 # ---------------------------------------------------------------- the window
@@ -1458,7 +1890,7 @@ class App:
     def reset(self):
         """Forget everything about one KazT3 folder."""
         self.cfg = logic.default_settings()
-        self.setup = {"draft": {}, "profile": "", "confirmed": {}}
+        self.setup = {"draft": {}, "profile": "", "confirmed": {}, "made_profile": ""}
         self.parts, self.hints, self.orchestrator_state = None, {}, "not_set_up"
 
     # ------------------------------------------------------------ look
@@ -1598,7 +2030,8 @@ class App:
         """Setup again, from the everyday window."""
         self.cfg = logic.load_settings(self.cfg["home"]) or self.cfg
         keys = [key for key, _, _ in STEPS]
-        self.setup["confirmed"].setdefault("rules", True)
+        for confirmed in ("rules", "delivery"):
+            self.setup["confirmed"].setdefault(confirmed, True)
         self.show_wizard(keys.index(step), revisit=True)
 
     def show_main(self, tab="overview"):
@@ -1757,6 +2190,78 @@ class App:
 
     def show_text(self, title, content):
         self.dialog(title, "", content, 20, ("Close",), True)
+
+    # ------------------------------------------------------------ removing KazT3
+
+    def ask_removal(self):
+        """The list of what removal deletes. Returns {"profile", "home"} when confirmed, else None."""
+        window = tk.Toplevel(self.root, background=PAGE)
+        window.title("Remove KazT3 from this computer")
+        window.transient(self.root)
+        height = min(int(640 * self.scale), self.root.winfo_screenheight() - 80)
+        window.geometry(f"{int(760 * self.scale)}x{height}")
+        frame = ttk.Frame(window, padding=18)
+        frame.pack(fill="both", expand=True)
+        label(frame, "This is exactly what will be deleted. It cannot be undone.", "Head.TLabel").pack(fill="x")
+        answer, profile, home = [None], tk.BooleanVar(value=False), tk.BooleanVar(value=False)
+        line = ttk.Frame(frame)
+        line.pack(side="bottom", fill="x", pady=(12, 0))
+        options = ttk.Frame(frame)
+        options.pack(fill="x", pady=8)
+        box = text_box(frame, 18, mono=True)
+        box.configure(wrap="char")
+
+        def redraw():
+            put(box, logic.plan_text(logic.uninstall_plan(self.env, self.cfg, self.setup, profile=profile.get(),
+                                                          home=home.get())), readonly=True)
+
+        for text, variable, why in (
+                ("Also delete the Orchestrator's profile folder, with its sign-in", profile,
+                 logic.profile_keep_reason(self.env, self.cfg, self.setup)),
+                ("Also delete the task list, record and settings in the KazT3 folder", home,
+                 logic.home_keep_reason(self.env, self.cfg))):
+            item = ttk.Checkbutton(options, text=text, variable=variable, command=redraw)
+            item.pack(anchor="w")
+            if why:
+                item.state(["disabled"])
+                label(options, why, "Muted.TLabel").pack(fill="x", padx=(26, 0))
+        box.pack(fill="both", expand=True)
+        redraw()
+
+        def remove():
+            answer[0] = {"profile": profile.get(), "home": home.get()}
+            window.destroy()
+
+        button(line, "Cancel", window.destroy, "Primary.TButton", side="right", padx=0)
+        button(line, "Delete what is listed", remove, side="right")
+        window.bind("<Escape>", lambda e: window.destroy())
+        window.grab_set()
+        self.root.wait_window(window)
+        return answer[0]
+
+    def remove_kazt3(self):
+        def act():
+            wanted = self.ask_removal()
+            if wanted is None:
+                return
+            plan = logic.uninstall_plan(self.env, self.cfg, self.setup, **wanted)
+            deletes_home = any(kind.startswith("home") for kind, _ in plan["delete"])
+            confirmed_home = deletes_home and self.confirm(
+                "Delete the KazT3 folder's files", f"Delete the task list and the record in {self.cfg['home']} for "
+                                                   "good? This cannot be undone.")
+            if deletes_home and not confirmed_home:
+                return self.say("Nothing was deleted.", "info")
+            problems = logic.uninstall(plan, confirmed=True, confirmed_home=confirmed_home)
+            manual = " ".join(plan["manual"])
+            self.finished_home = None
+            self.reset()
+            self.show_wizard()
+            if problems:
+                self.say("\n".join(problems), "error")
+            else:
+                self.say(f"KazT3's files were removed. Left for you: {manual}", "ok")
+
+        self.attempt(act)
 
 
 def make_sharp():

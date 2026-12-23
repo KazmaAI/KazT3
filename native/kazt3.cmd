@@ -1,25 +1,37 @@
 @echo off
 rem KazT3 launcher. No arguments: open the window. Anything else goes to the helper (kaz.py).
+rem minimum.py is the one place that says which Python is new enough.
 setlocal DisableDelayedExpansion
 set "HERE=%~dp0"
 set "PY="
 set "PYW="
+set "OLD="
 
 where py >nul 2>nul
 if errorlevel 1 goto try_python
-py -3 -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul
-if errorlevel 1 goto try_python
+py -3 -I "%HERE%minimum.py" >nul 2>nul
+if errorlevel 1 goto py_is_old
 set "PY=py -3"
 where pyw >nul 2>nul
 if not errorlevel 1 set "PYW=pyw -3"
 goto found
 
+:py_is_old
+py -3 -c "pass" >nul 2>nul
+if not errorlevel 1 set "OLD=py -3"
+
 :try_python
-python -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul
-if errorlevel 1 goto no_python
+python -I "%HERE%minimum.py" >nul 2>nul
+if errorlevel 1 goto python_is_old
 set "PY=python"
 where pythonw >nul 2>nul
 if not errorlevel 1 set "PYW=pythonw"
+goto found
+
+:python_is_old
+python -c "pass" >nul 2>nul
+if not errorlevel 1 set "OLD=python"
+goto no_python
 
 :found
 if "%~1"=="" goto window
@@ -38,10 +50,17 @@ exit /b 0
 exit /b %ERRORLEVEL%
 
 :no_python
-echo KazT3 needs Python 3.10 or newer, and none was found.
-echo Install it from https://www.python.org/downloads/ and keep "py launcher" ticked,
+if not defined OLD goto none_at_all
+%OLD% -I "%HERE%minimum.py"
+goto how_to_get_it
+
+:none_at_all
+echo KazT3 needs Python, and none was found.
+
+:how_to_get_it
+echo Install the newest Python from https://www.python.org/downloads/ and keep "py launcher" ticked,
 echo then start KazT3 again.
-pause
+if "%~1"=="" pause
 exit /b 1
 
 :no_tk

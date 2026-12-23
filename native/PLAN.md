@@ -15,11 +15,11 @@ list and starts. Nothing in the code may name a particular project, folder, acco
 | Part | What it does | Files |
 |---|---|---|
 | Orchestrator | An AI session (Claude, clean profile) that routes only. Never builds or reviews. Reads the record before it answers. | `native/orchestrator/` |
-| Workers | BUILD, CHECK, AUDIT started through T3 delegation on other providers, each in a private working copy. | started by the Orchestrator |
-| Helper | Deterministic commands the Orchestrator calls. Holds every hard rule. Standard library only. | `native/kaz.py` |
+| Workers | BUILD, CHECK, AUDIT started through T3 delegation on other providers, each in a private working copy. | started by the Orchestrator; `native/scout.py` |
+| Helper | Deterministic commands the Orchestrator calls. Holds every hard rule. Standard library only. | `native/kaz.py`, `native/delivery.py`, `native/host.py`, `native/cleanup.py`, `native/minimum.py` |
 | Tasks | The task list format, validation, selection, and edits (postpone, resume, move). List intake from an existing list. | `native/tasks.py`, `native/intake.py` |
 | Record | One local SQLite file with every step. Only the helper writes it. Any agent can report or take over from it. | `native/record.py` |
-| Panel | One window: first-run setup wizard, every setting, list migration and analysis, and the list of failures and holds. Never runs work. | `native/panel.py`, `native/kazt3.cmd` |
+| Panel | One window: first-run setup wizard, every setting, list migration and analysis, and the list of failures and holds. Never runs work. | `native/panel.py`, `native/panel_logic.py`, `native/kazt3.cmd` |
 
 A seam separates the Orchestrator and helper from how a worker is started. Today that is T3
 delegation. Nothing in the helper may depend on T3.
@@ -79,10 +79,17 @@ The Orchestrator never reads code or diffs; every command prints a short card-re
 
 ## Commands the Orchestrator can call
 
-`next`, `prepare`, `gate`, `verdict`, `status [--task ID]`, `report [--since DATE]`,
-`history --task ID`, `decide --run RUN ...` (record the owner's decision: allow more areas,
-accept a finding as out of scope, drop the task), `postpone ID [--until DATE]`, `resume ID`,
-`move ID --before ID`, `skip ID [--cascade]`, `note "text"`, `clean`, `doctor`, `detect`, `check`.
+Each answers with one JSON object. `--settings` may come before or after the command.
+
+| Group | Commands |
+|---|---|
+| Tasks | `next`, `list`, `prepare --task ID [--reuse RUN] [--force]`, `status [--task ID]`, `history [--task ID] [--limit N] [--kinds A,B] [--since DATE] [--full]` (never `--full` by the Orchestrator), `report [--since DATE]` |
+| Runs | `sent --run R --role build\|check\|scout\|audit --ref T`, `failed --run R --role build\|check --reason TEXT [--provider-limit]`, `overdue`, `gate --run R`, `verdict --run R` |
+| Owner decisions | `decide --run R (--accept-finding N... \| --allow-area PATH... \| --criteria TEXT \| --continue \| --drop) --reason TEXT`, `pause [--stop]`, `continue`, `mode [--run-until-blocked \| --single]`, `note TEXT` |
+| List | `postpone ID [--until DATE]`, `resume ID`, `move ID --before ID`, `skip ID [--cascade]`, `done ID` |
+| SCOUT | `scout-prepare [--draft LIST] [--tasks ID...] [--max N]`, `scout-review --run R`, `scout-accept --run R [--only ID...] [--except ID...] [--set ID field=value...] [--use-proposal ID[:field]...] [--owner-said TEXT]`, `scout-status [--draft LIST]` |
+| Delivery | `batch`, `publish --batch B [--owner-said TEXT]`, `ci --batch B [--rerun]`, `eject --batch B --task ID --reason TEXT`, `rework --task ID [--reason TEXT]`, `merge --batch B [--owner-said TEXT]`, `sync`, `flaky [--since DATE]` |
+| Housekeeping | `clean [--dry-run] [--purge-abandoned-older-than DAYS]`, `check`, `doctor`, `detect --project PATH` (setup) |
 
 Owner vocabulary the Orchestrator understands: Start, Yes, Run until blocked, Why?, Skip,
 Resume, Pause, Stop, Continue, Status, List, History.
