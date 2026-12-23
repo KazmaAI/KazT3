@@ -1508,6 +1508,70 @@ class WindowTests(Case):
         self.assertEqual(logic.importance({"value": "Highly wanted"}), "")
         self.assertEqual(logic.importance({"value": ""}), "")
 
+    def test_the_guide_follows_the_list(self):
+        home = self.root / "guide-home"
+        (home / "work").mkdir(parents=True)
+        cfg = logic.with_home(logic.default_settings(), home)
+        cfg["project"] = str(self.root)
+        logic.tasklist.write_new(cfg["tasks"], [])
+        steps = {one["id"]: one for one in logic.guide(self.env, cfg, {"confirmed": {}})}
+        self.assertEqual([steps[key]["state"] for key in ("list", "prepare", "confirm", "start")],
+                         ["not_set_up"] * 4)
+        self.assertEqual(steps["list"]["go"][1], ("setup", "tasks"))
+        row = dict.fromkeys(logic.tasklist.FIELDS, "") | {"id": "T001", "title": "A", "kind": "fix", "order": "10", "rev": "1"}
+        Path(cfg["tasks"]).unlink()
+        logic.tasklist.write_new(cfg["tasks"], [row | {"state": "draft"}])
+        steps = {one["id"]: one for one in logic.guide(self.env, cfg, {"confirmed": {}})}
+        self.assertEqual((steps["prepare"]["state"], steps["confirm"]["state"]), ("needs_you", "needs_you"))
+        self.assertEqual(steps["prepare"]["copy"][1], "Prepare the list")
+        self.assertEqual(steps["confirm"]["go"][1], ("task", "T001"))
+        Path(cfg["tasks"]).unlink()
+        logic.tasklist.write_new(cfg["tasks"], [row | {"state": "ready", "criteria": "It works", "areas": "app/"}])
+        steps = {one["id"]: one for one in logic.guide(self.env, cfg, {"confirmed": {"session": True}})}
+        self.assertEqual((steps["prepare"]["state"], steps["confirm"]["state"], steps["start"]["state"]),
+                         ("ready", "ready", "ready"))
+        self.assertEqual(steps["start"]["copy"][1], "Run until blocked")
+
+    def test_arranging_puts_fixes_first_and_the_important_ones_before_the_rest(self):
+        def row(key, kind, order, value="", state="ready"):
+            return dict.fromkeys(logic.tasklist.FIELDS, "") | {"id": key, "title": key, "kind": kind, "order": str(order),
+                                                      "rev": "1", "state": state, "value": value,
+                                                      "criteria": "c", "areas": "a/"}
+        rows = [row("N1", "new", 10), row("F1", "finish", 20), row("X1", "fix", 30), row("X2", "fix", 40, "Critical"),
+                row("D1", "fix", 5, state="done")]
+        listed = {one["id"]: one for one in rows}
+        moves = logic.arrangement(listed)
+        placed = sorted(moves, key=lambda key: int(moves[key]))
+        self.assertEqual(placed, ["X2", "X1", "F1", "N1"])
+        self.assertNotIn("D1", moves)  # a finished task keeps its place
+        for key, number in moves.items():
+            listed[key]["order"] = number
+        self.assertEqual(logic.arrangement(listed), {})
+
+    def test_requirements_say_how_to_get_what_is_missing(self):
+        found = {one["id"]: one for one in logic.requirements(self.env)}
+        self.assertEqual(set(found), {"python", "git", "t3", "providers", "gh"})
+        for one in found.values():
+            self.assertTrue(one["state"] == "ready" or one["how"], one["name"])
+
+    def test_the_look_is_remembered_and_both_looks_are_complete(self):
+        import panel
+        self.assertEqual(logic.read_theme(self.env), "system")
+        logic.write_theme(self.env, "light")
+        self.assertEqual(logic.read_theme(self.env), "light")
+        with self.assertRaises(SetupError):
+            logic.write_theme(self.env, "pink")
+        self.assertEqual(set(panel.THEMES["dark"]), set(panel.THEMES["light"]))
+        for look in panel.THEMES.values():
+            self.assertEqual({key: set(tags) for key, tags in look["TAGS"].items()},
+                             {"kind": set(logic.tasklist.KINDS), "importance": set(logic.IMPORTANCE),
+                              "state": set(logic.tasklist.STATES)})
+        try:
+            panel.use_theme("light")
+            self.assertEqual((panel.THEME, panel.PAGE), ("light", "#FFFFFF"))
+        finally:
+            panel.use_theme("dark")
+
     def test_importance_is_saved_as_its_own_option(self):
         task = {"id": "T001", "title": "A", "value": "High · worth it"}
         self.assertEqual(logic.changed_fields(task, {"title": "A", "importance": "high"}), {})

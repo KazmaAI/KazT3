@@ -169,6 +169,24 @@ def write_pointer(env, home):
     _save_text(env.pointer, str(home) + "\n", "The location of your KazT3 folder")
 
 
+THEME_CHOICES = ("system", "dark", "light")
+
+
+def read_theme(env):
+    """The look the owner chose: system (follow Windows), dark or light. Kept beside the note of the folder."""
+    try:
+        text = env.pointer.with_name("theme.txt").read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeDecodeError):
+        return "system"
+    return text if text in THEME_CHOICES else "system"
+
+
+def write_theme(env, choice):
+    if choice not in THEME_CHOICES:
+        raise SetupError("The look must be system, dark or light.")
+    _save_text(env.pointer.with_name("theme.txt"), choice + "\n", "Your choice of look")
+
+
 # ---------------------------------------------------------------- what the computer has
 
 def _quiet():
@@ -1976,6 +1994,176 @@ def first_message(home, cfg):
     return (opening + "Before anything else: list every instruction file, memory, skill, hook and MCP server you "
             "can see, and say which tools for editing files or starting subagents you have. Then run kaz doctor "
             "and kaz status.")
+
+
+def requirements(env, cfg=None):
+    """Everything a working setup needs, each with its state and how to get it. Nothing is installed or changed."""
+    items = prerequisites(env)
+    argv = ((cfg or {}).get("delivery") or {}).get("gh") or ["gh"]
+    seen = gh_state(env, argv)
+    items.append(_item("gh", "GitHub CLI", seen["state"] if seen["state"] in ("ready", "needs_you") else "needs_you",
+                       seen["text"], "Opens the pull requests and reads the CI results.",
+                       "" if seen["state"] == "ready" else
+                       "Only needed for publishing. Install it from cli.github.com (or: winget install GitHub.cli), "
+                       "run “gh auth login” once in a terminal, then press Check again."))
+    return items
+
+
+KIND_RANK = {"fix": 0, "finish": 1, "new": 2}
+
+
+def arrangement(tasks):
+    """{task id: its new order number} for the tasks that are not where the rule puts them.
+
+    The rule: fixes, then unfinished work, then new features; inside each the more important first; otherwise the
+    order they already have. Finished tasks keep their place and number.
+    """
+    levels = {level: rank for rank, level in enumerate(IMPORTANCE)}
+    queue = [task for task in tasklist.ordered(tasks) if task["state"] != "done"]
+    now = [task["id"] for task in queue]
+    wanted = sorted(queue, key=lambda task: (KIND_RANK.get(task["kind"], 9), levels.get(importance(task), len(levels)),
+                                             now.index(task["id"])))
+    if [task["id"] for task in wanted] == now:
+        return {}
+    return {task["id"]: str(place * 10) for place, task in enumerate(wanted, 1) if task["order"] != str(place * 10)}
+
+
+def arrange(cfg, helper):
+    """Put the open tasks in the rule's order, each change through the helper. Returns what to tell the owner."""
+    moves = arrangement(tasklist.load(cfg["tasks"]))
+    if not moves:
+        return "The list is already in order: fixes, unfinished work, then new features, the more important first."
+    for key, number in moves.items():
+        _tell(cfg, helper, "edit", key, f"--order={number}", f"--owner-said={OWNER_SAID}")
+    return f"Arranged: {len(moves)} task(s) got a new place. Fixes come first, then unfinished work, then new features."
+
+
+SAY = (("Run until blocked", "It keeps starting tasks until nothing can move without you."),
+       ("Status", "Where everything stands and what needs you."),
+       ("What did you send to BUILD for K019, and what came back?", "It shows the brief and the worker's result."),
+       ("Pause", "No new task starts; work under way finishes. “Continue” goes on."),
+       ("Postpone K019", "Sets one task aside. “Resume K019” brings it back."),
+       ("Add a task: …", "It adds what you describe to the list and asks what is missing."),
+       ("Prepare the list", "SCOUT reads your project and proposes “Done when” and areas for the drafts."),
+       ("Yes, publish it", "Your answer when it asks whether a batch may become a pull request."),
+       ("Merge it", "Your answer when a pull request is green and waits for you."))
+
+
+def _guide(key, title, state, detail, go=None, copy=None):
+    return {"id": key, "title": title, "state": state, "detail": detail, "go": go, "copy": copy}
+
+
+def guide(env, cfg, setup, status=None):
+    """The way from a finished setup to running work, step by step, each with where it stands now.
+
+    `go` is (button text, where): ("setup", step), ("tab", name), ("task", id) or ("new", ""). `copy` is
+    (button text, the text to copy).
+    """
+    home = Path(cfg["home"])
+    needs = requirements(env, cfg)
+    lacking_parts = [one for one in needs if one["state"] != "ready"]
+    lines = [f"{one['name']}: {one['detail']}" + (f" What to do: {one['how']}" if one["how"] else "")
+             for one in (lacking_parts or needs)]
+    steps = [_guide("needs", "What this computer needs", "needs_you" if lacking_parts else "ready",
+                    ("Missing or not ready:\n" if lacking_parts else "All in place:\n") + "\n".join(lines),
+                    ("Check this computer", ("setup", "parts")))]
+    steps += [_guide("project", "The project KazT3 works on", "ready",
+                    f"{cfg.get('project', '')}, branch {cfg.get('target', '')}. Everything KazT3 makes is in {home}. "
+                    "To work on another project, such as your real one after a trial, make a second setup: it gets "
+                    "its own folder, list and record, and this one stays as it is.",
+                    ("Set up another project…", ("new", "")))]
+
+    open_steps = [one for one in orchestrator_steps(env, cfg, setup)
+                  if one["state"] != "ready" and not one.get("skipped")]
+    if open_steps:
+        steps.append(_guide("orchestrator", "Get the Orchestrator ready", "needs_you",
+                            f"{len(open_steps)} step(s) are open. Next: {open_steps[0]['title']}. "
+                            f"{open_steps[0]['detail']}", ("Open the Orchestrator steps", ("setup", "orchestrator"))))
+    else:
+        steps.append(_guide("orchestrator", "Get the Orchestrator ready", "ready",
+                            "Its instructions, profile, T3 project and session are in place.",
+                            ("Open the Orchestrator steps", ("setup", "orchestrator"))))
+
+    try:
+        tasks = tasklist.load(cfg["tasks"])
+        drafts, lacking = draft_gaps(cfg["tasks"])
+        problem = ""
+    except (TaskError, OSError) as exc:
+        tasks, drafts, lacking, problem = {}, 0, 0, str(exc)
+    open_tasks = [task for task in tasks.values() if task["state"] != "done"]
+    ready = [task for task in tasks.values() if task["state"] == "ready"]
+    if problem:
+        steps.append(_guide("list", "Bring in your task list", "needs_you", f"The list cannot be read: {problem}",
+                            ("Open the Tasks tab", ("tab", "tasks"))))
+    elif not tasks:
+        steps.append(_guide("list", "Bring in your task list", "not_set_up",
+                            "The list is empty. Import the list you already have (a Markdown table or list, or a "
+                            "CSV); your own file is only read. Or add tasks one by one.",
+                            ("Import a list…", ("setup", "tasks"))))
+    else:
+        steps.append(_guide("list", "Bring in your task list", "ready",
+                            f"{len(tasks)} task(s) in the list, {len(open_tasks)} not done. Importing again only "
+                            "adds what the list does not have yet.", ("Import a list…", ("setup", "tasks"))))
+
+    if lacking:
+        steps.append(_guide("prepare", "Prepare the drafts", "needs_you",
+                            f"{lacking} draft(s) do not say when they are done or where the change goes, so they "
+                            "cannot run. Say “Prepare the list” to the Orchestrator: SCOUT reads your project and "
+                            "writes a proposal. Nothing in your list changes until you approve it. You can also "
+                            "fill a task in yourself on the Tasks tab.", ("Open the Tasks tab", ("tab", "tasks")),
+                            ("Copy “Prepare the list”", "Prepare the list")))
+    else:
+        steps.append(_guide("prepare", "Prepare the drafts", "ready" if tasks else "not_set_up",
+                            "Every draft says when it is done and where the change goes." if tasks
+                            else "Comes after the list.", ("Open the Tasks tab", ("tab", "tasks"))))
+
+    done_rows = len(tasks) - len(open_tasks)
+    moves = len(arrangement(tasks)) if tasks and not problem else 0
+    if not tasks:
+        steps.append(_guide("arrange", "Clean and arrange the list", "not_set_up", "Comes after the list."))
+    else:
+        steps.append(_guide("arrange", "Clean and arrange the list", "needs_you" if moves else "ready",
+                            (f"{moves} task(s) are not where the rule puts them. " if moves else "The list is in order. ")
+                            + "The rule: fixes first, then unfinished work, then new features; inside each, the more "
+                            "important first. “Arrange the list” on the Tasks tab does it in one go, and Move up "
+                            f"and Move down change single places. {done_rows} finished task(s) are hidden there "
+                            "unless you ask to see them; mark a task done when it was finished elsewhere.",
+                            ("Open the Tasks tab", ("tab", "tasks"))))
+
+    first = first_draft(cfg) if tasks and not problem else ""
+    if not tasks:
+        steps.append(_guide("confirm", "Confirm what may run", "not_set_up", "Comes after the list."))
+    elif ready:
+        steps.append(_guide("confirm", "Confirm what may run", "ready",
+                            f"{len(ready)} task(s) are ready" + (f", {drafts} still draft(s)." if drafts else ".")
+                            + " Only a ready task is ever started. Set the importance and the order here too.",
+                            ("Open the Tasks tab", ("tab", "tasks"))))
+    else:
+        steps.append(_guide("confirm", "Confirm what may run", "needs_you",
+                            "No task is ready, so nothing can start. Open a draft, read its “Done when” and areas, "
+                            "and set its State to ready.",
+                            (f"Open {first}", ("task", first)) if first else ("Open the Tasks tab", ("tab", "tasks"))))
+
+    session = bool(setup.get("confirmed", {}).get("session"))
+    steps.append(_guide("start", "Start the work", "ready" if session and ready else "needs_you" if ready else "not_set_up",
+                        "In T3, open the Orchestrator session in the KazT3 project and say “Run until blocked”. "
+                        "This window never starts work. A task that needs you is parked alone; the others keep "
+                        "going." if ready else "Comes when a task is ready.",
+                        None, ("Copy “Run until blocked”", "Run until blocked") if ready else None))
+
+    how = PUBLISH_NOW.get(cfg.get("publish", "batch"), "asks you once for each batch")
+    merging = ("Routine fixes merge by themselves when CI is green; anything else waits for your word."
+               if cfg.get("auto_merge") else "Every merge waits for your word.")
+    steps.append(_guide("delivery", "Publishing and merging", "ready",
+                        f"Verified tasks are combined into one pull request per batch. KazT3 {how}. {merging} "
+                        "Nothing is ever deployed.", ("Change these settings", ("setup", "delivery"))))
+
+    mode = mode_line(status)[0] if isinstance(status, dict) else ""
+    steps.append(_guide("follow", "Follow it and answer", "ready",
+                        "The Overview shows what is open and whose move it is; the Log shows every step. Questions "
+                        "and answers go through the Orchestrator session in T3." + (f" Now: {mode}" if mode else ""),
+                        ("Open the Overview", ("tab", "overview"))))
+    return steps
 
 
 def _same_path(one, other):

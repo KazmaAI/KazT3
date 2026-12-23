@@ -42,10 +42,66 @@ if __name__ == "__main__" and minimum.problem():
 import panel_logic as logic  # noqa: E402
 from panel_logic import SetupError, TaskError  # noqa: E402
 
-INK, MUTED, ACCENT, ACCENT_DARK = "#1D2733", "#5F6B7A", "#0F6B5C", "#0A4F44"
-PAGE, SHELL, LINE, SOFT = "#FFFFFF", "#F3F5F8", "#DDE2E9", "#E6F1EF"
-TONES = {"ready": "#157347", "needs_you": "#9A5B00", "not_set_up": "#6B7280",
-         "info": MUTED, "ok": "#157347", "warn": "#9A5B00", "error": "#B42318"}
+# The colours of kazma.ai: deep navy and one blue, by night and by day. Tags are a tint with text of the same hue.
+THEMES = {
+    "dark": {
+        "INK": "#EEF3FB", "MUTED": "#9FB0C9", "ACCENT": "#2563EB", "ACCENT_DARK": "#1D4ED8", "BRAND": "#8AB8FF",
+        "PAGE": "#0E1626", "SHELL": "#121B2E", "LINE": "#1E2D4A", "SOFT": "#1B2945", "FIELD": "#0A1120",
+        "EDGE": "#2B3D63", "FAINT": "#5D6F8A", "OFF": "#243456", "BAR": "#2B4068",
+        "TONES": {"ready": "#34D399", "needs_you": "#FBBF24", "not_set_up": "#8B9BB3", "ok": "#34D399",
+                  "warn": "#FBBF24", "error": "#F87171"},
+        "TAGS": {
+            "kind": {"fix": ("#3B2A14", "#FDBA74"), "finish": ("#0C2F49", "#7DD3FC"), "new": ("#2A2350", "#C4B5FD")},
+            "importance": {"critical": ("#44181A", "#FCA5A5"), "high": ("#43240F", "#FDBA74"),
+                           "medium": ("#3A3210", "#FDE047"), "low": ("#1B2945", "#C5D0E0")},
+            "state": {"ready": ("#0F3327", "#6EE7B7"), "draft": ("#1B2945", "#C5D0E0"),
+                      "decision": ("#421A31", "#F9A8D4"), "postponed": ("#243456", "#C5D0E0"),
+                      "done": ("#16223A", "#8AB8FF")}},
+    },
+    "light": {
+        "INK": "#0C1526", "MUTED": "#55687E", "ACCENT": "#2563EB", "ACCENT_DARK": "#1D4ED8", "BRAND": "#1D4ED8",
+        "PAGE": "#FFFFFF", "SHELL": "#F6F7F9", "LINE": "#D6DCE7", "SOFT": "#DBEAFE", "FIELD": "#FFFFFF",
+        "EDGE": "#CBD5E1", "FAINT": "#98A2B3", "OFF": "#A9BBDD", "BAR": "#C4CCD8",
+        "TONES": {"ready": "#157347", "needs_you": "#9A5B00", "not_set_up": "#5E6E86", "ok": "#157347",
+                  "warn": "#9A5B00", "error": "#B42318"},
+        "TAGS": {
+            "kind": {"fix": ("#FDEAD7", "#B54708"), "finish": ("#E0F2FE", "#075985"), "new": ("#EDE9FE", "#5B21B6")},
+            "importance": {"critical": ("#FEE4E2", "#B42318"), "high": ("#FFEDD5", "#C2410C"),
+                           "medium": ("#FEF7C3", "#854D0E"), "low": ("#F2F4F7", "#475467")},
+            "state": {"ready": ("#DCFCE7", "#157347"), "draft": ("#F2F4F7", "#475467"),
+                      "decision": ("#FCE7F3", "#9D174D"), "postponed": ("#E2E8F0", "#334155"),
+                      "done": ("#DBEAFE", "#1E40AF")}},
+    },
+}
+THEME_WORDS = {"system": "Follow Windows", "dark": "Dark", "light": "Light"}
+INK = MUTED = ACCENT = ACCENT_DARK = BRAND = PAGE = SHELL = LINE = SOFT = FIELD = EDGE = FAINT = OFF = BAR = ""
+TONES, TAG_COLOURS, THEME = {}, {}, "dark"
+
+
+def system_theme():
+    """"light" when Windows is set to light apps, otherwise Kazma's own dark."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+            return "light" if winreg.QueryValueEx(key, "AppsUseLightTheme")[0] else "dark"
+    except (ImportError, OSError):
+        return "dark"
+
+
+def use_theme(choice):
+    """Set the colours every widget is drawn with. `choice` is system, dark or light."""
+    global THEME
+    THEME = choice if choice in ("dark", "light") else system_theme()
+    chosen = THEMES[THEME]
+    globals().update({name: value for name, value in chosen.items() if name not in ("TONES", "TAGS")})
+    TONES.clear()
+    TONES.update(chosen["TONES"] | {"info": chosen["MUTED"]})
+    TAG_COLOURS.clear()
+    TAG_COLOURS.update(chosen["TAGS"])
+
+
+use_theme("dark")
 MARKS = {"ready": "✔", "needs_you": "!", "not_set_up": "○"}
 NO_RUN_BUTTON = ("This window never starts work. To run tasks, open the Orchestrator session in T3 and say "
                  "“Run until blocked”.")
@@ -170,16 +226,6 @@ class Table(ttk.Frame):
     def selected(self):
         chosen = self.view.selection()
         return chosen[0] if chosen else ""
-
-
-# Tags: a soft tint with strong text of the same hue, so a column can be read at a glance without shouting.
-TAG_COLOURS = {
-    "kind": {"fix": ("#FDEAD7", "#B54708"), "finish": ("#E0F2FE", "#075985"), "new": ("#EDE9FE", "#5B21B6")},
-    "importance": {"critical": ("#FEE4E2", "#B42318"), "high": ("#FFEDD5", "#C2410C"),
-                   "medium": ("#FEF7C3", "#854D0E"), "low": ("#F2F4F7", "#475467")},
-    "state": {"ready": ("#DCFCE7", "#157347"), "draft": ("#F2F4F7", "#475467"), "decision": ("#FCE7F3", "#9D174D"),
-              "postponed": ("#E2E8F0", "#334155"), "done": (SOFT, ACCENT_DARK)},
-}
 
 
 class TaskTable(ttk.Frame):
@@ -1562,7 +1608,7 @@ class Wizard(ttk.Frame):
             state = states[key]
             current = index == self.index
             item.configure(text=f"{MARKS[state]}   {index + 1}. {title}", background=SOFT if current else SHELL,
-                           foreground=ACCENT_DARK if current else TONES[state] if state == "needs_you" else INK,
+                           foreground=BRAND if current else TONES[state] if state == "needs_you" else INK,
                            font="KazHead" if current else "TkDefaultFont")
 
     def advance(self):
@@ -1748,6 +1794,78 @@ class OpenNow(ttk.Frame):
         self.app.attempt(act)
 
 
+class GuideTab(Tab):
+    """From a finished setup to running work: every step with where it stands now and a way to get there."""
+
+    def build(self):
+        self.page = ScrollPage(self, stretch=True)
+        self.page.pack(fill="both", expand=True)
+        inner = self.page.inner
+        line = row(inner, pady=0)
+        label(line, "Guide", "Title.TLabel", wrap=False).pack(side="left")
+        button(line, "Check again", self.refresh, side="right", padx=0)
+        label(inner, "How to get from here to running work. Each step shows where it stands on this computer. "
+                     + NO_RUN_BUTTON, "Muted.TLabel").pack(fill="x", pady=(6, 8))
+        self.list = ttk.Frame(inner)
+        self.list.pack(fill="x")
+        ttk.Separator(inner).pack(fill="x", pady=(12, 8))
+        label(inner, "What to say to the Orchestrator", "Head.TLabel").pack(fill="x")
+        label(inner, "Plain words work; these are examples. Click one to copy it.", "Muted.TLabel").pack(fill="x",
+                                                                                                        pady=(0, 4))
+        for words, meaning in logic.SAY:
+            line = row(inner, pady=1)
+            ttk.Button(line, text=words, style="Link.TButton",
+                       command=lambda text=words: self.copy(text)).pack(side="left")
+            label(line, meaning, "Muted.TLabel").pack(side="left", fill="x", expand=True, padx=(12, 0))
+        self.steps = []
+        self.refresh()
+
+    def refresh(self):
+        self.draw(None)
+
+        def done(results):
+            self.draw(results[0].data if results[0].ok else None)
+
+        self.app.background(lambda: ask_helper(self.app, "status"), done, "Reading the record…")
+
+    def draw(self, status):
+        for child in self.list.winfo_children():
+            child.destroy()
+        self.steps = logic.guide(self.app.env, self.cfg, self.app.setup, status)
+        for number, item in enumerate(self.steps, 1):
+            line = row(self.list, pady=6)
+            ttk.Label(line, text=MARKS[item["state"]], style=item["state"] + ".TLabel", width=3).pack(side="left",
+                                                                                                    anchor="n")
+            body = ttk.Frame(line)
+            body.pack(side="left", fill="x", expand=True)
+            label(body, f"{number}. {item['title']}", "Head.TLabel").pack(fill="x")
+            label(body, item["detail"]).pack(fill="x")
+            actions = row(body, pady=(3, 0))
+            if item["go"]:
+                text, where = item["go"]
+                button(actions, text, lambda where=where: self.app.attempt(lambda: self.go(where)))
+            if item["copy"]:
+                text, words = item["copy"]
+                button(actions, text, lambda words=words: self.copy(words))
+        self.page.fit()
+
+    def copy(self, text):
+        self.app.clipboard(text)
+        self.app.say(f"Copied: {text}", "ok")
+
+    def go(self, where):
+        kind, name = where
+        if kind == "setup":
+            self.app.show_setup(name)
+        elif kind == "tab":
+            self.app.show_tab(name)
+        elif kind == "task":
+            self.app.show_task(name)
+        elif kind == "new" and self.app.confirm("Set up another project", "Start a new setup for another project? "
+                                                "This one stays as it is, and you can open it again from Settings."):
+            self.app.new_setup()
+
+
 class OverviewTab(Tab):
     def build(self):
         self.page = ScrollPage(self, stretch=True)
@@ -1908,6 +2026,10 @@ class TasksTab(Tab):
         button(line, "Import a list…", lambda: self.app.show_setup("tasks"), side="right")
         button(line, "Open the folder", lambda: open_folder(self.cfg["home"]), side="right")
         button(line, "Add a task…", self.add, side="right")
+        button(line, "Arrange the list…", self.arrange, side="right")
+        self.show_done = tk.BooleanVar(value=False)
+        ttk.Checkbutton(line, text="Show finished", variable=self.show_done,
+                        command=lambda: self.draw(self.table.selected())).pack(side="right", padx=(0, 12))
         self.note = label(inner, "", "error.TLabel")
         self.note.pack(fill="x")
         self.scout = ScoutBox(self.app, inner, self.cfg, self.page.fit)
@@ -1958,8 +2080,8 @@ class TasksTab(Tab):
             self.note.configure(text="\n".join(exc.problems) + "\nOpen the folder, fix tasks.csv, then Refresh.")
             return
         self.note.configure(text="")
-        self.rows = {r["id"]: r for r in rows}
-        for item in rows:
+        self.rows = {r["id"]: r for r in rows if self.show_done.get() or r["state"] != "done" or r["id"] == keep}
+        for item in self.rows.values():
             self.table.insert(item["id"], {**item, "task": f"{item['id']}  {item['title']}"})
         self.table.draw()
         if keep in self.rows:
@@ -2017,6 +2139,21 @@ class TasksTab(Tab):
     def move(self, direction):
         self.change(lambda key: logic.move_step(self.cfg, key, direction, self.app.helper))
 
+    def arrange(self):
+        def act():
+            moves = logic.arrangement(logic.tasklist.load(self.cfg["tasks"]))
+            if not moves:
+                return self.app.say(logic.arrange(self.cfg, self.app.helper), "ok")
+            if not self.app.confirm("Arrange the list", f"Give {len(moves)} task(s) a new place? Fixes come first, "
+                                    "then unfinished work, then new features; inside each, the more important "
+                                    "first. Work under way is not disturbed, and every change is recorded."):
+                return
+            said = logic.arrange(self.cfg, self.app.helper)
+            self.refresh(self.table.selected())
+            self.app.say(said, "ok")
+
+        self.app.attempt(act)
+
     def resume(self):
         self.change(lambda key: logic.resume(self.cfg, key, self.app.helper))
 
@@ -2057,6 +2194,13 @@ class SettingsTab(Tab):
         button(line, "Open the folder", lambda: open_folder(self.cfg["home"]))
         button(line, "Open another KazT3 folder…", self.other)
         button(line, "Set up a new one…", lambda: self.app.new_setup())
+        line = row(inner, pady=(10, 0))
+        ttk.Label(line, text="Look", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        self.look = ttk.Combobox(line, state="readonly", width=16, values=list(THEME_WORDS.values()))
+        self.look.set(THEME_WORDS[logic.read_theme(self.app.env)])
+        self.look.pack(side="left")
+        self.look.bind("<<ComboboxSelected>>", lambda e: self.app.attempt(self.change_look))
+        ttk.Label(line, text="Kazma's colours, by night or by day.", style="Muted.TLabel").pack(side="left", padx=12)
         self.edited = logic.merge(self.cfg)
         self.sections, self.anchors = [], {}
         for title, kind in (("Project", ProjectSection), ("Tests", TestsSection), ("Workers", WorkersSection),
@@ -2067,6 +2211,10 @@ class SettingsTab(Tab):
         self.build_places(inner)
         for title in self.anchors:
             button(jumps, title, lambda t=title: self.jump(t), padx=(0, 4))
+
+    def change_look(self):
+        choice = next(key for key, words in THEME_WORDS.items() if words == self.look.get())
+        self.app.root.after_idle(lambda: self.app.set_theme(choice))  # after this click has finished
 
     def anchor(self, inner, title):
         line = ttk.Separator(inner)
@@ -2423,7 +2571,8 @@ class CleanupTab(Tab):
         self.app.background(lambda: self.app.helper("clean", settings=path), done, "Cleaning up…")
 
 
-TABS = (("overview", "Overview", OverviewTab), ("tasks", "Tasks", TasksTab), ("settings", "Settings", SettingsTab),
+TABS = (("guide", "Guide", GuideTab), ("overview", "Overview", OverviewTab), ("tasks", "Tasks", TasksTab),
+        ("settings", "Settings", SettingsTab),
         ("log", "Log", LogTab), ("reliability", "Reliability", ReliabilityTab), ("cleanup", "Cleanup", CleanupTab))
 
 
@@ -2437,6 +2586,7 @@ class App:
         self.finished_home = None  # where "Close setup" goes back to
         self.scale = max(root.winfo_fpixels("1i") / 96.0, 1.0)
         self.reset()
+        use_theme(logic.read_theme(self.env))
         self.style()
         root.title("KazT3")
         width = min(int(1100 * self.scale), root.winfo_screenwidth() - 40)
@@ -2457,14 +2607,22 @@ class App:
     # ------------------------------------------------------------ look
 
     def style(self):
-        family = "Segoe UI" if "Segoe UI" in font.families(self.root) else \
-            font.nametofont("TkDefaultFont", self.root).actual("family")
+        known = font.families(self.root)  # kazma.ai is set in IBM Plex Sans; Segoe UI is the nearest on Windows
+        family = next((name for name in ("IBM Plex Sans", "Segoe UI") if name in known),
+                      font.nametofont("TkDefaultFont", self.root).actual("family"))
         font.nametofont("TkDefaultFont", self.root).configure(family=family, size=10)
         font.nametofont("TkTextFont", self.root).configure(family=family, size=10)
         mono = "Consolas" if "Consolas" in font.families(self.root) else "Courier"
-        self.fonts = [font.Font(self.root, name="KazTitle", family=family, size=16, weight="bold", exists=False),
-                      font.Font(self.root, name="KazHead", family=family, size=10, weight="bold", exists=False),
-                      font.Font(self.root, name="KazMono", family=mono, size=10, exists=False)]
+        made = set(font.names(self.root))  # the style is set again when the theme changes
+        self.fonts = [font.Font(self.root, name=name, exists=name in made) for name in ("KazTitle", "KazHead", "KazMono")]
+        self.fonts[0].configure(family=family, size=16, weight="bold")
+        self.fonts[1].configure(family=family, size=10, weight="bold")
+        self.fonts[2].configure(family=mono, size=10)
+        self.root.configure(background=PAGE)
+        self.root.option_add("*TCombobox*Listbox.background", FIELD)
+        self.root.option_add("*TCombobox*Listbox.foreground", INK)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
         style = ttk.Style(self.root)
         style.theme_use("clam")
         style.configure(".", background=PAGE, foreground=INK, font="TkDefaultFont", bordercolor=LINE,
@@ -2474,30 +2632,39 @@ class App:
         style.configure("Muted.TLabel", foreground=MUTED)
         for name, colour in TONES.items():
             style.configure(name + ".TLabel", foreground=colour)
-        style.configure("TButton", padding=(12, 5), background=PAGE, lightcolor=PAGE, darkcolor=PAGE,
-                        bordercolor="#C3CBD6")
-        style.map("TButton", background=[("pressed", SOFT), ("active", SHELL)], foreground=[("disabled", "#9AA3AF")])
-        style.configure("Link.TButton", padding=(0, 2), background=PAGE, foreground=ACCENT, borderwidth=0,
-                        font="KazHead", relief="flat")
-        style.map("Link.TButton", foreground=[("active", ACCENT_DARK)], background=[("active", PAGE)])
+        style.configure("TButton", padding=(12, 5), background=SHELL, foreground=INK, lightcolor=SHELL,
+                        darkcolor=SHELL, bordercolor=EDGE)
+        style.map("TButton", background=[("pressed", SOFT), ("active", SOFT)], foreground=[("disabled", FAINT)])
+        style.configure("Link.TButton", padding=(0, 2), background=PAGE, foreground=BRAND, borderwidth=0,
+                        font="KazHead", relief="flat", lightcolor=PAGE, darkcolor=PAGE, bordercolor=PAGE)
+        style.map("Link.TButton", foreground=[("active", INK)], background=[("active", PAGE)])
         style.configure("Primary.TButton", padding=(18, 6), background=ACCENT, foreground="#FFFFFF",
                         bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT, font="KazHead")
-        style.map("Primary.TButton", background=[("disabled", "#A9BFBA"), ("active", ACCENT_DARK)],
-                  foreground=[("disabled", "#FFFFFF")], bordercolor=[("disabled", "#A9BFBA")],
-                  lightcolor=[("disabled", "#A9BFBA")], darkcolor=[("disabled", "#A9BFBA")])
+        style.map("Primary.TButton", background=[("disabled", OFF), ("active", ACCENT_DARK)],
+                  foreground=[("disabled", "#FFFFFF")], bordercolor=[("disabled", OFF)],
+                  lightcolor=[("disabled", OFF)], darkcolor=[("disabled", OFF)])
         for name in ("TEntry", "TCombobox", "TSpinbox"):
-            style.configure(name, fieldbackground=PAGE, padding=4, bordercolor="#C3CBD6", arrowsize=14)
-            style.map(name, bordercolor=[("focus", ACCENT)], fieldbackground=[("readonly", PAGE)],
-                      selectbackground=[("readonly", PAGE)], selectforeground=[("readonly", INK)])
+            style.configure(name, fieldbackground=FIELD, foreground=INK, padding=4, bordercolor=EDGE, arrowsize=14,
+                            arrowcolor=MUTED, background=SHELL, insertcolor=INK, lightcolor=FIELD, darkcolor=FIELD,
+                            selectbackground=ACCENT, selectforeground="#FFFFFF")
+            style.map(name, bordercolor=[("focus", ACCENT)], fieldbackground=[("readonly", FIELD)],
+                      foreground=[("readonly", INK), ("disabled", FAINT)],
+                      selectbackground=[("readonly", FIELD)], selectforeground=[("readonly", INK)])
         for name in ("TCheckbutton", "TRadiobutton"):
-            style.configure(name, padding=(0, 3), indicatorbackground=PAGE, indicatorforeground=ACCENT)
-            style.map(name, background=[("active", PAGE)])
-        style.configure("Treeview", rowheight=int(27 * self.scale), fieldbackground=PAGE, bordercolor=LINE)
+            style.configure(name, padding=(0, 3), indicatorbackground=FIELD, indicatorforeground=BRAND,
+                            upperbordercolor=EDGE, lowerbordercolor=EDGE)
+            style.map(name, background=[("active", PAGE)], indicatorbackground=[("selected", FIELD)])
+        style.configure("Treeview", rowheight=int(27 * self.scale), fieldbackground=PAGE, background=PAGE,
+                        foreground=INK, bordercolor=LINE, lightcolor=LINE, darkcolor=LINE)
+        style.configure("TSeparator", background=LINE)
+        style.configure("TFrame", background=PAGE)
         style.configure("Treeview.Heading", font="KazHead", background=SHELL, foreground=MUTED, padding=(6, 5),
                         relief="flat")
         style.map("Treeview", background=[("selected", ACCENT)], foreground=[("selected", "#FFFFFF")])
-        style.configure("Vertical.TScrollbar", background="#C9D0DA", troughcolor=SHELL, arrowcolor=MUTED,
-                        bordercolor=SHELL, lightcolor="#C9D0DA", darkcolor="#C9D0DA")
+        style.configure("Vertical.TScrollbar", background=BAR, troughcolor=SHELL, arrowcolor=MUTED,
+                        bordercolor=SHELL, lightcolor=BAR, darkcolor=BAR)
+        style.map("Vertical.TScrollbar", background=[("active", EDGE), ("disabled", SHELL)])
+        self.dark_title_bar()
         # A wheel turned over a closed drop-down should scroll the page, not silently change the choice.
         for name in ("TCombobox", "TSpinbox"):
             for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
@@ -2518,8 +2685,12 @@ class App:
     def build_shell(self):
         header = tk.Frame(self.root, background=SHELL)
         header.pack(side="top", fill="x")
-        tk.Label(header, text="KazT3", font="KazTitle", background=SHELL, foreground=ACCENT).pack(
-            side="left", padx=(18, 14), pady=10)
+        self.mark = self.kazma_mark()
+        if self.mark:
+            tk.Label(header, image=self.mark, background=SHELL).pack(side="left", padx=(18, 0), pady=8)
+        tk.Label(header, text="KazT3", font="KazTitle", background=SHELL, foreground=BRAND).pack(
+            side="left", padx=(10 if self.mark else 18, 8), pady=10)
+        tk.Label(header, text="by Kazma", background=SHELL, foreground=MUTED).pack(side="left", padx=(0, 14))
         self.where = tk.Label(header, background=SHELL, foreground=MUTED)
         self.where.pack(side="left")
         self.header_button = ttk.Button(header, command=lambda: None)
@@ -2531,6 +2702,41 @@ class App:
         self.message.bind("<Configure>", lambda e: self.message.configure(wraplength=max(e.width - 40, 200)))
         self.body = ttk.Frame(self.root)
         self.body.pack(side="top", fill="both", expand=True)
+
+    def kazma_mark(self):
+        """The Kazma mark for the header, or nothing when the picture cannot be read."""
+        size = 64 if self.scale >= 1.5 else 32
+        try:
+            return tk.PhotoImage(master=self.root, file=str(logic.HERE / "assets" / f"kazma-{size}{'-light' if THEME == 'light' else ''}.png"))
+        except (tk.TclError, OSError):
+            return None
+
+    def dark_title_bar(self):
+        """On Windows, the title bar follows the theme too."""
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            self.root.update_idletasks()
+            window = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            value = ctypes.c_int(1 if THEME == "dark" else 0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(window, 20, ctypes.byref(value), ctypes.sizeof(value))
+        except (OSError, AttributeError, tk.TclError):
+            pass
+
+    def set_theme(self, choice):
+        """Remember the choice and draw the whole window again in it."""
+        logic.write_theme(self.env, choice)
+        use_theme(choice)
+        tab = next((name for name, _, kind in TABS if isinstance(self.view, kind)), None)
+        for child in self.root.winfo_children():
+            child.destroy()
+        self.style()
+        self.build_shell()
+        if tab:
+            self.show_main(tab)
+        else:
+            self.start(self.finished_home or logic.read_pointer(self.env))
 
     def header_action(self, text="", command=None):
         if command:
@@ -2631,7 +2837,7 @@ class App:
             child.destroy()
         for name, (item, under) in self.tab_buttons.items():
             current = name == key
-            item.configure(foreground=ACCENT_DARK if current else MUTED,
+            item.configure(foreground=BRAND if current else MUTED,
                            font="KazHead" if current else "TkDefaultFont")
             under.configure(background=ACCENT if current else PAGE)
         self.say("")
