@@ -1,11 +1,13 @@
 """Everything the KazT3 window decides or writes, kept free of widgets so it can be tested.
 
-The window never starts or supervises work. It prepares a setup, edits the task list through
-`tasks` and `intake`, and asks the helper (`kaz.py`, always as a separate process) for the rest.
+The window never starts or supervises work. It prepares a setup and asks the helper (`kaz.py`,
+always as a separate process) to change the task list, so every change is on record. It writes the
+list itself, through `intake`, only for a first or replacing import and to split or drop a draft.
 Standard library only.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as dt
 import json
@@ -81,6 +83,11 @@ PROOF_KINDS = {"fix": "Fixes", "finish": "Finishing tasks", "new": "New features
 STATE_WORDS = {"ready": "Ready", "needs_you": "Needs you", "not_set_up": "Not set up"}
 # The owner's words the helper keeps with an edit made here. It is the owner acting.
 OWNER_SAID = "Changed in the KazT3 window"
+IMPORT_SAID = "Imported in the KazT3 window"
+# Folder names that projects use for one new file per change. A match is only ever a suggestion.
+SHARED_NAMES = ("changelog.d", "changes", "news.d", "newsfragments", ".changeset")
+SHARED_HELP = ("Folders where every task adds its own new file, such as a changelog folder: tasks that only meet there "
+               "can run at the same time, and a worker may only add files there. One per line.")
 
 
 class SetupError(Exception):
@@ -419,6 +426,23 @@ def git_info(project):
     return {"ok": True, "problem": "", "branches": branches, "default": default}
 
 
+def shared_suggestions(project, branch=""):
+    """Folders, at the top of the project or one below, whose name says each change adds a file there."""
+    if not project or not Path(project).is_dir():
+        return []
+    try:
+        done = _git(project, "ls-tree", "-r", "-d", "-z", "--name-only", branch or "HEAD")
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [f"{path}/" for path in done.stdout.split("\0")
+            if path.count("/") <= 1 and path.rsplit("/", 1)[-1] in SHARED_NAMES]
+
+
+def shared_lines(text):
+    """The shared folders as typed, one per line, written the way the list writes areas."""
+    return list(dict.fromkeys(line.replace("\\", "/").removeprefix("./") for line in lines(text)))
+
+
 # ---------------------------------------------------------------- the home folder
 
 def _inside(path, parent):
@@ -494,7 +518,7 @@ def default_settings():
         "home": "", "project": "", "target": "main", "tasks": "", "work_dir": "",
         "roles": {}, "audit": "risk",
         "checks": [], "regression": None, "test_paths": [], "require_regression_for": ["fix"],
-        "protected": [".github/", "**/*.lock"], "never_publish": [], "max_changed_lines": 800,
+        "protected": [".github/", "**/*.lock"], "never_publish": [], "shared_areas": [], "max_changed_lines": 800,
         "limits": {"repairs": 3, "starts": 10}, "parallel": 2, "features_wait_for_fixes": False,
         "publish": "batch", "auto_merge": False, "delivery": default_delivery(), "build_notes": "",
     }
@@ -550,6 +574,10 @@ def rule_problems(cfg):
     problems += _whole(limits.get("repairs"), 0, 3, "Repairs per task")
     problems += _whole(limits.get("starts"), 1, 100, "Worker starts per task")
     problems += _whole(cfg.get("parallel"), 1, 8, "Tasks at the same time")
+    try:
+        tasklist.check_shared(cfg.get("shared_areas", []))
+    except TaskError:
+        problems.append("Shared folders must be folders inside your project, one per line, such as changelog.d/.")
     return problems
 
 
@@ -605,7 +633,7 @@ def settings_problems(cfg, choices):
             + rule_problems(cfg) + delivery_problems(cfg))
 
 
-def save_settings(cfg, choices):
+def save_settings(cfg, choices, path=None):
     """Write <home>/settings.json in one step, only if the settings are complete."""
     problems = settings_problems(cfg, choices)
     if problems:
@@ -616,9 +644,37 @@ def save_settings(cfg, choices):
         if role.get("instanceId"):
             driver = driver_of(role["instanceId"], choices)
             saved["roles"][name] = {**role, "driver": driver} if driver else dict(role)
-    path = settings_path(cfg["home"])
+    path = path or settings_path(cfg["home"])
     _save_text(path, json.dumps(saved, indent=2, ensure_ascii=False) + "\n", "The settings")
     return path
+
+
+DRAFT_SETTINGS = "settings.draft.json"
+
+
+@contextlib.contextmanager
+def recording(cfg, choices):
+    """`cfg` as the helper can work with it, for changes to the list.
+
+    Before setup is finished there is no settings.json yet, so the answers so far are written to a file
+    of their own, which is removed again. That way even the first changes are on record.
+    """
+    if settings_path(cfg["home"]).is_file():
+        yield cfg
+        return
+    path = Path(cfg["home"]) / DRAFT_SETTINGS
+    try:
+        save_settings(cfg, choices, path)
+    except SetupError as exc:
+        raise SetupError(f"Finish the steps before the task list first.\n{exc}") from None
+    try:
+        yield {**cfg, "settings_file": str(path)}
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _helper_file(cfg):
+    return Path(cfg.get("settings_file") or settings_path(cfg["home"]))
 
 
 def read_setup(home):
@@ -1056,11 +1112,28 @@ PUBLISH_NOW = {"batch": "asks you once for each batch", "task": "asks you for ev
                "auto": "publishes without asking"}
 
 
-def open_rows(answer):
-    """What is open and whose move it is, from a `next` answer. Yours come first."""
+def open_rows(answer, listed=()):
+    """What is open and whose move it is, from a `next` answer. Yours come first.
+
+    `listed` are workers to stop that are already shown on their own (see `cancel_rows`).
+    """
     rows = [{"who": WHO_WORDS.get(one.get("who_next"), str(one.get("who_next", ""))), "what": str(one.get("what", "")),
              "next": str(one.get("next", "")), "yours": one.get("who_next") == "owner"} for one in _rows(answer, "open")]
+    rows = [row for row in rows if not (row["what"].startswith("Cancel the ")
+                                        and any(f"({one['ref']})" in row["what"] for one in listed))]
     return sorted(rows, key=lambda row: not row["yours"])
+
+
+def cancel_rows(*answers):
+    """Workers the Orchestrator still has to stop, from the `next` and `status` answers, each once."""
+    found = {}
+    for answer in answers:
+        for one in _rows(answer, "cancel"):
+            if one.get("worker_ref"):
+                task, role = str(one.get("task", "")), str(one.get("role", "")).upper()
+                who = f"{role} worker" if task.upper() == role else f"{task}: {role} worker"
+                found[str(one["worker_ref"])] = {"ref": str(one["worker_ref"]), "what": f"{who} ({one['worker_ref']})"}
+    return list(found.values())
 
 
 def limit_rows(answer):
@@ -1265,14 +1338,14 @@ def _require_complete(task):
         raise SetupError(f"{task['id']} cannot be ready yet: it needs acceptance criteria and areas.")
 
 
-def correct_row(path, task_id, form):
-    """Save one edited row of an imported list."""
-    task = tasklist.load(path)[task_id]
-    changes = changed_fields(task, form)
-    return intake.apply_corrections(path, {task_id: changes}) if changes else analyse_list(path)
+def _require_draft(path, task_id):
+    if tasklist.load(path)[task_id]["state"] != "draft":
+        raise SetupError(f"Only a draft can be split or dropped. {task_id} is not one: use Skip or Postpone on the "
+                         "Tasks tab to leave it out.")
 
 
 def split_row(path, task_id, text):
+    _require_draft(path, task_id)
     parts = [{"title": title} for title in lines(text)]
     if len(parts) < 2:
         raise SetupError("Write at least two parts, one title per line.")
@@ -1280,31 +1353,8 @@ def split_row(path, task_id, text):
 
 
 def drop_row(path, task_id):
+    _require_draft(path, task_id)
     return intake.apply_corrections(path, {task_id: {"drop": True}})
-
-
-def confirm_ready(path, report):
-    """Mark everything that has no blocker left as ready to run."""
-    corrections = {entry["id"]: {"state": "ready"} for entry in report["groups"]["ready_after_confirm"]}
-    if not corrections:
-        raise SetupError("Nothing is waiting for your confirmation. Fill in criteria and areas first.")
-    return intake.apply_corrections(path, corrections)
-
-
-def edit_task(path, task_id, form):
-    """Change the list file itself: for what the helper has no command for (see `save_task`)."""
-    book = tasklist.TaskFile(path)
-    task = book.tasks[task_id]
-    changes = changed_fields(task, form)
-    if not changes:
-        return []
-    if changes.get("state", "postponed") != "postponed":
-        changes["until"] = ""
-    after = {**task, **changes}
-    _require_complete(after)
-    if task["state"] != "draft" and "rev" not in changes and tasklist.signature(after) != tasklist.signature(task):
-        changes["rev"] = str(int(task["rev"]) + 1)
-    return book.rewrite({task_id: changes})
 
 
 # -------- list edits through the helper, which records each one as the owner's decision
@@ -1326,7 +1376,7 @@ def refusal(result):
 
 
 def _tell(cfg, helper, command, *args):
-    result = helper(command, *args, settings=settings_path(cfg["home"]))
+    result = helper(command, *args, settings=_helper_file(cfg))
     if not result.ok or not isinstance(result.data, dict):
         raise SetupError(refusal(result))
     return result.data
@@ -1336,23 +1386,18 @@ def _field_args(fields):
     """Options for `add` and `edit`. Written as --name=value, so a text may begin with a dash."""
     args = []
     for name, value in fields.items():
-        if name == "areas":
-            args += [f"--areas={one}" for one in value.split()]
-        elif name == "depends":
-            args += [f"--depends={one}" for one in value.split()] or ["--depends"]
+        if name in ("areas", "depends"):  # "--areas=" alone empties the column
+            args += [f"--{name}={one}" for one in value.split() or [""]]
         else:
             args.append(f"--{name}={value}")
     return args
 
 
 def _cancels(data):
-    """What to ask for when a change left a worker behind. Only the status of that one task names it to the
-    Orchestrator, so the task is named."""
-    out = [str(one.get("task", "")) for one in _rows(data, "cancel") if one.get("worker_ref")]
-    if not out:
+    """What to add when a change left a worker behind."""
+    if not any(one.get("worker_ref") for one in _rows(data, "cancel")):
         return ""
-    asked = " and ".join(f"“Status {key}”" for key in out)
-    return f" A worker was on it: ask the Orchestrator for {asked} so that it stops that worker."
+    return " A worker was on it: the Orchestrator has to stop it, as listed at the top of Overview."
 
 
 def add_task(cfg, form, helper):
@@ -1371,43 +1416,45 @@ def add_task(cfg, form, helper):
 
 
 def save_task(cfg, task_id, form, helper):
-    """Save the edited form of one task. Returns what to tell the owner, or "" when nothing changed.
+    """Save the edited form of one task in one `edit`. Returns what to tell the owner, or "" when nothing changed.
 
-    Marking a task done is not done here: it has its own question, see `mark_done`.
+    A draft stays a draft unless the owner chose another state. Marking done a task with unfinished work
+    is not done here: see `unfinished_before_done`.
     """
     path = cfg["tasks"]
     task = tasklist.load(path)[task_id]
     changes = changed_fields(task, form)
-    wanted = changes.pop("state", None)
-    if not changes and wanted in (None, "done"):
+    if not changes:
         return ""
-    _require_complete({**task, **changes, "state": wanted or task["state"]})  # before anything is written
-    fields = {name: changes.pop(name) for name in EDIT_FIELDS if name in changes}
-    if fields.get("areas") == "":  # the helper cannot clear the areas
-        changes["areas"] = fields.pop("areas")
-    worker = ""
-    if fields:
-        worker = _cancels(_tell(cfg, helper, "edit", task_id, *_field_args(fields), f"--owner-said={OWNER_SAID}"))
-    if wanted == "postponed" and task["state"] != "postponed":
-        worker = _cancels(_tell(cfg, helper, "postpone", task_id)) or worker
-    elif wanted in ("draft", "decision"):  # no command for this
-        changes["state"] = wanted
-    if changes:
-        edit_task(path, task_id, changes)  # the order, cleared areas, and those states
-    now = tasklist.load(path)[task_id]["state"]
-    if wanted == "ready" and now != "ready":
-        if now == "draft":
-            _tell(cfg, helper, "edit", task_id, f"--owner-said={OWNER_SAID}")
-        elif now == "postponed":
-            _tell(cfg, helper, "resume", task_id)
-        else:  # no command: it waited for a decision, or was done and is reopened
-            edit_task(path, task_id, {"state": "ready"})
+    _require_complete({**task, **changes})  # said here in the window's words, before the helper is asked
+    if task["state"] == "draft" and "state" not in changes and {"criteria", "areas"} & set(changes):
+        changes["state"] = "draft"  # without this the helper releases a draft that gets its details
+    try:
+        data = _tell(cfg, helper, "edit", task_id, *_field_args(changes), f"--owner-said={OWNER_SAID}")
+    except SetupError as exc:
+        if changes.get("state") == "postponed" and "being worked on" in str(exc):
+            raise SetupError(f"{exc} To set it aside now, use the Postpone button on the Tasks tab.") from None
+        raise
+    if not data.get("changed"):
+        return ""
+    now = tasklist.load(path)[task_id]
     said = f"{task_id} saved."
-    if task["state"] == "draft" and wanted is None and tasklist.load(path)[task_id]["state"] == "ready":
-        said += " It has “Done when” and areas now, so it is ready to run."
-    elif int(tasklist.load(path)[task_id]["rev"]) > int(task["rev"]):
+    if now["state"] == "draft" and now["criteria"] and now["areas"]:
+        said += " It is still a draft: set its State to ready when it should run."
+    elif int(now["rev"]) > int(task["rev"]):
         said += " What it asks for changed, so it has a new revision."
-    return said + worker
+    return said
+
+
+def unfinished_before_done(cfg, task_id, form, helper):
+    """Whether saving this form marks done a task whose unfinished work must first be dropped, with a yes."""
+    task = tasklist.load(cfg["tasks"])[task_id]
+    changes = changed_fields(task, form)
+    if changes.get("state") != "done" or not open_run_stage(cfg, task_id, helper):
+        return False
+    if len(changes) > 1:
+        raise SetupError(f"{task_id} has unfinished work. To mark it done, change only its State. Nothing was saved.")
+    return True
 
 
 def open_run_stage(cfg, task_id, helper):
@@ -1422,7 +1469,7 @@ def open_run_stage(cfg, task_id, helper):
 def mark_done(cfg, task_id, helper, drop_run=False):
     """Returns what to tell the owner, or None when the helper first needs a yes to drop an open run."""
     args = [task_id] + (["--drop-run"] if drop_run else [])
-    result = helper("done", *args, settings=settings_path(cfg["home"]))
+    result = helper("done", *args, settings=_helper_file(cfg))
     data = result.data if isinstance(result.data, dict) else {}
     if not result.ok:
         if not drop_run and "--drop-run" in str(data.get("next", "")):
@@ -1482,13 +1529,27 @@ def move_step(cfg, task_id, direction, helper):
 
 
 def confirm_recorded(cfg, report, helper):
-    """`confirm_ready` for a finished setup: every confirmation goes through the helper."""
+    """Mark everything that has no blocker left as ready to run, each through the helper."""
     entries = report["groups"]["ready_after_confirm"]
     if not entries:
         raise SetupError("Nothing is waiting for your confirmation. Fill in criteria and areas first.")
     for entry in entries:
         save_task(cfg, entry["id"], {"state": "ready"}, helper)
     return analyse_list(cfg["tasks"])
+
+
+def merge_list(cfg, source, helper):
+    """Add to the list in use what another list has and this one lacks. Returns (one line, everything said)."""
+    data = _tell(cfg, helper, "import", f"--source={Path(source)}", f"--owner-said={IMPORT_SAID}")
+    headline = f"{data.get('added', 0)} added as drafts, {data.get('already_there', 0)} already in the list."
+    out = [str(data.get("outcome") or headline)]
+    out += [f"Added: {one.get('task', '')}  {one.get('title', '')}" for one in _rows(data, "new_tasks")]
+    out += [f"{one.get('task', '')}: {one.get('note', '')}" for one in _rows(data, "already_in_list")
+            if one.get("note") != "Already in the list."]  # only those the helper has something to say about
+    out += [f"Not imported: {one}" for one in data.get("not_imported") or []]
+    if data.get("more"):
+        out.append("Not every row is shown here.")
+    return headline, "\n".join(out)
 
 
 def clear_limit(cfg, provider, helper):
@@ -1594,7 +1655,7 @@ def kept_places(env, cfg, setup):
     ]
 
 
-HOME_ITEMS = ("settings.json", "setup.json", "tasks.csv", "tasks.import.csv", "record.db", "record.db-journal",
+HOME_ITEMS = ("settings.json", DRAFT_SETTINGS, "setup.json", "tasks.csv", "tasks.import.csv", "record.db", "record.db-journal",
               "record.db-wal", "record.db-shm", "notes.md", "orchestrator.md", "work", "scout")
 
 

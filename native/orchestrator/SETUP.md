@@ -1,6 +1,6 @@
 # Setting up the Orchestrator in T3
 
-For T3 Code v0.1.17 on the desktop. The current instructions and helper have not had a live run yet.
+For T3 Code v0.1.17 on the desktop. Proven in live runs on that version: delegation to workers on another provider, waking the Orchestrator when a worker ends, takeover by a new session, and publishing through the GitHub CLI. Not yet tried live: the clean Orchestrator profile, and real failing CI.
 
 **Start with the launcher.** Double-click `kazt3.cmd`. The setup window writes the settings and
 task list into `<home>`, and its **Orchestrator** step does most of what follows with buttons (copy
@@ -67,6 +67,12 @@ Two settings go with them:
 |---|---|---|
 | `audit` | `risk` (default), `always`, `never` | when AUDIT looks: for risky work (a task marked risky, sensitive files, a large change), for every task, or only when you ask for one |
 | `delivery.ci.none_after_minutes` | a whole number, default 10 | how long CI may report nothing before the project counts as having no CI; merging then needs your yes |
+
+One more has no field in the window, which keeps it once you add it to `<home>/settings.json`:
+
+| Setting | Values | What it does |
+|---|---|---|
+| `shared_areas` | a list of folders or patterns, default none, such as `["changelog.d/"]` | places where each change adds its own new file. Tasks that meet only there may run at the same time, and a worker may only add its own file there, not change or delete one that was there (unless the task's areas name that very file) |
 
 ### 2. Make `<home>`
 - Not inside any Git repository. **[SOURCE]** (Codex reads instruction files from the

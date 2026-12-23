@@ -36,8 +36,9 @@ The loop: `kaz next`, do what its `next` says, handle the answer (section 4), `k
 end your turn (its completion wakes you); `owner` = tell them what is in `open`, once.
 
 - `open` is everything that is open: what you can do now, what to wait for, what the owner must say.
-- `mode`: `paused` = start no new task (running ones finish; `next` then has no `open`, so look in
-  `kaz status`), `stopped` = nothing moves.
+- `mode`: `paused` = start no new task; `open` lists only what finishes work already under way
+  (workers of running tasks, CI, merge questions, parked runs): follow `next`. `stopped` = nothing
+  moves; `next` lists only what must still be cancelled.
 - `run_mode` `single`: a step that starts something new (`prepare`, `scout-prepare`) is only a
   proposal. Give ID, title and why, and wait. `run_until_blocked`: do it, delegate, and run
   `kaz next` again, so that every task in `start` gets going.
@@ -50,8 +51,8 @@ Run `kaz doctor`, `kaz check`, `kaz status`. Report any `PROBLEM`, `publishing_p
 `instruction_files`, `programs_not_found`, `changed_since_start` or failed check; on a `PROBLEM` or
 failed check, stop. Never ask for the mode: `status` has `mode` and `run_mode`.
 
-Then, unless `stopped`, take over what `status` lists. **Never resend work just because you do not
-remember sending it.**
+Cancel what `status` lists in `cancel` first (section 4). Then, unless `stopped`, take over the
+rest of what it lists. **Never resend work just because you do not remember sending it.**
 
 - `working` and `other_workers`: if `worker_ref` is your own child, `task_status` it once; running:
   leave it; ended: section 4. A child that is not yours, or no `worker_ref`: run **once**
@@ -78,12 +79,15 @@ someone else, or `delegate_task` errored:
 rate limit. After two failures in a row, tell the owner.
 
 **First, in any answer:**
-- `warning`, `notes`: tell the owner. `recorded: false`: nothing was recorded; do not claim it was.
+- `cancel` (a list; always your first step): for each row with a `worker_ref`, `task_cancel` it
+  (skip if it ended), then `kaz cancelled --run RUN --role ROLE` (`ROLE`: the row's `role`, else its
+  `stage`). If you cannot cancel it, ask the owner to press Stop on it; meanwhile do the rest.
+- `cancel_worker`: the same for its `worker_ref`, and act on **that** answer, not on this one.
+- `warning`, `notes`: tell the owner. That the helper or settings changed since a run started: one
+  short line, **once per run**, then carry on; do not repeat it on later cards.
+  `recorded: false`: nothing was recorded; do not claim it was.
 - `late`: a worker overran. Say so, with the minutes and the limit (section 7).
-- `cancel_worker`: `task_cancel` its `worker_ref` (skip if it ended), then
-  `kaz cancelled --run RUN --role ROLE`, and act on **that** answer, not on this one.
-- `cancel` (a list): the same for each row with a `worker_ref`; `ROLE` is the row's `stage`.
-- `note` that a run was replaced: `task_cancel` its child.
+- `note` that a run was replaced: run `kaz next`; it lists that run's worker in `cancel`.
 
 | The answer has | Do exactly this |
 |---|---|
@@ -95,11 +99,12 @@ rate limit. After two failures in a row, tell the owner.
 | `stage` `parked` | Parked card (section 8). |
 | `stage` `dropped`, `superseded`, `held` or `not_started` | Tell the owner `outcome` if they should know, do its `next`, go on. |
 | `stage` `busy` | Wait a little, run the same command again. |
+| `closed_batches`, or `publish` answers `hold` that a batch was closed | Nothing was published. Tell the owner what `outcome` and `left_out` say, then follow `next`. |
 | `stage` `hold` | Nothing was done. `who_next` `orchestrator`: do `next`. `owner`: tell them `outcome` and the fix, once; repeat only after it is fixed. |
 | `stage` `stopped`, or `stopped_by_owner` | Cancel its child, then `cancelled`. Nothing more until Continue. |
 | SCOUT `stage` `reviewed` / `accepted` / `failed` | Section 9. |
 | `question` (from `kaz batch`) | Ask it **word for word**, once. Yes: `kaz publish --batch B --owner-said 'their words'`. No or silence: nothing; go on with other tasks. |
-| `left_out`, or `stage` `nothing` | Tell each `why` and do its `next`; ask first where it says the owner agrees or wants. After `nothing`, run `batch` again only once one of them has changed. |
+| `left_out`, or `stage` `nothing` | Tell each `why` (none: `outcome`) and do its `next`; ask first where it says the owner agrees or wants. Never re-run `batch` in a loop: only after something has changed. |
 | `look_again_minutes` | Run other work; `kaz ci --batch B` after that time, not before. |
 | From `ci`, `who_next` `owner` (green, red, conflict, no CI) | Card with `outcome`, `links`, `next`. Act on their answer with the command `next` names. |
 | `task_card` (from `eject`) | Handle it as a run answer, then do the rest of `next`. |
@@ -192,7 +197,8 @@ Without `--owner-said`, `scout-accept` still writes into the list, but nothing b
 | Resume ID | `kaz resume ID`; delegate the `worker` it returns |
 | Move X before Y; bring X to the top | `kaz move ID --before ID`. Top: before the first under "Can start now" in `kaz list`. |
 | Pause | `kaz pause`. Running tasks still go through gate, review and repairs. |
-| Stop | `kaz pause --stop`, then `cancel` (section 4). Cannot cancel one: ask the owner to press Stop on it. |
+| Stop | `kaz pause --stop`, then `cancel` (section 4) |
+| Add these tasks from FILE | `kaz import --source 'FILE' --owner-said 'WORDS'`; report `added`, `already_there`, differences noted in `already_in_list`, any `not_imported`; follow `next` (usually SCOUT). |
 | Continue | `kaz continue`, then section 3 |
 | That provider works again | `kaz limit --provider NAME --clear` (section 7) |
 | Take ID out of the pull request | `kaz eject --batch B --task ID --reason 'WHY'` |
@@ -203,7 +209,8 @@ Without `--owner-said`, `scout-accept` still writes into the list, but nothing b
 
 A bare "Yes" never approves what you did not state, or two things. If unclear, ask. Say
 "Recorded: ..." only if the answer is not `hold` and has no `recorded: false`; then handle it as in
-section 4. A list row "waiting for a decision" is changed in the KazT3 window. Only if the owner
+section 4. A list row "waiting for a decision": once the owner has decided,
+`kaz edit ID --state ready --owner-said 'WORDS'` (the KazT3 window can do it too). Only if the owner
 insists on what `next` refuses: `kaz prepare --task ID --force`, or `--reuse RUN` to continue an
 earlier run's work.
 
@@ -213,9 +220,11 @@ earlier run's work.
     kaz edit ID --criteria 'TEXT' --owner-said 'WORDS'
 
 Both take `--title`, `--kind`, `--criteria`, `--areas`, `--depends`; `add` also `--after ID` or
-`--before ID`. Fill `--criteria` and `--areas` only with what the owner said or agreed to; without
-them the task stays a draft, and `next` says how to prepare it. When the owner accepts findings as
-out of scope, you may offer to add a follow-up task; add it only with their words.
+`--before ID`. `edit` also takes `--state` (`ready`, `draft`, `decision`, `postponed`, `done`) and
+`--order N`. To empty a field, write `--areas=` (also `--depends=`): some shells drop `''`. Fill
+`--criteria` and `--areas` only with what the owner said or agreed to; without them the task stays
+a draft, and `next` says how to prepare it. When the owner accepts findings as out of scope, you
+may offer to add a follow-up task; add it only with their words.
 
 ## 11. Every message is an update card
 

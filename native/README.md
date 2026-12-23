@@ -52,7 +52,8 @@ The window walks you through nine steps:
 3. **KazT3 folder.** Everything KazT3 creates lives in this one folder, outside your project.
 4. **Tests.** KazT3 reads how your project is tested. Check the commands and confirm them.
 5. **Workers.** Provider and model for each role, time limits, access, and when AUDIT looks.
-6. **Rules.** Protected files, words that must never be published, limits and switches.
+6. **Rules.** Protected files, words that must never be published, shared folders, limits and
+   switches.
 7. **Delivery.** Where finished work is published, when you are asked, and how long to wait for CI.
 8. **Task list.** Import the list you have, or start from the example. See what blocks each task
    and fix it in place. Your original list is only read.
@@ -79,7 +80,9 @@ change, and its state is **ready**. Without those it stays a draft.
 
 Either way the change is recorded as your decision. Good to know:
 
-- Giving a draft its "done when" and areas makes it ready.
+- A draft you give its "done when" and areas in the window stays a draft until you set its
+  **State** to ready (or press **Confirm all that are ready** on the Task list step). When you give
+  them to the Orchestrator instead, that releases the task.
 - Changing what a ready task asks for gives it a new revision, so earlier work on it no longer
   counts.
 - A task that is being worked on cannot be changed. Tell the Orchestrator what should be
@@ -89,6 +92,26 @@ Either way the change is recorded as your decision. Good to know:
   fixes and unfinished work always come before new features.
 - **Mark done** is for work finished without KazT3. If the task is being worked on, you are asked
   first, because that work is then dropped.
+- **Save changes** saves everything you changed on the task in one step, including **State** and,
+  on the Task list step, **Order**. Emptying a field empties it in the list. To mark done a task
+  with unfinished work, change only its State.
+- If a change leaves a worker running for nothing, the Overview says at the top that the
+  Orchestrator must stop it.
+
+**Adding more tasks later.** On the **Tasks** tab press **Import a list…**, then **Import a list…**
+again on the page that opens, and pick a file. Only tasks your list does not have yet are added, as
+drafts. Tasks already there are not changed; the window says how many there were and where your
+file says something different. **Replace the whole list…** is a separate choice: it takes out every
+task and puts the file's list in their place, after asking you (a dated copy of the old list is
+kept).
+
+On the Task list step, **Split…** and **Drop** work on drafts only.
+
+**Shared folders.** Some projects have a folder where every change adds its own new file, such as
+`changelog.d/`. Name it under **Shared folders** (in Rules, during setup or in Settings). Tasks that
+only meet there can then run at the same time, and a worker may only add files there, not change or
+delete the ones already present. KazT3 suggests a folder it recognises; nothing is used until you
+accept it.
 
 **Preparing drafts.** An imported list often lacks "done when" and areas. You can fill them in
 yourself, or:

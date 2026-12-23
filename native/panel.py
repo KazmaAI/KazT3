@@ -285,6 +285,9 @@ class Section:
     def collect(self):
         pass
 
+    def confirm(self):
+        """The user pressed the button that accepts this page."""
+
     def problems(self):
         return []
 
@@ -694,6 +697,19 @@ class RulesSection(Section):
             box.pack(fill="x", side="bottom")
             put(box, "\n".join(self.cfg.get(key) or []))
             self.boxes[key] = box
+        subheading(parent, "Shared folders", logic.SHARED_HELP)
+        kept = self.cfg.get("shared_areas") or []
+        # Offered only until the user has decided once; it counts only when the page is accepted.
+        self.suggestion = ([] if kept or self.app.setup["confirmed"].get("shared")
+                           else logic.shared_suggestions(self.cfg.get("project"), self.cfg.get("target")))
+        self.shared = text_box(parent, 3, mono=True)
+        self.shared.pack(fill="x")
+        put(self.shared, "\n".join(kept or self.suggestion))
+        self.shared_note = label(parent, "", "needs_you.TLabel")
+        self.shared_note.pack(fill="x")
+        if self.suggestion:
+            self.shared_note.configure(text=f"Suggested because your project has {', '.join(self.suggestion)}. It "
+                                            "counts only once you accept it; clear the box to leave it out.")
         subheading(parent, "Limits")
         self.numbers = {}
         grid = ttk.Frame(parent)
@@ -730,6 +746,32 @@ class RulesSection(Section):
         self.cfg["protected"] = logic.lines(get(self.boxes["protected"]))
         self.cfg["never_publish"] = logic.lines(get(self.boxes["never_publish"]))
         self.cfg["features_wait_for_fixes"] = bool(self.wait.get())
+        if self.pending():
+            self.cfg["shared_areas"] = []
+        else:
+            self.cfg["shared_areas"] = self.typed_shared()
+            if self.suggestion:  # changed by hand, which is a decision too
+                self.decided()
+
+    def typed_shared(self):
+        return logic.shared_lines(get(self.shared))
+
+    def pending(self):
+        """Whether the box still holds a suggestion nobody has accepted."""
+        return bool(self.suggestion) and self.typed_shared() == self.suggestion
+
+    def decided(self):
+        self.suggestion = []
+        self.shared_note.configure(text="")
+        self.app.setup["confirmed"]["shared"] = True
+
+    def confirm(self):
+        self.cfg["shared_areas"] = self.typed_shared()
+        self.decided()
+
+    def decline(self):
+        put(self.shared, "")
+        self.confirm()
 
     def problems(self):
         return logic.rule_problems(self.cfg)
@@ -945,11 +987,14 @@ class ListSection(Section):
     def build(self, parent):
         heading(parent, "Your task list",
                 "Import the list you already have (a Markdown table or list, or a CSV), or start from the example. "
-                "Your original file is only read. Every imported task is a draft until you confirm it.")
+                "Your original file is only read. Every imported task is a draft until you confirm it. Once setup is "
+                "finished, importing again only adds what your list does not have yet.")
         line = row(parent)
         button(line, "Import a list…", self.choose)
         button(line, "Start from the example", self.example)
+        self.replace_button = ttk.Button(line, text="Replace the whole list…", command=self.choose_replacement)
         button(line, "Confirm all that are ready", self.confirm_all, side="right", padx=0)
+        self.imported = label(parent, "", "ok.TLabel")
         self.scout = ScoutBox(self.app, parent, self.cfg)
         self.scout.pack(fill="x", pady=(4, 0))
         self.headline = label(parent, "", "Head.TLabel")
@@ -970,15 +1015,25 @@ class ListSection(Section):
         button(line, "Split…", self.split)
         button(line, "Drop", self.drop)
         self.report, self.rows = None, {}
+        self.show_replace()
         if self.path().is_file():
             self.app.attempt(lambda: self.show(logic.analyse_list(self.path())))
 
     def path(self):
         return Path(self.cfg.get("home") or ".") / "tasks.csv"
 
-    def recorded(self):
-        """Whether the helper can take the edits: it needs finished settings. Before that it is list migration."""
+    def finished(self):
         return bool(self.cfg.get("home")) and logic.settings_path(self.cfg["home"]).is_file()
+
+    def recording(self):
+        return logic.recording(self.cfg, logic.instance_choices(self.app.env))
+
+    def show_replace(self):
+        """Replacing is a separate choice only where importing means adding."""
+        if self.finished() and self.path().is_file():
+            self.replace_button.pack(side="left", padx=(0, 8))
+        else:
+            self.replace_button.pack_forget()
 
     def show(self, report, keep=""):
         self.report = report
@@ -1004,6 +1059,7 @@ class ListSection(Section):
             self.table.view.see(keep)
         else:
             self.form.load(None)
+        self.show_replace()
         self.scout.refresh()
         self.app.refresh_marks()
 
@@ -1022,26 +1078,54 @@ class ListSection(Section):
         note = f"\nFrom your list: {item['note']}" if item["note"] else ""
         self.why.configure(text=f"{item['id']} is stopped by: {reasons}.{note}")
 
-    def choose(self):
-        source = filedialog.askopenfilename(
+    def ask_source(self):
+        return filedialog.askopenfilename(
             parent=self.app.root, title="Choose your task list",
             filetypes=[("Task lists", "*.md *.markdown *.csv *.tsv *.txt"), ("All files", "*.*")])
+
+    def choose(self):
+        source = self.ask_source()
         if source:
             self.app.attempt(lambda: self.import_file(source))
 
+    def choose_replacement(self):
+        source = self.ask_source()
+        if source:
+            self.app.attempt(lambda: self.replace_file(source))
+
     def import_file(self, source):
-        replace = self.path().is_file()
-        if replace and not self.app.confirm("Replace the list?", "Replace the current task list with this one? A "
-                                                                 "copy of the current list is kept beside it."):
-            return
-        self.show(logic.import_list(source, self.cfg["home"], replace))
+        """Add to the list where the helper can; before that, a first or replacing import."""
+        if not self.path().is_file():
+            return self.take_over(source, replace=False)
+        if not self.finished():
+            if self.app.confirm("Replace the list?", "Replace the current task list with this one? A copy of the "
+                                                     "current list is kept beside it."):
+                self.take_over(source, replace=True)
+            return None
+        headline, said = logic.merge_list(self.cfg, source, self.app.helper)
+        line_or_nothing(self.imported, said, self.headline)
+        self.show(logic.analyse_list(self.path()), keep=self.table.selected())
+        self.app.say(f"Imported: {headline} Your original file was not changed.", "ok")
+
+    def replace_file(self, source):
+        if self.app.confirm("Replace the whole list?",
+                            "Every task now in KazT3's list is taken out, and the list in this file takes its place. "
+                            "What you edited or confirmed here is not carried over; a dated copy of the old list is "
+                            "kept beside it.\n\nTo add only what is new, choose No and use “Import a list…”."):
+            self.take_over(source, replace=True)
+
+    def take_over(self, source, replace):
+        report = logic.import_list(source, self.cfg["home"], replace)
+        line_or_nothing(self.imported, "", self.headline)
+        self.show(report)
         self.app.say(f"Imported. Saved as {self.path()}. Your original file was not changed.", "ok")
 
     def example(self):
         def act():
             logic.start_from_example(self.cfg["home"])
             self.show(logic.analyse_list(self.path()))
-            self.app.say("The example list is in place. Edit it here, or import your own over it.", "ok")
+            self.app.say("The example list is in place. Edit it here, or bring your own in with "
+                         + ("“Replace the whole list…”." if self.finished() else "“Import a list…”."), "ok")
 
         self.app.attempt(act)
 
@@ -1049,14 +1133,9 @@ class ListSection(Section):
         def act():
             key = self.chosen()
             form = self.form.values()
-            if self.recorded():
-                said = logic.save_task(self.cfg, key, form, self.app.helper)
-                if form["state"] == "done" and self.rows[key]["state"] != "done":
-                    said = self.app.finish_task(self.cfg, key) or said
-                report = logic.analyse_list(self.path())
-            else:
-                said, report = f"{key} saved.", logic.correct_row(self.path(), key, form)
-            self.show(report, keep=key)
+            with self.recording() as cfg:
+                said = self.app.save_form(cfg, key, form)
+            self.show(logic.analyse_list(self.path()), keep=key)
             self.app.say(said or "Nothing to change.", "ok")
 
         self.app.attempt(act)
@@ -1091,8 +1170,8 @@ class ListSection(Section):
                                                                "“Done when” and areas first."):
                 return
             try:
-                report = (logic.confirm_recorded(self.cfg, self.report, self.app.helper) if self.recorded()
-                          else logic.confirm_ready(self.path(), self.report))
+                with self.recording() as cfg:
+                    report = logic.confirm_recorded(cfg, self.report, self.app.helper)
             except SetupError:
                 self.show(logic.analyse_list(self.path()))  # some may have been confirmed before the refusal
                 raise
@@ -1344,6 +1423,7 @@ class Wizard(ttk.Frame):
         if problems:
             raise SetupError("\n".join(problems))
         key, app = self.key, self.app
+        self.section.confirm()
         if key == "home":
             self.use_home()
         if key in ("rules", "delivery"):
@@ -1458,8 +1538,8 @@ class OpenNow(ttk.Frame):
         self.table.view.bind("<<TreeviewSelect>>", lambda e: self.pick())
         self.detail = label(self, "", "Muted.TLabel")
 
-    def show(self, upcoming, limits, status):
-        """Fill from the `next`, `limit` and `status` answers."""
+    def show(self, upcoming, limits, status, listed=()):
+        """Fill from the `next`, `limit` and `status` answers. `listed` workers are shown elsewhere."""
         for child in self.limits.winfo_children():
             child.destroy()
         for one in logic.limit_rows(limits.data if limits.ok else None):
@@ -1469,7 +1549,7 @@ class OpenNow(ttk.Frame):
                   "needs_you.TLabel").pack(side="left", fill="x", expand=True, padx=(0, 8))
         notes = logic.late_notes(upcoming.data if upcoming.ok else None, status.data if status.ok else None)
         line_or_nothing(self.late, "Late: " + " ".join(notes) if notes else "", self.heading)
-        self.rows = logic.open_rows(upcoming.data) if upcoming.ok else []
+        self.rows = logic.open_rows(upcoming.data, listed) if upcoming.ok else []
         self.table.clear()
         for index, one in enumerate(self.rows):
             self.table.view.insert("", "end", iid=str(index), text=one["who"], values=(one["what"],))
@@ -1488,7 +1568,8 @@ class OpenNow(ttk.Frame):
             self.note.configure(text=f"You have {mode} the work, so nothing new starts.", style="needs_you.TLabel")
         else:
             start = data.get("start") if isinstance(data, dict) else None
-            text = f"Nothing waits for anyone. {len(start)} task(s) can start." if start else "Nothing is open."
+            text = (f"Nothing waits for anyone. {len(start)} task(s) can start." if start
+                    else "Nothing else is open." if listed else "Nothing is open.")
             self.note.configure(text=text, style="Muted.TLabel")
 
     def pick(self):
@@ -1521,6 +1602,7 @@ class OverviewTab(Tab):
         label(line, "Overview", "Title.TLabel", wrap=False).pack(side="left")
         button(line, "Refresh", self.refresh, side="right", padx=0)
         label(inner, NO_RUN_BUTTON, "Muted.TLabel").pack(fill="x", pady=(6, 2))
+        self.cancels = ttk.Frame(inner)  # packed above the run mode only when there is something to stop
         self.mode = label(inner, "", "Head.TLabel")
         self.mode.pack(fill="x", pady=(2, 0))
         self.publishing = label(inner, "")
@@ -1549,6 +1631,7 @@ class OverviewTab(Tab):
     def refresh(self):
         self.draw([])
         self.show_batches(None, None)
+        self.show_cancels([])
 
         def done(results):
             report, status, upcoming, limits = results
@@ -1559,7 +1642,9 @@ class OverviewTab(Tab):
             self.mode.configure(text=text, style="needs_you.TLabel" if attention else "Head.TLabel")
             self.publishing.configure(text=logic.publishing_line(upcoming.data if upcoming.ok else state))
             self.show_batches(report.data if report.ok else None, state)
-            self.open_now.show(upcoming, limits, status)
+            cancels = logic.cancel_rows(*[r.data for r in (upcoming, status) if r.ok])
+            self.show_cancels(cancels)
+            self.open_now.show(upcoming, limits, status, cancels)
             problem = first_problem(results)
             if problem and not self.note.cget("text"):
                 line_or_nothing(self.note, f"Some of this is not known. {problem}", self.open_now, "needs_you.TLabel")
@@ -1567,6 +1652,18 @@ class OverviewTab(Tab):
 
         self.app.background(lambda: ask_helper(self.app, "report", "status", "next", "limit"), done,
                             "Reading the record…")
+
+    def show_cancels(self, rows):
+        for child in self.cancels.winfo_children():
+            child.destroy()
+        if not rows:
+            return self.cancels.pack_forget()
+        label(self.cancels, "The Orchestrator must stop these workers", "Head.TLabel").pack(fill="x", pady=(4, 2))
+        for one in rows:
+            label(self.cancels, one["what"], "needs_you.TLabel").pack(fill="x")
+        label(self.cancels, "Whose move: Orchestrator. It is told to do this first at its next step; if it is waiting "
+                            "for you, say “Status” to it.", "Muted.TLabel").pack(fill="x", pady=(2, 6))
+        self.cancels.pack(fill="x", before=self.mode)
 
     def show_batches(self, report, status):
         rows = logic.batch_rows(self.cfg, report, status)
@@ -1718,13 +1815,7 @@ class TasksTab(Tab):
         self.app.attempt(act)
 
     def save(self):
-        def action(key):
-            form = self.form.values()
-            finish = form["state"] == "done" and self.rows[key]["state"] != "done"
-            said = logic.save_task(self.cfg, key, form, self.app.helper)
-            return (self.app.finish_task(self.cfg, key) or said) if finish else said
-
-        self.change(action)
+        self.change(lambda key: self.app.save_form(self.cfg, key, self.form.values()))
 
     def add(self):
         def act():
@@ -1824,8 +1915,18 @@ class SettingsTab(Tab):
         def act():
             for section in self.sections:
                 section.collect()
+            rules = next(one for one in self.sections if isinstance(one, RulesSection))
+            if rules.pending():  # saving for another reason must not switch this on unseen
+                found = ", ".join(rules.suggestion)
+                if self.app.confirm("Shared folders", f"Your project has {found}. Let tasks add their own files there "
+                                                      "and run at the same time? Existing files there may then not be "
+                                                      "changed by them.\n\nNo leaves Shared folders empty."):
+                    rules.confirm()
+                else:
+                    rules.decline()
             path = logic.save_settings(self.edited, logic.instance_choices(self.app.env))
             self.app.cfg = logic.merge(self.edited)
+            self.app.save_progress()
 
             def done(result):
                 if result.ok:
@@ -2441,6 +2542,12 @@ class App:
                 return ""
             said = logic.mark_done(cfg, key, self.helper, drop_run=True)
         return said
+
+    def save_form(self, cfg, key, form):
+        """Save one edited task. Returns what to say, or "" when nothing was changed."""
+        if logic.unfinished_before_done(cfg, key, form, self.helper):
+            return self.finish_task(cfg, key)
+        return logic.save_task(cfg, key, form, self.helper)
 
     def ask_new_task(self, values, problem=""):
         """A small form for one new task. Returns what was typed, or None when cancelled."""

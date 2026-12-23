@@ -41,6 +41,11 @@ the rules (stay in the allowed areas, never weaken tests, no commits, run the te
 work to continue from, the project's `build_notes` and learned notes, and the open points to
 resolve.
 
+**Shared areas** (setting `shared_areas`, for example a changelog folder where each change adds its
+own file): when the allowed areas reach one, BUILD's brief says to add only its own new files there.
+The gate turns a change or deletion of a file that was already there into a finding, unless the
+allowed areas name that very file.
+
 **The regression-test rule**, said in BUILD's brief when the task's kind needs one (by default a
 `fix`, in a project with a regression command):
 

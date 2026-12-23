@@ -25,6 +25,7 @@
 
   "protected": [".github/", "**/*.lock"],
   "never_publish": [],
+  "shared_areas": [],
   "max_changed_lines": 800,
   "limits": {"repairs": 3, "starts": 10},
 

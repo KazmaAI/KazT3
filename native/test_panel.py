@@ -80,6 +80,19 @@ def make_project(root):
     return project
 
 
+def set_fields(path, key, **fields):
+    """Put a list into the state a test needs, without the helper."""
+    tasklist.TaskFile(path).rewrite({key: fields})
+
+
+def commit_folders(project, *folders):
+    for folder in folders:
+        (project / folder).mkdir(parents=True)
+        (project / folder / "README.md").write_text("One file per change.\n", encoding="utf-8")
+    for args in (["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "notes"]):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -555,16 +568,10 @@ class ListTests(Case):
         self.assertIn("5 tasks", summary["headline"])
         self.assertIn("missing acceptance criteria: 2", summary["blocking"])
 
-        report = logic.correct_row(self.path, "B3", {"criteria": "A time can be chosen.", "areas": "web/pickup/",
-                                                     "kind": "new", "order": "30", "state": "ready"})
-        self.assertEqual(self.rows(report)["B3"]["state"], "ready")
         report = logic.split_row(self.path, "B2", "Weigh the flour\n\nPrint the report\n")
         self.assertEqual([k for k in self.rows(report) if k.startswith("B2")], ["B2a", "B2b"])
         report = logic.drop_row(self.path, "B4")
         self.assertNotIn("B4", self.rows(report))
-        report = logic.confirm_ready(self.path, report)
-        self.assertEqual(tasklist.load(self.path)["B1"]["state"], "ready")
-        self.assertIn("B1", tasklist.eligible(tasklist.load(self.path), {}, {}).start)
         self.assertEqual(self.source.read_bytes(), before)
         self.assertEqual([p.name for p in self.home.glob("tasks.import*")], [])
 
@@ -585,32 +592,26 @@ class ListTests(Case):
         with self.assertRaises(SetupError):
             logic.import_list(self.path, self.home, replace=True)
 
-    def test_a_row_cannot_be_ready_without_criteria_and_areas(self):
+    def test_only_a_draft_is_split_or_dropped(self):
         logic.import_list(self.source, self.home)
         before = self.path.read_bytes()
-        with self.assertRaises(tasklist.TaskError):
-            logic.correct_row(self.path, "B3", {"state": "ready"})
         with self.assertRaises(SetupError):
             logic.split_row(self.path, "B2", "only one")
         with self.assertRaises(tasklist.TaskError):
             logic.drop_row(self.path, "B1")  # B3 depends on it
         self.assertEqual(self.path.read_bytes(), before)
-
-    def test_the_list_file_is_changed_directly_only_where_the_helper_cannot(self):
-        logic.start_from_example(self.home)
-        with self.assertRaises(SetupError):
-            logic.edit_task(self.path, "T004", {"state": "ready"})
-        logic.edit_task(self.path, "T001", {"state": "ready"})
-        logic.edit_task(self.path, "T001", {"order": "15"})
-        self.assertEqual(tasklist.load(self.path)["T001"]["rev"], "1")
-        logic.edit_task(self.path, "T001", {"criteria": "Exactly the threshold ships free."})
-        self.assertEqual(tasklist.load(self.path)["T001"]["rev"], "2")
-        self.assertEqual(logic.edit_task(self.path, "T001", {"order": "15"}), [])
+        set_fields(self.path, "B2", state="ready")
+        before = self.path.read_bytes()
+        for act in (lambda: logic.split_row(self.path, "B2", "a\nb"), lambda: logic.drop_row(self.path, "B2")):
+            with self.assertRaises(SetupError) as caught:
+                act()
+            self.assertIn("Only a draft", str(caught.exception))
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_overview_shows_what_the_record_knows(self):
         logic.start_from_example(self.home)
-        logic.edit_task(self.path, "T001", {"state": "ready"})
-        logic.edit_task(self.path, "T002", {"state": "ready"})
+        set_fields(self.path, "T001", state="ready")
+        set_fields(self.path, "T002", state="ready")
         cfg = logic.with_home(logic.default_settings(), self.home)
         report = {"achieved": [{"task": "T001", "title": "x", "when": "2027-01-01 10:00"}], "dropped": []}
         status = {"working": [{"task": "T002", "stage": "build"}], "waiting_for_owner": [],
@@ -698,7 +699,7 @@ class HelperTests(Case):
     def test_a_real_run_shows_up_in_overview_log_and_cleanup(self):
         """`prepare` and `gate` are local and deterministic, so this starts no AI worker."""
         cfg, choices = self.filled_settings()
-        logic.edit_task(cfg["tasks"], "T001", {"state": "ready"})
+        set_fields(cfg["tasks"], "T001", state="ready")
         path = logic.save_settings(cfg, choices)
 
         def views():
@@ -1172,19 +1173,21 @@ class ListEditTests(Workshop):
         self.assertIn("Changed in the list: criteria.", self.decisions("K001")[0])
         said = logic.save_task(self.cfg, "K003", {"criteria": "A time can be chosen.", "areas": "web/",
                                                   "state": "draft"}, self.helper)
-        self.assertEqual(self.task("K003")["state"], "ready")  # giving the details releases a draft
-        self.assertIn("ready to run", said)
+        self.assertEqual(self.task("K003")["state"], "draft")  # only the owner releases a draft
+        self.assertIn("still a draft", said)
+        logic.save_task(self.cfg, "K003", {"state": "ready"}, self.helper)
+        self.assertEqual(self.task("K003")["state"], "ready")
         logic.save_task(self.cfg, "K003", {"depends": "K001"}, self.helper)
         logic.save_task(self.cfg, "K003", {"depends": ""}, self.helper)
         self.assertEqual(self.task("K003")["depends"], "")
         logic.save_task(self.cfg, "K003", {"state": "postponed"}, self.helper)
         logic.save_task(self.cfg, "K003", {"state": "ready"}, self.helper)
-        self.assertEqual(self.decisions("K003")[-2:], ["Postponed", "Resumed"])
-        logic.save_task(self.cfg, "K004", {"state": "ready"}, self.helper)  # no command for a decision row
+        self.assertEqual(self.task("K003")["state"], "ready")
+        logic.save_task(self.cfg, "K004", {"state": "ready"}, self.helper)
         self.assertEqual(self.task("K004")["state"], "ready")
         logic.save_task(self.cfg, "K004", {"state": "draft", "areas": ""}, self.helper)
         self.assertEqual((self.task("K004")["state"], self.task("K004")["areas"]), ("draft", ""))
-        said = logic.save_task(self.cfg, "K004", {"state": "ready", "areas": "web/"}, self.helper)
+        logic.save_task(self.cfg, "K004", {"state": "ready", "areas": "web/"}, self.helper)
         self.assertEqual(self.task("K004")["state"], "ready")
         before = self.path.read_bytes()
         with self.assertRaises(SetupError):
@@ -1192,11 +1195,11 @@ class ListEditTests(Workshop):
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_a_draft_is_confirmed_as_written(self):
-        logic.edit_task(self.path, "K003", {"criteria": "A time can be chosen.", "areas": "web/"})
+        set_fields(self.path, "K003", criteria="A time can be chosen.", areas="web/")
         logic.save_task(self.cfg, "K003", {"state": "ready"}, self.helper)
         self.assertEqual(self.task("K003")["state"], "ready")
         self.assertEqual(len(self.decisions("K003")), 1)
-        logic.edit_task(self.path, "K003", {"state": "draft"})
+        set_fields(self.path, "K003", state="draft")
         report = logic.confirm_recorded(self.cfg, logic.analyse_list(self.path), self.helper)
         self.assertEqual(report["groups"]["ready_after_confirm"], [])
         self.assertEqual(len(self.decisions("K003")), 2)
@@ -1235,12 +1238,17 @@ class ListEditTests(Workshop):
             logic.save_task(self.cfg, "K001", {"title": "Another"}, self.helper)
         self.assertIn("being worked on", str(caught.exception))
         self.assertNotIn("kaz ", str(caught.exception))
+        with self.assertRaises(SetupError) as caught:
+            logic.save_task(self.cfg, "K001", {"state": "postponed"}, self.helper)
+        self.assertIn("use the Postpone button", str(caught.exception))
         self.assertIsNone(logic.mark_done(self.cfg, "K001", self.helper))  # it asks first
         self.assertEqual(self.path.read_bytes(), before)
         said = logic.mark_done(self.cfg, "K001", self.helper, drop_run=True)
         self.assertIn("unfinished work was dropped", said)
-        self.assertIn("“Status K001”", said)  # the one question that names the worker to the Orchestrator
-        self.assertIn("K001-build", json.dumps(self.kaz("status", "--task=K001")))
+        self.assertIn("Orchestrator has to stop it", said)
+        self.assertNotIn("Status K001", said)
+        self.assertEqual(logic.cancel_rows(self.kaz("next"), self.kaz("status")),
+                         [{"ref": "K001-build", "what": "K001: BUILD worker (K001-build)"}])
         self.assertEqual(self.task("K001")["state"], "done")
         self.assertEqual(logic.open_run_stage(self.cfg, "K001", self.helper), "")
         self.assertEqual(self.kaz("status")["counts"], {"dropped": 1})
@@ -1256,13 +1264,156 @@ class ListEditTests(Workshop):
         blocked = logic.blocked_reason(self.cfg, limits)
         rows = {r["id"]: r["status"] for r in logic.task_rows(self.cfg, [self.kaz("status")], blocked)}
         self.assertIn("usage limit", rows["K001"])
-        logic.save_task(self.cfg, "K003", {"criteria": "A time can be chosen.", "areas": "web/"}, self.helper)
+        logic.save_task(self.cfg, "K003", {"criteria": "A time can be chosen.", "areas": "web/", "state": "ready"},
+                        self.helper)
         rows = {r["id"]: r["status"] for r in logic.task_rows(self.cfg, [self.kaz("status")], blocked)}
         self.assertEqual(rows["K003"], blocked)
         said = logic.clear_limit(self.cfg, "codex", self.helper)
         self.assertIn("working again", said)
         self.assertIn("carries on with K001", said)
         self.assertEqual(logic.limit_rows(self.kaz("limit")), [])
+
+
+class SharedFolderTests(Case):
+    def test_folders_are_suggested_by_name_only_near_the_top(self):
+        project = make_project(self.root)
+        self.assertEqual(logic.shared_suggestions(project, "main"), [])
+        commit_folders(project, "changelog.d", "docs/newsfragments", "a/b/changes", "exchanges")
+        (project / "news.d").mkdir()  # not in Git, so no worker would see it
+        self.assertEqual(logic.shared_suggestions(project, "main"), ["changelog.d/", "docs/newsfragments/"])
+        self.assertEqual(logic.shared_suggestions(project, "next-release"), [])
+        self.assertEqual(logic.shared_suggestions(self.root / "nowhere"), [])
+
+    def test_shared_folders_survive_a_round_trip_and_the_helper_accepts_them(self):
+        cfg, choices = self.filled_settings()
+        self.assertEqual(json.loads(logic.save_settings(cfg, choices).read_text(encoding="utf-8"))["shared_areas"], [])
+        cfg["shared_areas"] = logic.shared_lines("changelog.d/\n\n.\\docs\\changes/\n./.changeset/\nchangelog.d/")
+        self.assertEqual(cfg["shared_areas"], ["changelog.d/", ".\\docs\\changes/".replace("\\", "/")[2:],
+                                               ".changeset/"])
+        path = logic.save_settings(cfg, choices)
+        self.assertEqual(logic.load_settings(cfg["home"])["shared_areas"], cfg["shared_areas"])
+        self.assertTrue(logic.run_helper("check", settings=path).ok)
+        before = path.read_bytes()
+        cfg["shared_areas"] = ["../elsewhere/"]
+        with self.assertRaises(SetupError) as caught:
+            logic.save_settings(cfg, choices)
+        self.assertIn("Shared folders", str(caught.exception))
+        self.assertEqual(path.read_bytes(), before)
+
+
+class MergeAndSaveTests(Workshop):
+    """Importing into a list in use, saving a task, and workers left behind."""
+
+    MORE = """| Id | Task | Areas | Done when |
+|----|------|-------|-----------|
+| K001 | A title the source words differently | oven/ | A 90 second timer shows 1:30. |
+| K009 | Label the sample bags | web/ | Each bag has a label. |
+"""
+
+    def recorded_helper(self):
+        self.calls = []
+
+        def helper(command, *args, **options):
+            self.calls.append((command, *args))
+            return logic.run_helper(command, *args, **options)
+
+        return helper
+
+    def no_direct_writes(self):
+        """Fail if this process writes the list itself. The helper is another process, so it still can."""
+        refuse = mock.Mock(side_effect=AssertionError("the window wrote the list itself"))
+        for owner, name in ((tasklist.TaskFile, "rewrite"), (tasklist.TaskFile, "_save"),
+                            (logic.intake, "apply_corrections"), (logic.intake, "convert"), (logic, "_save_text")):
+            patcher = mock.patch.object(owner, name, refuse)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_importing_again_adds_only_what_is_new(self):
+        source = self.root / "more.md"
+        source.write_text(self.MORE, encoding="utf-8")
+        before, title = list(tasklist.load(self.path)), self.task("K001")["title"]
+        helper = self.recorded_helper()
+        self.no_direct_writes()
+        headline, said = logic.merge_list(self.cfg, source, helper)
+        self.assertEqual(self.calls, [("import", f"--source={source}", f"--owner-said={logic.IMPORT_SAID}")])
+        self.assertEqual(headline, "1 added as drafts, 1 already in the list.")
+        self.assertEqual(list(tasklist.load(self.path)), [*before, "K009"])
+        self.assertEqual((self.task("K001")["title"], self.task("K009")["state"]), (title, "draft"))
+        self.assertIn("K009  Label the sample bags", said)
+        self.assertRegex(said, r"K001: Already in the list\. The source's .*title.* differ")
+        self.assertEqual(self.decisions("K009"), ["Added to the list as a draft from more.md."])  # the owner's
+        everything = self.kaz("history", "--kinds", "decision")["events"]
+        self.assertTrue(any(logic.IMPORT_SAID in event["summary"] for event in everything))
+        headline, _ = logic.merge_list(self.cfg, source, helper)
+        self.assertEqual(headline, "0 added as drafts, 2 already in the list.")
+        unreadable = self.root / "empty.md"
+        unreadable.write_text("nothing here", encoding="utf-8")
+        written = self.path.read_bytes()
+        with self.assertRaises(SetupError) as caught:
+            logic.merge_list(self.cfg, unreadable, helper)
+        self.assertIn("No tasks were found", str(caught.exception))
+        self.assertEqual(self.path.read_bytes(), written)
+
+    def test_saving_a_task_is_one_edit_call_and_never_a_direct_write(self):
+        helper = self.recorded_helper()
+        self.no_direct_writes()
+        said = logic.save_task(self.cfg, "K003", {"title": "Pick a pickup time", "criteria": "A time can be chosen.",
+                                                  "areas": "web/ reports/", "order": "5", "state": "draft"}, helper)
+        self.assertEqual([call[0] for call in self.calls], ["edit"])
+        for part in ("K003", "--order=5", "--state=draft", "--areas=web/", "--areas=reports/"):
+            self.assertIn(part, self.calls[0])
+        self.assertEqual((self.task("K003")["state"], self.task("K003")["order"]), ("draft", "5"))
+        self.assertIn("still a draft", said)
+        self.calls.clear()
+        logic.save_task(self.cfg, "K003", {"areas": "", "criteria": "", "order": "7"}, helper)
+        self.assertEqual([call[0] for call in self.calls], ["edit"])
+        self.assertIn("--areas=", self.calls[0])
+        self.assertEqual((self.task("K003")["areas"], self.task("K003")["criteria"], self.task("K003")["state"]),
+                         ("", "", "draft"))
+        self.calls.clear()
+        self.assertEqual(logic.save_task(self.cfg, "K003", {"title": "Pick a pickup time"}, helper), "")
+        self.assertEqual(self.calls, [])
+        self.assertFalse(logic.unfinished_before_done(self.cfg, "K001", {"state": "done"}, helper))
+        self.calls.clear()
+        logic.save_task(self.cfg, "K001", {"state": "done"}, helper)
+        self.assertEqual(self.calls, [("edit", "K001", "--state=done", f"--owner-said={logic.OWNER_SAID}")])
+        self.assertEqual(self.task("K001")["state"], "done")
+
+    def test_done_with_unfinished_work_is_asked_for_on_its_own(self):
+        self.kaz("prepare", "--task=K001")
+        self.assertTrue(logic.unfinished_before_done(self.cfg, "K001", {"state": "done"}, self.helper))
+        with self.assertRaises(SetupError) as caught:
+            logic.unfinished_before_done(self.cfg, "K001", {"state": "done", "title": "Other"}, self.helper)
+        self.assertIn("Nothing was saved", str(caught.exception))
+
+    def test_changes_before_setup_is_finished_are_recorded_too(self):
+        self.settings.unlink()
+        draft = Path(self.cfg["home"]) / logic.DRAFT_SETTINGS
+        with logic.recording(self.cfg, self.choices) as cfg:
+            self.assertTrue(draft.is_file())
+            logic.save_task(cfg, "K001", {"title": "Show 1:30"}, self.helper)
+        self.assertFalse(draft.exists())
+        self.assertFalse(self.settings.exists())
+        self.assertEqual(self.task("K001")["title"], "Show 1:30")
+        logic.save_settings(self.cfg, self.choices)
+        self.assertIn(logic.OWNER_SAID, self.decisions("K001")[0])
+        self.settings.unlink()
+        self.cfg["checks"] = []
+        with self.assertRaises(SetupError) as caught:
+            with logic.recording(self.cfg, self.choices):
+                pass
+        self.assertIn("Finish the steps before", str(caught.exception))
+
+    def test_workers_to_stop_are_listed_once(self):
+        row = {"task": "K001", "run": "r1", "role": "build", "worker_ref": "b-1"}
+        answer = {"cancel": [row, {"task": "SCOUT", "run": "s1", "role": "scout", "worker_ref": "s-1"}],
+                  "open": [{"who_next": "orchestrator", "what": "Cancel the BUILD worker of K001 (b-1) if it is still "
+                                                                "running."},
+                           {"who_next": "owner", "what": "K004 waits for you."}]}
+        rows = logic.cancel_rows(answer, {"cancel": [row]}, None)
+        self.assertEqual([one["what"] for one in rows], ["K001: BUILD worker (b-1)", "SCOUT worker (s-1)"])
+        self.assertEqual([one["what"] for one in logic.open_rows(answer, rows)], ["K004 waits for you."])
+        self.assertEqual(logic.cancel_rows({}, "text"), [])
 
 
 class AttentionTests(Case):
@@ -1378,6 +1529,8 @@ class WindowTests(Case):
         root.update()
         section.save_row()
         section.confirm_all()
+        self.assertFalse(logic.settings_path(home).exists())  # setup is not finished by editing the list
+        self.assertFalse((home / logic.DRAFT_SETTINGS).exists())
         self.assertIn("Prepare with SCOUT", all_text(section.scout))
         self.assertEqual(tasklist.load(home / "tasks.csv")["B1"]["state"], "ready")
         app.view.advance()
@@ -1417,7 +1570,8 @@ class WindowTests(Case):
         tab.resume()
         self.assertEqual(tasklist.load(home / "tasks.csv")["B1"]["state"], "ready")
         history = logic.run_helper("history", "--task=B1", settings=logic.settings_path(home))
-        self.assertEqual([e["actor"] for e in history.data["events"] if e["kind"] == "decision"], ["owner", "owner"])
+        self.assertEqual([e["actor"] for e in history.data["events"] if e["kind"] == "decision"],
+                         ["owner", "owner", "owner"])
 
         app.show_tab("settings")
         app.view.sections[3].numbers["parallel"].set("4")
@@ -1533,6 +1687,39 @@ class WindowTests(Case):
         box.copy()
         self.assertEqual(root.clipboard_get(), "prepare the list")
         self.assertNotIn("scout-prepare", [one[0] for one in asked])  # the window never starts a worker
+        self.assertEqual(self.errors, [])
+
+    def test_a_suggested_shared_folder_counts_only_once_accepted(self):
+        cfg, choices = self.filled_settings()
+        commit_folders(Path(cfg["project"]), "changelog.d")
+        logic.save_settings(cfg, choices)
+        logic.write_pointer(self.env, cfg["home"])
+        panel, root, app = self.open_app()
+        saved = lambda: logic.load_settings(cfg["home"])["shared_areas"]
+
+        app.show_setup("rules")
+        section = app.view.section
+        self.assertEqual((section.typed_shared(), saved()), (["changelog.d/"], []))
+        self.assertIn("Suggested", section.shared_note.cget("text"))
+        app.view.jump(app.view.index - 1)  # leaving the page accepts nothing
+        self.assertEqual(app.cfg["shared_areas"], [])
+        app.view.jump(app.view.index + 1)
+        app.view.advance()
+        self.assertEqual(saved(), ["changelog.d/"])
+
+        app.setup["confirmed"].pop("shared")
+        cfg["shared_areas"] = []
+        logic.save_settings(cfg, choices)
+        app.show_main("settings")
+        asked = []
+        app.confirm = lambda title, text: asked.append(title) and False
+        app.view.save()
+        self.assertEqual((asked, saved()), (["Shared folders"], []))
+        app.show_tab("settings")
+        rules = app.view.sections[3]
+        self.assertEqual((rules.typed_shared(), rules.suggestion), ([], []))  # not offered again
+        app.view.save()
+        self.assertEqual(len(asked), 1)
         self.assertEqual(self.errors, [])
 
     def test_removing_kazt3_from_the_window_needs_each_yes(self):
@@ -1699,6 +1886,55 @@ class WorkshopWindowTests(Workshop):
         app.view.table.view.selection_set(str(index))
         root.update()
         self.assertIn("quota reached", app.view.detail.get("1.0", "end"))
+        self.assertEqual(self.errors, [])
+
+    def test_importing_adds_and_replacing_is_its_own_confirmed_choice(self):
+        source = self.root / "more.md"
+        source.write_text(MergeAndSaveTests.MORE, encoding="utf-8")
+        _, root, app = self.open_app()
+        app.show_setup("tasks")
+        section = app.view.section
+        root.update()
+        self.assertTrue(section.replace_button.winfo_ismapped() or section.replace_button.winfo_manager() == "pack")
+        section.import_file(source)
+        root.update()
+        self.assertEqual(self.asked, [])  # adding needs no question
+        self.assertIn("K009", tasklist.load(self.path))
+        self.assertIn("K001", tasklist.load(self.path))
+        self.assertIn("1 already in the list", section.imported.cget("text"))
+        self.assertIn("differ", section.imported.cget("text"))
+        self.assertIn("K009", section.rows)
+        before = self.path.read_bytes()
+        self.answer = False
+        section.replace_file(source)
+        self.assertIn("Every task now in KazT3's list is taken out", self.asked[-1])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.answer = True
+        section.replace_file(source)
+        self.assertEqual(list(tasklist.load(self.path)), ["K001", "K009"])
+        self.assertEqual([p.read_bytes() for p in self.path.parent.glob("tasks.csv.*.bak")].count(before), 1)
+        self.assertEqual(section.imported.cget("text"), "")
+        self.assertEqual(self.errors, [])
+
+    def test_workers_to_stop_are_on_top_of_the_overview(self):
+        started = self.kaz("prepare", "--task=K001")
+        self.kaz("sent", "--run", started["run"], "--role", "build", "--ref", "K001-build")
+        _, root, app = self.open_app()
+        app.show_tab("overview")
+        self.assertEqual(app.view.cancels.winfo_manager(), "")
+        self.kaz("postpone", "K001")
+        app.view.refresh()
+        root.update()
+        self.assertEqual(app.view.cancels.winfo_manager(), "pack")
+        said = all_text(app.view.cancels)
+        for words in ("The Orchestrator must stop these workers", "K001: BUILD worker (K001-build)",
+                      "Whose move: Orchestrator"):
+            self.assertIn(words, said)
+        self.assertNotIn("Cancel the", " ".join(row["what"] for row in app.view.open_now.rows))
+        self.kaz("cancelled", "--run", started["run"], "--role", "build")
+        app.view.refresh()
+        root.update()
+        self.assertEqual(app.view.cancels.winfo_manager(), "")
         self.assertEqual(self.errors, [])
 
     def test_the_list_step_records_edits_once_setup_is_finished(self):
