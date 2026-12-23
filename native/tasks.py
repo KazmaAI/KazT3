@@ -8,11 +8,12 @@ Public API
   validate(tasks)                      raise TaskError listing every problem
   signature(task)                      identity of a task's scope
   ordered(tasks)                       tasks in queue order
-  areas_overlap(first, second)         could two area lists touch the same files
+  areas_overlap(first, second, shared) could two area lists touch the same files
+  in_shared(path, shared)              is a path or area inside a folder where tasks only add files
   eligible(tasks, activity, ...)       what can start now, and why everything else cannot
   overview(tasks, activity, ...)       the same as plain text
   effective_state(task, today)         the state after postpone dates are applied
-  TaskFile(path)                       postpone, resume, move, skip, set_state, mark_done, add, edit
+  TaskFile(path)                       postpone, resume, move, skip, set_state, mark_done, add, edit, append
   next_id(tasks, taken)                a free id that looks like the others in the list
   write_new(path, tasks)               create a list, never over an existing file
 
@@ -24,7 +25,9 @@ Activity (all keys but "stage" are optional):
   running = a worker is on it; parked = stopped for the owner; verified = checked, not yet
   published; published = waiting to be merged; merged = in the project.
 
-Settings used here: "parallel" (default 2), "features_wait_for_fixes" (default false).
+Settings used here: "parallel" (default 2), "features_wait_for_fixes" (default false) and
+"shared_areas" (default none): folders or patterns where many tasks each add files of their own,
+so two tasks that list the same one do not stand in each other's way.
 """
 from __future__ import annotations
 
@@ -33,6 +36,7 @@ import codecs
 import contextlib
 import csv
 import datetime as dt
+import fnmatch
 import hashlib
 import io
 import json
@@ -290,9 +294,52 @@ def _entries_overlap(first, second):
     return not a or not b or a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
-def areas_overlap(first, second):
-    """Whether two lists of areas could touch the same file. When unsure, the answer is yes."""
-    return any(_entries_overlap(_area(a), _area(b)) for a in first for b in second)
+def areas_overlap(first, second, shared=()):
+    """Whether two lists of areas could touch the same file. When unsure, the answer is yes.
+
+    Meeting only inside a `shared` area does not count: each task adds files of its own there.
+    """
+    return any(_entries_overlap(_area(a), _area(b)) and not _meet_only_to_add(a, b, shared)
+               for a in first for b in second)
+
+
+def _plain(entry):
+    """An area or shared entry in the form in which two of them are compared."""
+    path = entry.replace("\\", "/").casefold()
+    while path.startswith("./"):
+        path = path[2:]
+    return path.rstrip("/")
+
+
+def _fits(path, pattern):
+    """Only * and ? are special, as everywhere in the tool."""
+    return fnmatch.fnmatchcase(path, pattern.replace("[", "[[]"))
+
+
+def in_shared(entry, shared):
+    """Whether a file, or everything an area entry can reach, lies in a shared area."""
+    path, pattern = _area(entry)
+    if pattern:  # all it reaches is below the last folder before the first wildcard
+        path = path.rpartition("/")[0]
+    parts = path.split("/")
+    folders = ["/".join(parts[:count]) for count in range(1, len(parts) + 1)]
+    return any(_fits(folder, _plain(place)) for place in shared for folder in folders if folder)
+
+
+def _names_a_file(entry, shared):
+    """Whether an area entry inside a shared area points at one thing in it, not at the shared folder itself."""
+    path = _plain(entry)
+    if _area(entry)[1] or entry.replace("\\", "/").endswith("/"):
+        return False
+    # A shared entry whose last part has no wildcard is a folder, so fitting it means being that folder.
+    return not any(_fits(path, place) for place in map(_plain, shared) if not re.search(r"[*?]", place.rsplit("/", 1)[-1]))
+
+
+def _meet_only_to_add(first, second, shared):
+    if not (in_shared(first, shared) or in_shared(second, shared)):
+        return False
+    # Naming the same file is the one way in which both may change what is already there.
+    return not (_plain(first) == _plain(second) and _names_a_file(first, shared))
 
 
 # ---------------------------------------------------------------- selection
@@ -317,9 +364,16 @@ def effective_state(task, today=None):
 def _options(settings):
     parallel = settings.get("parallel", 2)
     wait = settings.get("features_wait_for_fixes", False)
+    shared = settings.get("shared_areas", [])
     _require(type(parallel) is int and parallel >= 1, 'The setting "parallel" must be a whole number, 1 or more.')
     _require(type(wait) is bool, 'The setting "features_wait_for_fixes" must be true or false.')
-    return parallel, wait
+    check_shared(shared)
+    return parallel, wait, shared
+
+
+def check_shared(shared):
+    _require(isinstance(shared, list) and all(isinstance(one, str) and not unsafe_area(one) for one in shared),
+             'The setting "shared_areas" must be a list of folders or patterns inside the project, such as ["changelog.d/"].')
 
 
 def _check_activity(activity):
@@ -406,7 +460,7 @@ def eligible(tasks, activity=None, settings=None, today=None, blocked=""):
     """
     activity = activity or {}
     _check_activity(activity)
-    parallel, features_wait = _options(settings or {})
+    parallel, features_wait, shared = _options(settings or {})
     today = _as_date(today)
     queue = ordered(tasks)
     resumed = [task["id"] for task in queue if is_due(task, today)]
@@ -431,7 +485,7 @@ def eligible(tasks, activity=None, settings=None, today=None, blocked=""):
             status[key] = _result("waiting", f"Waits for {listed}.")
             continue
         holder = next(((other, phrase) for other, held, phrase in holds
-                       if other != key and areas_overlap(areas, held)), None)
+                       if other != key and areas_overlap(areas, held, shared)), None)
         if holder:
             status[key] = _result("waiting", f"Would change the same files as {holder[0]}, which {holder[1]}.")
             continue
@@ -455,7 +509,7 @@ def eligible(tasks, activity=None, settings=None, today=None, blocked=""):
     for task in candidates:
         key = task["id"]
         clash = next((other["id"] for other in chosen
-                      if areas_overlap(task["areas"].split(), other["areas"].split())), None)
+                      if areas_overlap(task["areas"].split(), other["areas"].split(), shared)), None)
         if blocked:
             status[key] = _result("queued", blocked)
         elif clash:
@@ -533,7 +587,7 @@ def _numbers(queue, index, task_id):
 
 # ---------------------------------------------------------------- writing
 
-def _safe_cell(value):
+def safe_cell(value):
     """A spreadsheet runs a cell that starts like a formula, so mark such a cell as text."""
     return "'" + value if value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
 
@@ -550,7 +604,7 @@ def _ending(raw):
 
 def _render(tasks):
     text = _line(FIELDS, "\r\n") + "".join(
-        _line([_safe_cell(task.get(name, "")) for name in FIELDS], "\r\n") for task in tasks)
+        _line([safe_cell(task.get(name, "")) for name in FIELDS], "\r\n") for task in tasks)
     return codecs.BOM_UTF8 + text.encode()
 
 
@@ -653,17 +707,17 @@ class TaskFile:
                 rows = replace[key]
                 for index, task in enumerate(rows):
                     end = _ending(raw) if index == len(rows) - 1 else default_end
-                    parts.append(_line([_safe_cell(task.get(name, "")) for name in header], end))
+                    parts.append(_line([safe_cell(task.get(name, "")) for name in header], end))
             elif key in updates or widen:
                 fields = updates.get(key, {})
                 padded = cells + [""] * (len(header) - len(cells))
-                parts.append(_line([_safe_cell(fields[name]) if name in fields else cell
+                parts.append(_line([safe_cell(fields[name]) if name in fields else cell
                                     for name, cell in zip(header, padded)], _ending(raw)))
             else:
                 parts.append(raw)
         if added and not _ending(parts[-1]):
             parts.append(default_end)
-        parts += [_line([_safe_cell(task.get(name, "")) for name in header], default_end) for task in added]
+        parts += [_line([safe_cell(task.get(name, "")) for name in header], default_end) for task in added]
         return (codecs.BOM_UTF8 if document.bom else b"") + "".join(parts).encode()
 
     def rewrite(self, updates=None, replace=None, out=None):
@@ -713,6 +767,15 @@ class TaskFile:
         parse(data)
         self._save(data)
         return [key, *updates]
+
+    def append(self, rows):
+        """Add complete rows after the last one. Their order numbers are taken as given."""
+        if not rows:
+            return []
+        data = self._compose({}, {}, [dict.fromkeys(FIELDS, "") | row for row in rows])
+        parse(data)
+        self._save(data)
+        return [row["id"] for row in rows]
 
     def _place_of_new(self, task, after, before):
         queue = [other for other in ordered(self.tasks) if (other["kind"] == "new") == (task["kind"] == "new")]

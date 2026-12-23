@@ -9,7 +9,9 @@ their working copy and leave their result in `.kaz/result.json`. How a worker is
 not known here: an answer only names the provider, the folder and the message to send.
 
 Commands
-  next      what can start now, and why the rest cannot
+  next      what can start now, and why the rest cannot; while paused only what is under way,
+            while stopped only the workers that must be cancelled. A worker that was left behind
+            is listed in `cancel` (also by status) and is the first step until `cancelled`
   list      the whole task list as text
   prepare   start a task: private working copy and instructions for BUILD
   sent      remember which worker received the instructions
@@ -22,7 +24,8 @@ Commands
   status    where the runs stand now
   report    what was achieved, what waits for the owner, how many workers were started
   history   the story of one task, or the latest events of all
-  postpone, resume, move, skip, done    change the task list for the owner (add and edit: listing.py)
+  postpone, resume, move, skip, done    change the task list for the owner (add, edit and import:
+            listing.py; edit also sets the state and the order, and empties a column)
   pause     start nothing new; with --stop, nothing moves until the owner continues
   continue  lift a pause or a stop
   mode      whether to keep starting tasks without asking the owner
@@ -33,9 +36,16 @@ Commands
 
 Every command answers with one JSON object and exit code 0, also when it stops for a reason.
 
+Shared areas
+  The setting "shared_areas" (folders or patterns, default none) names places where many tasks each
+  add files of their own, such as one note per change. Two tasks that meet only there may run at the
+  same time. A task that lists such an area may only ADD files in it: the gate turns a change or a
+  deletion of a file that was there into a finding, unless the task's areas name that very file. Two
+  candidates that add the same path clash in `batch` like any other two changes.
+
 Command modules
   More commands live in sibling modules: cleanup (clean), delivery (batch, publish, ci, ...),
-  scout, listing (add, edit) and workers (limit). A missing module is fine, except workers. A broken
+  scout, listing (add, edit, import) and workers (limit). A missing module is fine, except workers. A broken
   one costs only its own commands, and doctor names it. audit and guidance are parts of this file
   that stand on their own: when and how AUDIT looks, and what an answer recommends as next step.
   A module offers:
@@ -50,7 +60,8 @@ Command modules
                to no run: None = not this module's, "" = clean may delete it, a text = why it stays
     open_items(settings, record, tasks, waiting, idle) -> [guidance.item(...)]    optional; what of the
                module's is open, for next. `waiting` are the verified tasks that can be published;
-               `idle`: no task can start and no worker is at work
+               `idle`: no task can start and no worker is at work. Only items marked follow_up=True
+               are shown while paused: those that finish something and start nothing
     notes(settings) -> [text]               optional; what the owner should know, for check and doctor
     failed(settings, record, run id, reason, limited) -> dict    for a module with a worker of its own
 
@@ -113,7 +124,7 @@ import tasks as task_list  # noqa: E402
 import workers  # noqa: E402
 
 MODULES = ("cleanup", "delivery", "scout", "listing", "workers")
-OWN_FILES = ("kaz", "record", "tasks", "audit", "guidance", *MODULES)
+OWN_FILES = ("kaz", "record", "tasks", "intake", "audit", "guidance", *MODULES)
 SECRET_NAMES = r"(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL)"
 DEFAULTS = {
     "target": "main",
@@ -129,6 +140,7 @@ DEFAULTS = {
     "build_notes": "",
     "env_drop": SECRET_NAMES,
     "diff_in_brief": 60000,
+    "shared_areas": [],
 }
 DESK = ".kaz"  # the folder in a working copy where instructions and results are exchanged
 BRIEF, RESULT = "brief.md", "result.json"
@@ -187,6 +199,10 @@ def load_settings(path):
     roles = s.get("roles")
     require(isinstance(roles, dict) and {"build", "check"} <= set(roles), "Settings need roles.build and roles.check")
     require(s["audit"] in audit.WHEN, f"\"audit\" must be one of: {', '.join(audit.WHEN)}")
+    try:
+        task_list.check_shared(s["shared_areas"])
+    except task_list.TaskError as exc:
+        raise Hold(str(exc)) from None
     # scout and audit are optional; one without a provider counts as not given.
     for name in ("build", "check", *(n for n in ("scout", "audit") if (roles.get(n) or {}).get("instanceId"))):
         role = roles[name]
@@ -546,12 +562,20 @@ def regression_rules(settings):
     return rules
 
 
+def shared_rules(settings, state):
+    """Told before the work, so that the gate does not have to send it back."""
+    places = [place for place in settings["shared_areas"] if task_list.areas_overlap(allowed_areas(state), [place])]
+    return [f"Shared with other tasks: {', '.join(places)}. Add your own new files there, under names no other task would pick. "
+            "Do not change or delete a file that is already there, unless the allowed areas name that very file."] if places else []
+
+
 def build_brief(settings, repo, state, folder, correction=""):
     rules = [
         "Follow the project's conventions.",
         "Change only what the task needs, inside the allowed areas. Test files may be added or changed.",
         "Do not commit, push, create branches or change Git settings. The host creates the commit.",
         "Do not weaken, skip or delete existing tests.",
+        *shared_rules(settings, state),
         *(regression_rules(settings) if needs_regression(settings, state["task"]) else []),
         "Run the relevant tests yourself before you finish.",
         "Do not hand the work to other agents.",
@@ -1018,12 +1042,56 @@ def pause(record, stop=False):
         record.write([rec.event("paused", "owner", f"{mode.capitalize()} by the owner", data={"stop": stop})])
     if mode == "paused":
         return {"mode": mode, "outcome": "Paused. No new task starts; tasks already running finish.",
-                "who_next": "orchestrator", "next": "Finish the running tasks. To lift it, run: kaz continue",
+                "who_next": "orchestrator", "next": "Follow up what is under way with: kaz next. To lift the pause, run: kaz continue",
                 "running": working_runs(record, mode)}
     return {"mode": mode, "outcome": "Stopped. Nothing moves.", "who_next": "orchestrator",
             "next": "Cancel the worker of every run in `cancel`, and for each run: kaz cancelled --run RUN --role STAGE. "
                     "When the owner wants to go on, run: kaz continue",
             "cancel": working_runs(record, mode) + module_worker_rows(record)}
+
+
+def workers_to_cancel(record, must_go):
+    """{task, run, role, worker_ref} for every worker that must be cancelled and is not reported as ended: those
+    that an answer has asked for, and the worker now on a run for which `must_go(state)` says so."""
+    rows = []
+    for state in record.runs():
+        worker, cancel = state["worker"], state.get("cancel") or {}
+        out = [(cancel.get("role"), cancel.get("worker_ref"))]
+        if worker and must_go(state):
+            out.append((worker["role"], worker["ref"]))
+        rows += [{"task": state["task"]["id"], "run": state["run"], "role": role, "worker_ref": ref}
+                 for role, ref in dict.fromkeys(out) if ref]
+    return rows
+
+
+def pending_cancels(record, tasks):
+    """The workers left behind: what was skipped, postponed, dropped or replaced, while its worker was still out."""
+    mode, held = owner_mode(record), held_runs(record, tasks)
+    if mode != "stopped":
+        return workers_to_cancel(record, lambda state: state["run"] in held)
+    out = [{"task": row["task"], "run": row["run"], "role": row["stage"], "worker_ref": row["worker_ref"]}
+           for row in module_worker_rows(record) if row["worker_ref"]]
+    return workers_to_cancel(record, lambda state: state["stage"] in WORKING) + out
+
+
+def cancel_items(rows):
+    return [guidance.cancel_item(row, cancelled_command(row["run"], row["role"])) for row in rows]
+
+
+def cancel_step(items):
+    """Cancelling comes before anything else: until then the worker goes on, and costs, for nothing."""
+    return "orchestrator", f"{items[0]['what']} {items[0]['next']}"
+
+
+def next_while_stopped(record):
+    """Nothing moves, so the only thing left to say is what must still be cancelled."""
+    rows = pending_cancels(record, {})
+    items = cancel_items(rows)
+    who, step = "owner", ("The owner has stopped the work and no worker is known to be out. Nothing moves until they say so and "
+                          "you run: kaz continue")
+    if items:
+        who, step = cancel_step(items)
+    return {"mode": "stopped", "run_mode": run_mode(record), "start": [], "cancel": rows, "open": items, "who_next": who, "next": step}
 
 
 def module_worker_rows(record):
@@ -1164,7 +1232,10 @@ def publishing(settings, waiting):
 
 
 def next_tasks(settings, record, limit=30):
-    tasks, mode = task_list.load(settings["tasks"]), owner_mode(record)
+    mode = owner_mode(record)
+    if mode == "stopped":
+        return next_while_stopped(record)
+    tasks = task_list.load(settings["tasks"])
     facts = activity(record, tasks)
     picked = task_list.eligible(tasks, facts, settings, blocked=workers.why_no_build(settings, record))
     waiting = to_publish(tasks, facts)
@@ -1177,12 +1248,19 @@ def next_tasks(settings, record, limit=30):
     limited, late = sorted(workers.limited(record)), workers.late_note(workers.overdue(record))
     answer |= ({"provider_limits": limited} if limited else {}) | ({"to_publish": waiting} if waiting else {}) | (
         {"late": late} if late else {})
-    if mode != "running":
-        return answer | {"start": [], "would_start": answer["start"], "who_next": "owner",
-                         "next": f"The owner has {mode} the work. Start nothing until they say so and you run: kaz continue"}
     items = guidance.open_items(settings, record, tasks, facts, picked, waiting)
-    who, step = guidance.next_step(tasks, picked.start, items)
-    shown = [{key: value for key, value in one.items() if key != "batch_full"} for one in items]
+    if mode == "paused":
+        answer |= {"start": [], "would_start": answer["start"]}
+        items = [one for one in items if one.get("follow_up")]
+        who, step = guidance.paused_step(items)
+    else:
+        who, step = guidance.next_step(tasks, picked.start, items)
+    rows = pending_cancels(record, tasks)
+    if rows:
+        answer["cancel"] = rows
+        items = cancel_items(rows) + items
+        who, step = cancel_step(items)
+    shown = [{key: value for key, value in one.items() if key not in ("batch_full", "follow_up")} for one in items]
     if len(shown) > limit:
         answer["more_open"] = f"{len(shown) - limit} more, see: kaz status"
     return answer | {"open": shown[:limit], "who_next": who, "next": step}
@@ -1371,6 +1449,7 @@ def start_run(settings, record, task, reuse, overruled):
     replaced = [r for r in runs if r["stage"] not in FINISHED]
     for state in replaced:
         old = Run(settings, record, state)
+        old.forget_worker(to_cancel=True)  # so that next and status ask for it until it is reported ended
         old.finish("superseded", f"Replaced by run {run.state['run']}.")
         old.tell("superseded", "helper", state["outcome"])
         old.commit()
@@ -1644,7 +1723,10 @@ def judge(run, result, scratch):
         return run.park(reason, resume="gate", why="size")
     allowed = allowed_areas(state) + settings["test_paths"]
     state["outside"] = [p for p in change["paths"] if not matches(p, allowed)]
-    findings = scope_findings(repo, settings, base, candidate, change, state["outside"], message)
+    others = others_files(settings, state, change)
+    findings = scope_findings(repo, settings, base, candidate, change, state["outside"], others, message)
+    # The owner may allow these like any path outside the areas: by naming the file.
+    state["outside"] += [p for p in others if p not in state["outside"]]
     if findings:
         return refuse(findings)
 
@@ -1667,11 +1749,13 @@ def judge(run, result, scratch):
 
 
 def read_change(repo, settings, base, candidate):
-    change = {"paths": [], "links": [], "removed_tests": [], "binary": [], "lines": 0}
+    change = {"paths": [], "altered": [], "links": [], "removed_tests": [], "binary": [], "lines": 0}
     for row in repo.git("diff", "--raw", "--no-renames", "--no-abbrev", base, candidate).splitlines():
         meta, path = row.split("\t", 1)
         _, new_mode, _, _, status = meta.split()
         change["paths"].append(path)
+        if status != "A":
+            change["altered"].append(path)
         if new_mode not in ("100644", "100755", "000000"):
             change["links"].append(path)
         if status == "D" and matches(path, settings["test_paths"]):
@@ -1684,7 +1768,19 @@ def read_change(repo, settings, base, candidate):
     return change
 
 
-def scope_findings(repo, settings, base, candidate, change, outside, message):
+def others_files(settings, state, change):
+    """Files that were already in a shared area and were changed or deleted, unless the task names that very file."""
+    named = {area.replace("\\", "/").removeprefix("./") for area in allowed_areas(state)}
+    return [p for p in change["altered"] if task_list.in_shared(p, settings["shared_areas"]) and p not in named]
+
+
+def shared_finding(settings, others):
+    places = [place for place in settings["shared_areas"] if any(task_list.in_shared(p, [place]) for p in others)]
+    return (f"{', '.join(places)} {'is' if len(places) == 1 else 'are'} shared: add your own file, do not change others'. "
+            "Restore these: ")
+
+
+def scope_findings(repo, settings, base, candidate, change, outside, others, message):
     guarded = [p for p in change["paths"] if matches(p, settings["protected"])]
     public = (repo.git("diff", "--no-ext-diff", "--no-textconv", base, candidate, raw=True) + message
               + "\n".join(change["paths"])).casefold()
@@ -1693,6 +1789,7 @@ def scope_findings(repo, settings, base, candidate, change, outside, message):
         ("Links and nested repositories are not accepted: ", change["links"]),
         ("Outside the allowed areas, revert these: ", outside),
         ("Protected paths must not change: ", guarded),
+        (shared_finding(settings, others), others),
         ("Existing tests were deleted: ", change["removed_tests"]),
         ("The change contains words that must never be published. Remove every mention of: ", leaked)) if items]
 
@@ -2022,6 +2119,9 @@ def status(settings, record, task_id=None):
         answer["other_workers"] = others
     if workers.limited(record):
         answer["provider_limits"] = sorted(workers.limited(record))
+    cancels = pending_cancels(record, tasks)
+    if cancels:
+        answer["cancel"] = cancels
     late = workers.overdue(record)
     if late:
         answer |= {"overdue": late, "late": workers.late_note(late)}

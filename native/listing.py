@@ -1,19 +1,24 @@
-"""KazT3 listing: adding a task to the list, and changing what one says, in the owner's words.
+"""KazT3 listing: adding tasks to the list, and changing what one says, in the owner's words.
 
 The Orchestrator never edits the list by hand. Every row it adds or changes goes through the same
 checks as the rest of the list and is kept in the record. Commands of kaz.py; see "Command
 modules" there.
 
   add       append a task the owner wants
-  edit      change what a task says, or confirm a draft
+  edit      change what a task says, its state or its place, or confirm a draft
+  import    append as drafts what another list has and this one lacks
 """
 from __future__ import annotations
 
+from pathlib import Path
+
+import intake
 import kaz
 from kaz import Hold, rec, require, task_list
 
 FIELDS = ("title", "kind", "criteria", "areas", "depends")
 ASK_INSTEAD = "The list was not changed. Tell the owner why and ask what they want instead; the same command would be refused again."
+SHOWN = 20  # longest list of rows put into an answer
 
 
 def one_line(text):
@@ -23,10 +28,11 @@ def one_line(text):
 def given_fields(args):
     """What the command names, in the form the list keeps it."""
     fields = {name: one_line(getattr(args, name)) for name in ("title", "kind", "criteria") if getattr(args, name) is not None}
+    # An empty value, as in --areas "", empties the column.
     if args.areas is not None:
-        fields["areas"] = " ".join(dict.fromkeys(map(kaz.clean_area, args.areas)))
+        fields["areas"] = " ".join(dict.fromkeys(kaz.clean_area(area) for area in args.areas if area.strip()))
     if args.depends is not None:
-        fields["depends"] = " ".join(dict.fromkeys(args.depends))
+        fields["depends"] = " ".join(dict.fromkeys(key for key in args.depends if key.strip()))
     return fields
 
 
@@ -75,19 +81,18 @@ def add(settings, args):
 
 
 def edit(settings, args):
-    """Change what a task asks for. A task somebody works on is not changed under their hands."""
+    """Change what a task asks for, its state or its place. A task somebody works on is not changed under their hands."""
     key, words, fields = args.task, one_line(args.owner_said), given_fields(args)
+    fields |= {name: value.strip() for name, value in (("state", args.state), ("order", args.order)) if value is not None}
     require(words, "Changing a task needs the owner's words", f"Ask the owner, then add --owner-said TEXT to: kaz edit {key}")
     with kaz.open_record(settings) as record, kaz.lock(settings, key), kaz.lock(settings, "_list"):
         book = task_list.TaskFile(settings["tasks"])
         task = book.tasks.get(key)
         require(task, f"There is no task {key} in the list.", "Run: kaz list, or add it with kaz add --title TEXT --kind KIND "
                                                              "--owner-said TEXT", "orchestrator")
-        require_free(record, task)
-        after = task | fields
-        # Giving the missing details, or confirming what is written, is how the owner releases a draft.
-        if task["state"] == "draft" and not missing(after) and (not fields or {"criteria", "areas"} & set(fields)):
-            fields["state"] = "ready"
+        reopening = task["state"] == "done" and fields.get("state", "done") != "done"
+        require_allowed(record, task, fields, reopening)
+        fields |= implied(task, fields, reopening)
         require(fields, f"Nothing to change was named for {key}", f"Name it, such as: kaz edit {key} --criteria TEXT --owner-said TEXT",
                 "orchestrator")
         rev = task["rev"]
@@ -99,17 +104,54 @@ def edit(settings, args):
             return answer(book, key, "The list already says so. Nothing needed doing.", changed)
         note(record, key, words, "Changed in the list: " + ", ".join(fields) + ".", fields=fields,
              before={name: task[name] for name in fields})
-        outcome = f"{key} was changed: {', '.join(fields)}."
+        outcome = f"{key} was changed: {', '.join(name for name in fields if name not in ('rev', 'until'))}."
         if book.tasks[key]["rev"] != rev:
             outcome += f" It is now revision {book.tasks[key]['rev']}"
             outcome += ", so earlier work on it no longer counts." if record.runs(key) else "."
         return answer(book, key, outcome, changed)
 
 
-def require_free(record, task):
+def require_allowed(record, task, fields, reopening):
+    """The rules of the list and of the work in progress, before anything is written."""
+    key, state, runs = task["id"], fields.get("state"), record.runs(task["id"])
+    stage = runs[-1]["stage"] if runs else ""
+    if state == "done" and task["state"] != "done":
+        require(stage not in (*kaz.WORKING, "parked"), f"{key} still has an open run, so it was not marked done.",
+                f"If the owner says it is finished without that run, run: kaz done {key} --drop-run")
+    if state == "postponed":
+        require(stage not in kaz.WORKING, f"{key} is being worked on, so the list was not changed.",
+                f"To set it aside and have its worker cancelled, run: kaz postpone {key}")
+    if state == "ready":
+        lacking = missing(task | fields)
+        require(not lacking, f"{key} cannot be ready yet: it needs {' and '.join(lacking)}.",
+                f"Name what is missing, such as: kaz edit {key} --criteria TEXT --areas PATH --state ready --owner-said TEXT",
+                "orchestrator")
+    if set(fields) - {"order"}:
+        require_free(record, task, reopening)
+    else:  # the place in the queue changes nothing about work under way
+        require(task["state"] != "done", f"{key} is already done, so its place in the queue does not matter.", "Run: kaz next",
+                "orchestrator")
+
+
+def implied(task, fields, reopening):
+    """What follows from the change that was named."""
+    found, state = {}, fields.get("state")
+    # Giving the missing details, or confirming what is written, is how the owner releases a draft.
+    named = {"criteria", "areas"} & set(fields)
+    if task["state"] == "draft" and not state and not missing(task | fields) and (not fields or named):
+        found["state"] = "ready"
+    if state and state != "postponed" and task["until"]:
+        found["until"] = ""
+    if reopening:  # what was built or merged for the finished task does not count for the reopened one
+        found["rev"] = str(int(task["rev"]) + 1)
+    return found
+
+
+def require_free(record, task, reopening=False):
     key, runs = task["id"], record.runs(task["id"])
-    require(task["state"] != "done", f"{key} is already done.", "Add what is still wanted as a new task: kaz add --title TEXT "
-                                                                "--kind fix --owner-said TEXT", "orchestrator")
+    require(task["state"] != "done" or reopening, f"{key} is already done.",
+            f"To reopen it, run: kaz edit {key} --state ready --owner-said TEXT. Or add what is still wanted as a new task: "
+            "kaz add --title TEXT --kind fix --owner-said TEXT", "orchestrator")
     latest = runs[-1] if runs else None
     require(not latest or latest["stage"] not in kaz.WORKING, f"{key} is being worked on, so the list was not changed.",
             f"To change what this run must reach: kaz decide --run {latest['run'] if latest else ''} --criteria TEXT --reason TEXT. "
@@ -117,6 +159,71 @@ def require_free(record, task):
     out, batch = kaz.delivery_stages(record).get(latest["run"], ("", "")) if latest else ("", "")
     require(out != "published", f"{key} is in a pull request (batch {batch}), so the list was not changed.",
             "Add what is still wanted as a new task: kaz add --title TEXT --kind fix --owner-said TEXT")
+
+
+# ---------------------------------------------------------------- another list
+
+def import_list(settings, args):
+    """Merge another list into the one in use. Nothing that is in the list already changes."""
+    words = one_line(args.owner_said)
+    with kaz.open_record(settings) as record, kaz.lock(settings, "_list"):
+        try:
+            report = intake.merge_into(settings["tasks"], args.source, taken={run["task"]["id"] for run in record.runs()})
+        except task_list.TaskError as exc:
+            raise Hold(" ".join(exc.problems), "Nothing was imported. Tell the owner why; when the file is right, run the same "
+                                               "command again.") from None
+        record_import(record, report, Path(args.source), words)
+        return import_answer(report, kaz.owner_mode(record))
+
+
+def record_import(record, report, source, words):
+    actor = "owner" if words else "orchestrator"
+    said = f" Owner's words: {words}" if words else ""
+    added = [row["id"] for row in report["added"]]
+    data = {"list": True, "imported_from": str(source.resolve()), "owner_said": words}
+    summary = f"Imported {source.name}: {len(added)} added, {len(report['already'])} already in the list.{said}"
+    record.write([rec.event("decision", actor, summary, data=data | {"added": added,
+                                                                    "already": [row["id"] for row in report["already"]]}),
+                  *(rec.event("decision", actor, f"Added to the list as a draft from {source.name}.", task=key, data=data)
+                    for key in added)])
+
+
+def already_line(row):
+    note = "Already in the list."
+    if row["differs"]:
+        note = f"Already in the list. The source's {', '.join(row['differs'])} differ; the list was not changed."
+    return {"task": row["id"], "title": row["title"], "note": note}
+
+
+def import_step(report, mode):
+    """(who, the one next step) after an import."""
+    if report["need_details"] and mode != "running":
+        return "owner", f"The work is {mode}. When the owner lets it go on, run: kaz continue, then: kaz scout-prepare"
+    if report["need_details"]:
+        return "orchestrator", "Run: kaz scout-prepare"
+    if len(report["added"]) > len(report["finished_in_source"]):
+        return "owner", "If the owner confirms a new draft as written, run: kaz edit ID --owner-said TEXT"
+    return "orchestrator", "Run: kaz next"
+
+
+def import_answer(report, mode):
+    added, already = report["added"], report["already"]
+    outcome = f"{len(added)} task(s) added as drafts. {len(already)} already in the list, not changed."
+    if report["need_details"]:
+        outcome += f" {len(report['need_details'])} draft(s) need details (what is done, and where) before they can run."
+    if report["finished_in_source"]:
+        outcome += f" The source shows {len(report['finished_in_source'])} of the new ones as finished."
+    # Those that differ first, so that a long list does not hide them.
+    rows = sorted(already, key=lambda row: not row["differs"])
+    answer = {"outcome": outcome, "added": len(added), "already_there": len(already),
+              "new_tasks": [{"task": row["id"], "title": row["title"]} for row in added[:SHOWN]],
+              "already_in_list": [already_line(row) for row in rows[:SHOWN]]}
+    if len(added) > SHOWN or len(already) > SHOWN:
+        answer["more"] = "Not all rows are shown; see: kaz list"
+    if report["skipped"]:
+        answer["not_imported"] = [f"{one['where']} (rows: {one['rows']}): {one['reason']}" for one in report["skipped"][:SHOWN]]
+    who, step = import_step(report, mode)
+    return answer | {"who_next": who, "next": step}
 
 
 # ---------------------------------------------------------------- command line
@@ -141,7 +248,15 @@ def add_add(parser):
 def add_edit(parser):
     parser.add_argument("task", metavar="ID")
     add_fields(parser, new=False)
+    parser.add_argument("--state", choices=task_list.STATES, help="ready needs criteria and areas; reopening a done task raises rev")
+    parser.add_argument("--order", metavar="N", help="its number in the queue; smaller comes first")
 
 
-COMMANDS = {"add": (add_add, add), "edit": (add_edit, edit)}
-HELP = {"add": "append a task the owner wants to the list", "edit": "change what a task says, or confirm a draft"}
+def add_import(parser):
+    parser.add_argument("--source", required=True, metavar="FILE", help="a list in any shape that intake reads")
+    parser.add_argument("--owner-said", metavar="TEXT", help="the owner's words")
+
+
+COMMANDS = {"add": (add_add, add), "edit": (add_edit, edit), "import": (add_import, import_list)}
+HELP = {"add": "append a task the owner wants to the list", "edit": "change what a task says, its state or place, or confirm a draft",
+        "import": "append as drafts what another list has and this one lacks"}

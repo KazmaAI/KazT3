@@ -329,6 +329,80 @@ class Corrections(Case):
             self.apply({"PC-01": self.DONE}, out_path=target)
 
 
+class Merging(Case):
+    ROWS = ("| ID | Task | Criteria | Files |\n|---|---|---|---|\n"
+            "| PC-01 | Cart total | Coupons count | shop/ |\n| PC-02 | Receipts | | |\n")
+
+    def setUp(self):
+        super().setUp()
+        self.list = self.folder / "tasks.csv"
+        intake.merge_into(self.list, self.source(self.ROWS))
+
+    def merge(self, text, name="more.md"):
+        source = self.source(text, name)
+        before = source.read_bytes()
+        report = intake.merge_into(self.list, source)
+        self.assertEqual(source.read_bytes(), before, "the source list must not change")
+        return report
+
+    def ids(self, rows):
+        return [row["id"] for row in rows]
+
+    def backups(self):
+        return list(self.folder.glob("tasks.csv.*.bak"))
+
+    def test_the_first_import_adds_everything(self):
+        self.assertEqual(list(tasks.load(self.list)), ["PC-01", "PC-02"])
+        self.assertEqual(self.backups(), [])
+
+    def test_new_rows_are_appended_and_old_ones_stay_as_they_are(self):
+        intake.apply_corrections(self.list, {"PC-01": {"state": "ready", "criteria": "The owner's own words"}})
+        before = self.list.read_bytes()
+        report = self.merge("| ID | Task | Criteria | Depends |\n|---|---|---|---|\n| pc-01 | Cart total, again | Other | |\n"
+                            "| PC-02 | Receipts | | |\n| PC-07 | Refunds | | PC-01 |\n| | Gift wrap | | PC-07 |\n")
+        self.assertEqual(self.ids(report["added"]), ["PC-07", "PC-03"])  # without an id: the next free one in the list's pattern
+        self.assertEqual([(row["id"], row["differs"]) for row in report["already"]],
+                         [("PC-01", ["title", "criteria"]), ("PC-02", [])])
+        self.assertTrue(self.list.read_bytes().startswith(before))  # every old row keeps its exact text
+        found = tasks.load(self.list)
+        self.assertEqual((found["PC-01"]["title"], found["PC-01"]["state"]), ("Cart total", "ready"))
+        self.assertEqual([(found[k]["state"], found[k]["depends"]) for k in ("PC-07", "PC-03")],
+                         [("draft", "PC-01"), ("draft", "PC-07")])
+        self.assertGreater(int(found["PC-07"]["order"]), int(found["PC-02"]["order"]))
+        self.assertEqual(len(self.backups()), 2)  # before the correction and before the merge
+        self.assertEqual(report["need_details"], ["PC-07", "PC-03"])
+
+    def test_importing_the_same_list_again_adds_nothing(self):
+        bullets = "- Fix: coupons are ignored\n- A size guide\n- A size guide\n- =cmd\n"
+        first = self.merge(bullets)
+        self.assertEqual(self.ids(first["added"]), ["PC-03", "PC-04", "PC-05", "PC-06"])
+        before = self.list.read_bytes()
+        again = self.merge(bullets)
+        self.assertEqual((again["added"], self.ids(again["already"])), ([], ["PC-03", "PC-04", "PC-05", "PC-06"]))
+        self.assertEqual([row["differs"] for row in again["already"]], [[], [], [], []])
+        self.assertEqual(self.list.read_bytes(), before)
+        # A row written in front of the others must not take over the id that another one got.
+        report = self.merge("- New search\n" + bullets)
+        self.assertEqual([(row["id"], row["title"]) for row in report["added"]], [("PC-07", "New search")])
+
+    def test_ids_that_were_used_before_are_not_given_out_again(self):
+        report = intake.merge_into(self.list, self.source("- Something\n", "more.md"), taken={"PC-03"})
+        self.assertEqual(self.ids(report["added"]), ["PC-04"])
+
+    def test_finished_rows_are_named(self):
+        report = self.merge("## Done\n- Old banner removed\n## Open\n- New banner\n")
+        self.assertEqual((len(report["added"]), report["finished_in_source"]), (2, ["PC-03"]))
+        self.assertEqual(report["need_details"], ["PC-04"])
+
+    def test_refusals_change_nothing(self):
+        before = self.list.read_bytes()
+        for source, expected in ((self.folder / "missing.md", "cannot be read"), (self.list, "already in use"),
+                                 (self.source("just a paragraph\n", "more.md"), "No tasks were found")):
+            with self.assertRaisesRegex(tasks.TaskError, expected):
+                intake.merge_into(self.list, source)
+            self.assertEqual(self.list.read_bytes(), before)
+
+
 class CommandLine(Case):
     def run_tool(self, *arguments):
         return subprocess.run([sys.executable, "-I", "-B", str(HERE / "intake.py"), *arguments],
