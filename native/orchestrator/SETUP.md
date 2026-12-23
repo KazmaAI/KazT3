@@ -1,6 +1,6 @@
 # Setting up the Orchestrator in T3
 
-For T3 Code v0.1.17 on the desktop. Proven in live runs on that version: delegation to workers on another provider, waking the Orchestrator when a worker ends, takeover by a new session, and publishing through the GitHub CLI. Not yet tried live: the clean Orchestrator profile, and real failing CI.
+For T3 Code v0.1.17 on the desktop. Proven in live runs on that version: delegation to workers on another provider, waking the Orchestrator when a worker ends, takeover by a new session, publishing through the GitHub CLI, a failing CI run (re-run, one task taken out, the rest merged), and automatic merging of routine work on green CI. Not yet tried live: a session on the clean Orchestrator profile, and daily use on a real project.
 
 **Start with the launcher.** Double-click `kazt3.cmd`. The setup window writes the settings and
 task list into `<home>`, and its **Orchestrator** step does most of what follows with buttons (copy
