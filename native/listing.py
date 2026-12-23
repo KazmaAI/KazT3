@@ -91,43 +91,87 @@ def edit(settings, args):
         require(task, f"There is no task {key} in the list.", "Run: kaz list, or add it with kaz add --title TEXT --kind KIND "
                                                              "--owner-said TEXT", "orchestrator")
         reopening = task["state"] == "done" and fields.get("state", "done") != "done"
-        require_allowed(record, task, fields, reopening)
-        fields |= implied(task, fields, reopening)
+        found = implied(task, fields, reopening)
+        # A wish the list already meets is never refused, whatever runs there are.
+        if fields and all(task[name] == value for name, value in (fields | found).items()):
+            return answer(book, key, already(record, book.tasks, task), [])
+        resumes = goes_on(record, book.tasks, task, fields | found)
+        require_allowed(record, book.tasks, task, fields, reopening, resumes)
+        fields |= found
         require(fields, f"Nothing to change was named for {key}", f"Name it, such as: kaz edit {key} --criteria TEXT --owner-said TEXT",
                 "orchestrator")
-        rev = task["rev"]
-        try:
-            changed = book.edit(key, fields)
-        except task_list.TaskError as exc:
-            raise refused(exc) from None
-        if not changed:
-            return answer(book, key, "The list already says so. Nothing needed doing.", changed)
-        note(record, key, words, "Changed in the list: " + ", ".join(fields) + ".", fields=fields,
-             before={name: task[name] for name in fields})
-        outcome = f"{key} was changed: {', '.join(name for name in fields if name not in ('rev', 'until'))}."
-        if book.tasks[key]["rev"] != rev:
-            outcome += f" It is now revision {book.tasks[key]['rev']}"
-            outcome += ", so earlier work on it no longer counts." if record.runs(key) else "."
-        return answer(book, key, outcome, changed)
+        if not resumes:
+            return change(record, book, key, fields, words)
+    # Setting it back to ready is `resume`: the same answer. Outside the locks, which it takes itself.
+    with kaz.open_record(settings) as record:
+        return kaz.resume(settings, record, args, f"Resumed. Owner's words: {words}", lambda book: book.edit(key, fields))
 
 
-def require_allowed(record, task, fields, reopening):
+def change(record, book, key, fields, words):
+    """Write the change to the list and the record, and say where the task stands now."""
+    task = book.tasks[key]
+    try:
+        changed = book.edit(key, fields)
+    except task_list.TaskError as exc:
+        raise refused(exc) from None
+    if not changed:
+        return answer(book, key, "The list already says so. Nothing needed doing.", changed)
+    note(record, key, words, "Changed in the list: " + ", ".join(fields) + ".", fields=fields,
+         before={name: task[name] for name in fields})
+    outcome = f"{key} was changed: {', '.join(name for name in fields if name not in ('rev', 'until'))}."
+    if book.tasks[key]["rev"] != task["rev"]:
+        outcome += f" It is now revision {book.tasks[key]['rev']}"
+        outcome += ", so earlier work on it no longer counts." if record.runs(key) else "."
+    return answer(book, key, outcome, changed)
+
+
+def is_held(record, tasks, run):
+    """A started run that waits because of what the list says now. Nobody works on it."""
+    return run["run"] in kaz.held_runs(record, tasks)
+
+
+def already(record, tasks, task):
+    """What to say when nothing needs changing."""
+    runs = record.runs(task["id"])
+    under_way = runs and runs[-1]["stage"] in kaz.WORKING and not is_held(record, tasks, runs[-1])
+    if task["state"] == "postponed" and not under_way:  # under way: the owner had it started although postponed
+        return f"{task['id']} is already set aside. Nothing needed doing."
+    return "The list already says so. Nothing needed doing."
+
+
+def goes_on(record, tasks, task, fields):
+    """Setting a task that has an open run back to ready: the run goes on, as after `resume`."""
+    runs = record.runs(task["id"])
+    latest = runs[-1] if runs else None
+    if not latest or latest["task"]["rev"] != task["rev"] or task["state"] in ("ready", "done"):
+        return False
+    worker = latest["worker"]
+    cancelled = bool(worker) and not worker["ref"] and bool(worker.get("cancelled"))
+    only_ready = fields.get("state") == "ready" and set(fields) <= {"state", "until"}
+    return only_ready and (latest["stage"] == "parked" or cancelled or is_held(record, tasks, latest))
+
+
+def require_allowed(record, tasks, task, fields, reopening, resumes):
     """The rules of the list and of the work in progress, before anything is written."""
     key, state, runs = task["id"], fields.get("state"), record.runs(task["id"])
     stage = runs[-1]["stage"] if runs else ""
+    held = stage in kaz.WORKING and is_held(record, tasks, runs[-1])
     if state == "done" and task["state"] != "done":
         require(stage not in (*kaz.WORKING, "parked"), f"{key} still has an open run, so it was not marked done.",
                 f"If the owner says it is finished without that run, run: kaz done {key} --drop-run")
     if state == "postponed":
-        require(stage not in kaz.WORKING, f"{key} is being worked on, so the list was not changed.",
+        require(stage not in kaz.WORKING or held, f"{key} is being worked on, so the list was not changed.",
                 f"To set it aside and have its worker cancelled, run: kaz postpone {key}")
     if state == "ready":
         lacking = missing(task | fields)
         require(not lacking, f"{key} cannot be ready yet: it needs {' and '.join(lacking)}.",
                 f"Name what is missing, such as: kaz edit {key} --criteria TEXT --areas PATH --state ready --owner-said TEXT",
                 "orchestrator")
+    # A run that already waits can be set aside for good, and one that goes on is not changed under anybody's hands.
+    if resumes or (held and state == "postponed" and set(fields) <= {"state", "order"}):
+        return
     if set(fields) - {"order"}:
-        require_free(record, task, reopening)
+        require_free(record, task, held, reopening)
     else:  # the place in the queue changes nothing about work under way
         require(task["state"] != "done", f"{key} is already done, so its place in the queue does not matter.", "Run: kaz next",
                 "orchestrator")
@@ -147,13 +191,14 @@ def implied(task, fields, reopening):
     return found
 
 
-def require_free(record, task, reopening=False):
+def require_free(record, task, held, reopening):
     key, runs = task["id"], record.runs(task["id"])
     require(task["state"] != "done" or reopening, f"{key} is already done.",
             f"To reopen it, run: kaz edit {key} --state ready --owner-said TEXT. Or add what is still wanted as a new task: "
             "kaz add --title TEXT --kind fix --owner-said TEXT", "orchestrator")
     latest = runs[-1] if runs else None
-    require(not latest or latest["stage"] not in kaz.WORKING, f"{key} is being worked on, so the list was not changed.",
+    why = "has an open run that waits, because of what the list says now" if held else "is being worked on"
+    require(not latest or latest["stage"] not in kaz.WORKING, f"{key} {why}, so the list was not changed.",
             f"To change what this run must reach: kaz decide --run {latest['run'] if latest else ''} --criteria TEXT --reason TEXT. "
             f"To change the list, first give the run up: kaz decide --run {latest['run'] if latest else ''} --drop --reason TEXT")
     out, batch = kaz.delivery_stages(record).get(latest["run"], ("", "")) if latest else ("", "")

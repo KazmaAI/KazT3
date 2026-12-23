@@ -11,7 +11,8 @@ not known here: an answer only names the provider, the folder and the message to
 Commands
   next      what can start now, and why the rest cannot; while paused only what is under way,
             while stopped only the workers that must be cancelled. A worker that was left behind
-            is listed in `cancel` (also by status) and is the first step until `cancelled`
+            is listed in `cancel` (also by status) and is the first step until `cancelled`. Every row
+            of `cancel`, in any answer, is {task, run, role, worker_ref}; role is build|check|audit|scout
   list      the whole task list as text
   prepare   start a task: private working copy and instructions for BUILD
   sent      remember which worker received the instructions
@@ -1044,34 +1045,51 @@ def pause(record, stop=False):
         return {"mode": mode, "outcome": "Paused. No new task starts; tasks already running finish.",
                 "who_next": "orchestrator", "next": "Follow up what is under way with: kaz next. To lift the pause, run: kaz continue",
                 "running": working_runs(record, mode)}
-    return {"mode": mode, "outcome": "Stopped. Nothing moves.", "who_next": "orchestrator",
-            "next": "Cancel the worker of every run in `cancel`, and for each run: kaz cancelled --run RUN --role STAGE. "
-                    "When the owner wants to go on, run: kaz continue",
-            "cancel": working_runs(record, mode) + module_worker_rows(record)}
+    rows = pending_cancels(record, {}, unnamed=True)
+    named, unnamed = any(row["worker_ref"] for row in rows), [worker_name(row) for row in rows if not row["worker_ref"]]
+    todo = ["Cancel the worker of every row in `cancel` that has a worker_ref, and for each: kaz cancelled --run RUN --role ROLE."
+            if named else "",
+            f"Also cancel, if it is running: {', '.join(unnamed)}." if unnamed else "",
+            "When the owner wants to go on, run: kaz continue" if rows else
+            "No worker is known to be out. Nothing moves until the owner says so and you run: kaz continue"]
+    return {"mode": mode, "outcome": "Stopped. Nothing moves.", "who_next": "orchestrator" if rows else "owner",
+            "next": " ".join(filter(None, todo)), "cancel": rows}
 
 
-def workers_to_cancel(record, must_go):
-    """{task, run, role, worker_ref} for every worker that must be cancelled and is not reported as ended: those
-    that an answer has asked for, and the worker now on a run for which `must_go(state)` says so."""
-    rows = []
-    for state in record.runs():
-        worker, cancel = state["worker"], state.get("cancel") or {}
-        out = [(cancel.get("role"), cancel.get("worker_ref"))]
-        if worker and must_go(state):
-            out.append((worker["role"], worker["ref"]))
-        rows += [{"task": state["task"]["id"], "run": state["run"], "role": role, "worker_ref": ref}
-                 for role, ref in dict.fromkeys(out) if ref]
-    return rows
+def cancel_row(task, run_id, role, ref):
+    """The one shape of a row in `cancel`, whichever command answers. role is build, check, audit or scout."""
+    return {"task": task, "run": run_id, "role": role, "worker_ref": ref}
 
 
-def pending_cancels(record, tasks):
+def cancel_rows(state, with_current, unnamed=False):
+    """A run's workers to cancel: the one an earlier answer asked for and, `with_current`, the one on it now.
+    A worker without a name has no row, unless `unnamed`: its instructions were handed over and neither `sent`
+    nor `cancelled` was reported, so one may have been started. Its worker_ref is empty."""
+    worker, cancel = state["worker"], state.get("cancel") or {}
+    out = [(cancel["role"], cancel["worker_ref"])] if cancel.get("worker_ref") else []
+    if worker and with_current and (worker["ref"] or (unnamed and not worker.get("cancelled"))):
+        out.append((worker["role"], worker["ref"]))
+    return [cancel_row(state["task"]["id"], state["run"], role, ref) for role, ref in dict.fromkeys(out)]
+
+
+def worker_name(row):
+    return row["worker_ref"] or f"the {row['role'].upper()} worker of run {row['run']}, if one was started"
+
+
+def workers_to_cancel(record, must_go, unnamed=False):
+    """A row for every worker that must be cancelled and is not reported as ended: those that an answer has
+    asked for, and the worker now on a run for which `must_go(state)` says so."""
+    return [row for state in record.runs() for row in cancel_rows(state, must_go(state), unnamed)]
+
+
+def pending_cancels(record, tasks, unnamed=False):
     """The workers left behind: what was skipped, postponed, dropped or replaced, while its worker was still out."""
     mode, held = owner_mode(record), held_runs(record, tasks)
     if mode != "stopped":
         return workers_to_cancel(record, lambda state: state["run"] in held)
-    out = [{"task": row["task"], "run": row["run"], "role": row["stage"], "worker_ref": row["worker_ref"]}
-           for row in module_worker_rows(record) if row["worker_ref"]]
-    return workers_to_cancel(record, lambda state: state["stage"] in WORKING) + out
+    out = [cancel_row(row["task"], row["run"], row["stage"], row["worker_ref"])
+           for row in module_worker_rows(record) if row["worker_ref"] or unnamed]
+    return workers_to_cancel(record, lambda state: state["stage"] in WORKING, unnamed) + out
 
 
 def cancel_items(rows):
@@ -1319,12 +1337,12 @@ def edit_list(settings, record, args, what, edit):
 
 def cancel_answer(states):
     """What to cancel, for runs that were just taken out of the way."""
-    out = [r for r in states if r["worker"]]
-    names = ", ".join(r["worker"]["ref"] or f"the {r['stage'].upper()} worker of run {r['run']}, if one was started" for r in out)
-    steps = " and ".join(cancelled_command(r["run"], r["stage"]) for r in out if r["worker"]["ref"])
-    todo = [f"Cancel these workers if they are still running: {names}." if out else "",
-            f"When they have ended, run: {steps}." if steps else "", "Then run: kaz next" if out else "Run: kaz next"]
-    return {"cancel": brief_list(card(r) for r in states), "next": " ".join(filter(None, todo))}
+    rows = [row for state in states for row in cancel_rows(state, True, unnamed=True)]
+    names = ", ".join(map(worker_name, rows))
+    steps = " and ".join(cancelled_command(row["run"], row["role"]) for row in rows if row["worker_ref"])
+    todo = [f"Cancel these workers if they are still running: {names}." if names else "",
+            f"When they have ended, run: {steps}." if steps else "", "Then run: kaz next" if names else "Run: kaz next"]
+    return {"cancel": rows, "next": " ".join(filter(None, todo))}
 
 
 def release_worker(settings, record, state):
@@ -1335,9 +1353,10 @@ def release_worker(settings, record, state):
             run.commit()
 
 
-def resume(settings, record, args):
-    """Back into the queue. A run that was set aside goes on where it stopped, with a worker that can be started."""
-    answer = edit_list(settings, record, args, "Resumed", lambda book: book.resume(args.task))
+def resume(settings, record, args, what="Resumed", edit=None):
+    """Back into the queue. A run that was set aside goes on where it stopped, with a worker that can be started.
+    `edit --state ready` is the same wish, and names its own change of the list."""
+    answer = edit_list(settings, record, args, what, edit or (lambda book: book.resume(args.task)))
     tasks = task_list.load(settings["tasks"])
     current = [r for r in record.runs(args.task) if r["stage"] in (*WORKING, "parked") and r["task"]["rev"] == tasks[args.task]["rev"]]
     if not answer["changed"] or not current:
@@ -1384,7 +1403,7 @@ def mark_done(settings, record, args):
             run.commit()
     if current:
         answer["outcome"] = f"Marked done. {len(current)} open run(s) were dropped."
-        answer |= cancel_answer([r for r in current if r["worker"]])
+        answer |= cancel_answer(current)
     return answer
 
 
@@ -1398,7 +1417,7 @@ def prepare(settings, record, task_id, reuse=None, force=False):
         if existing:
             run = Run(settings, record, existing)
             run.finish_file_work()
-            return card(run.state, mode) | {"note": "This run already existed; nothing new was started."}
+            return run_card(settings, record, run.state) | {"note": "This run already existed; nothing new was started."}
         refused = {"task": task_id, "title": tasks[task_id]["title"], "stage": "not_started"}
         if mode != "running":
             return refused | {"outcome": f"The owner has {mode} the work.", "who_next": "owner",
@@ -1503,6 +1522,9 @@ def remember_worker(run, role, ref):
         run.tell("worker", "orchestrator", f"{role.upper()} {'restarted' if restart else 'started'}: {ref}", role=role,
                  ref=ref, providerInstanceId=worker["providerInstanceId"], restart=restart)
         run.commit()
+    here = run_card(run.settings, run.record, state)
+    if here["stage"] == "held":  # the gate would refuse this work, so the worker is to be cancelled
+        return here
     return {"task": run.task["id"], "title": run.task["title"], "run": state["run"], "stage": role,
             "outcome": f"{role.upper()} is working.", "worker_ref": ref, "who_next": role,
             "next": f"When it has ended, run: kaz {AFTER[role]} --run {state['run']}"}
@@ -1540,7 +1562,7 @@ def worker_failed(run, role, reason, provider_limit=False):
     A limit of the provider parks the run, because the next start would end the same way. Anything
     else starts the role again, which counts as a start, until the limit of starts parks it.
     """
-    state, reason, mode = run.state, " ".join(reason.split()), owner_mode(run.record)
+    state, reason = run.state, " ".join(reason.split())
     require(reason, "Say what happened with --reason")
     require_waiting_for(run, role)
     worker = state["worker"]
@@ -1559,7 +1581,7 @@ def worker_failed(run, role, reason, provider_limit=False):
             state["outcome"] += f" The last one failed: {short(reason)}"
     state["cancel"] = None
     run.commit()
-    return card(state, mode)
+    return run_card(run.settings, run.record, state)
 
 
 def module_runs(record):
@@ -1893,7 +1915,7 @@ def verdict(run):
 
 def nothing_decided(run, why):
     """Asked for a decision that changes nothing. Said plainly, so nobody believes it was recorded."""
-    return card(run.state, owner_mode(run.record)) | {"recorded": False, "outcome": why}
+    return run_card(run.settings, run.record, run.state) | {"recorded": False, "outcome": why}
 
 
 def decide(run, *, reason, allow_areas=(), accept=(), criteria="", drop=False, want_audit=False):
@@ -1919,7 +1941,7 @@ def decide(run, *, reason, allow_areas=(), accept=(), criteria="", drop=False, w
         # Whatever it does now follows instructions that are no longer right.
         state["cancel"] = {"role": worker["role"], "worker_ref": worker["ref"]}
     run.commit()
-    return card(state, owner_mode(run.record))
+    return run_card(run.settings, run.record, state)
 
 
 def ask_for_audit(run, reason):

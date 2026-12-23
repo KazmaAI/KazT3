@@ -1832,6 +1832,151 @@ class PendingCancels(Case):
         self.gone()
 
 
+class CancelRows(Case):
+    """Every command that lists workers to cancel uses the same row."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_tasks({}, {"id": "T002", "areas": "docs/"})
+
+    def start(self):
+        self.prepare()
+        self.sent("task-7")
+
+    def assert_rows(self, answer, *expected):
+        rows = [dict(zip(("task", "run", "role", "worker_ref"), one)) for one in expected]
+        self.assertEqual(answer["cancel"], rows, answer)
+
+    def test_the_same_shape_from_every_command(self):
+        for args in (("pause", "--stop"), ("skip", "T001"), ("done", "T001", "--drop-run"), ("postpone", "T001")):
+            with self.subTest(command=args[0]):
+                self.setUp()
+                self.start()
+                row = ("T001", self.run_id, "build", "task-7")
+                self.assert_rows(self.kaz(*args), row)
+                for command in ("next", "status"):
+                    self.assert_rows(self.kaz(command), row)
+
+    def test_a_reviewer_and_a_scout(self):
+        self.write_tasks({}, {"id": "T002", "state": "draft", "criteria": "", "areas": ""})
+        self.to_review()
+        self.sent("task-8", role="check")
+        scout = self.kaz("scout-prepare")["run"]
+        self.kaz("sent", "--run", scout, "--role", "scout", "--ref", "task-9")
+        rows = (("T001", self.run_id, "check", "task-8"), ("SCOUT", scout, "scout", "task-9"))
+        for args in (("pause", "--stop"), ("next",), ("status",)):
+            with self.subTest(command=args[0]):
+                self.assert_rows(self.kaz(*args), *rows)
+
+    def test_a_worker_that_was_never_reported_keeps_an_empty_name(self):
+        for args in (("pause", "--stop"), ("skip", "T001"), ("done", "T001", "--drop-run"), ("postpone", "T001")):
+            with self.subTest(command=args[0]):
+                self.setUp()
+                self.prepare()
+                answer = self.kaz(*args)
+                self.assert_rows(answer, ("T001", self.run_id, "build", ""))
+                self.assertIn(f"the BUILD worker of run {self.run_id}, if one was started", answer["next"])
+                self.assertNotIn("kaz cancelled --run " + self.run_id, answer["next"])
+
+    def test_nothing_is_asked_about_a_worker_that_has_ended(self):
+        self.start()
+        self.kaz("postpone", "T001", "--until", "2999-01-01")
+        self.cancelled()
+        for args in (("postpone", "T001"), ("move", "T001", "--before", "T002"), ("done", "T001", "--drop-run")):
+            with self.subTest(command=args[0]):
+                answer = self.kaz(*args)
+                self.assertEqual(answer.get("cancel", []), [], answer)
+                self.assertNotIn("Cancel", answer["next"])
+        answer = self.kaz("pause", "--stop")
+        self.assertEqual((answer["cancel"], answer["who_next"]), ([], "owner"))
+
+
+class SetAside(Case):
+    """A task that was set aside and whose worker has ended is not being worked on."""
+
+    def setUp(self):
+        super().setUp()
+        self.prepare()
+        self.sent("task-1")
+        self.kaz("skip", "T001")
+        self.assertEqual(self.cancelled()["stage"], "held")
+
+    def edit_task(self, *args):
+        return self.kaz("edit", "T001", *args, "--owner-said", "go on")
+
+    def row(self):
+        return tasks.load(self.home / "tasks.csv")["T001"]
+
+    def test_setting_it_aside_again_needs_nothing(self):
+        answer = self.edit_task("--state", "postponed")
+        self.assertEqual((answer["outcome"], answer["changed"], answer["next"]),
+                         ("T001 is already set aside. Nothing needed doing.", [], "Run: kaz next"))
+        for command in ("postpone", "skip"):
+            answer = self.kaz(command, "T001")
+            self.assertIn("Nothing needed doing", answer["outcome"])
+            self.assertNotIn("cancel", answer)
+        self.assertEqual(self.events("hold"), [])
+
+    def test_ready_is_the_same_as_resume(self):
+        answer = self.edit_task("--state", "ready")
+        self.assertEqual((answer["stage"], answer["outcome"], answer["changed"]),
+                         ("build", "Resumed. BUILD starts again.", ["T001"]), answer)
+        self.assertEqual((answer["worker"]["role"], answer["worker"]["ref"]), ("build", ""))
+        self.assertNotIn("cancel_worker", answer)
+        self.assertEqual((self.row()["state"], self.row()["until"]), ("ready", ""))
+        self.assertIn("go on", self.events("decision")[-1]["summary"])
+        # `resume` gives the same, apart from what the fresh handoff counts
+        self.sent("task-2")
+        self.kaz("skip", "T001")
+        self.cancelled()
+        other = self.kaz("resume", "T001")
+        self.assertEqual(set(other), set(answer))
+        self.assertEqual([other[key] for key in ("stage", "outcome", "next", "who_next")],
+                         [answer[key] for key in ("stage", "outcome", "next", "who_next")])
+        # Once it goes on, saying so again changes nothing.
+        answer = self.edit_task("--state", "ready")
+        self.assertEqual((answer["changed"], answer["outcome"]), ([], "The list already says so. Nothing needed doing."))
+
+    def test_ready_also_from_a_decision_or_a_draft_in_the_list(self):
+        for state in ("decision", "draft"):
+            with self.subTest(state=state):
+                self.write_tasks({"state": state})
+                answer = self.edit_task("--state", "ready")
+                self.assertEqual((answer["stage"], answer["worker"]["role"], self.row()["state"]), ("build", "build", "ready"))
+
+    def test_other_changes_are_refused_without_calling_it_worked_on(self):
+        for args in (("--criteria", "Something else"), ("--state", "draft"), ("--state", "ready", "--title", "Other")):
+            with self.subTest(args=args):
+                answer = self.edit_task(*args)
+                self.assert_hold(answer, "has an open run that waits")
+                self.assertNotIn("being worked on", answer["outcome"])
+                self.assertIn(f"kaz decide --run {self.run_id} --drop", answer["next"])
+        answer = self.kaz("done", "T001")
+        self.assertIn("kaz done T001 --drop-run", answer["next"])
+        self.assertEqual(self.row()["state"], "postponed")
+
+    def test_no_answer_about_it_names_a_worker_to_start(self):
+        for answer in (self.decide("--criteria", "Ship free and show a banner"), self.prepare(), self.kaz("status", "--task", "T001")):
+            self.assertEqual(answer["stage"], "held", answer)
+            self.assertNotIn("worker", answer)
+            self.assertIn("kaz resume T001", answer["next"])
+
+    def test_a_worker_reported_after_it_was_set_aside_is_to_be_cancelled(self):
+        answer = self.sent("task-5")
+        self.assertEqual((answer["stage"], answer["worker_ref"]), ("held", "task-5"))
+        self.assertIn(f"kaz cancelled --run {self.run_id} --role build", answer["next"])
+        self.assertNotIn("kaz gate", answer["next"])
+
+    def test_a_parked_run_that_was_set_aside(self):
+        self.kaz("resume", "T001")
+        self.built(blocked="Which currency?")
+        self.gate()
+        self.kaz("postpone", "T001")
+        answer = self.edit_task("--state", "ready")
+        self.assertEqual(answer["stage"], "parked", answer)
+        self.assertTrue(answer["outcome"].startswith("Resumed. It still waits for the owner"), answer)
+
+
 class Advice(Case):
     def test_every_command_named_in_the_code_exists(self):
         """The suites check every answer they get (check_advice). This also reads the texts that no test produces."""
