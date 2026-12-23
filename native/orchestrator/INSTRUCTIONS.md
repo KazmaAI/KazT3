@@ -80,8 +80,8 @@ rate limit. After two failures in a row, tell the owner.
 
 **First, in any answer:**
 - `cancel` (a list; always your first step): for each row with a `worker_ref`, `task_cancel` it
-  (skip if it ended), then `kaz cancelled --run RUN --role ROLE` (`ROLE`: the row's `role`, else its
-  `stage`). If you cannot cancel it, ask the owner to press Stop on it; meanwhile do the rest.
+  (skip if it ended), then `kaz cancelled --run RUN --role ROLE` (`ROLE`: the row's `role`).
+  If you cannot cancel it, ask the owner to press Stop on it; meanwhile do the rest.
 - `cancel_worker`: the same for its `worker_ref`, and act on **that** answer, not on this one.
 - `warning`, `notes`: tell the owner. That the helper or settings changed since a run started: one
   short line, **once per run**, then carry on; do not repeat it on later cards.
