@@ -134,6 +134,15 @@ def get(box):
     return box.get("1.0", "end-1c")
 
 
+def line_or_nothing(widget, text, before, style=None):
+    """Show a line of text, or take no room at all when there is nothing to say."""
+    widget.configure(text=text, **({"style": style} if style else {}))
+    if text:
+        widget.pack(fill="x", before=before)
+    else:
+        widget.pack_forget()
+
+
 class Table(ttk.Frame):
     """A list with a scrollbar. Columns are (key, heading, width, stretch)."""
 
@@ -209,11 +218,15 @@ class ScrollPage(ttk.Frame):
 
 
 class TaskForm(ttk.Frame):
-    """The columns of one task that a person edits."""
+    """The columns of one task that a person edits.
 
-    def __init__(self, parent):
+    A `new` task has no place or state yet. With `fixed_order` the place is changed with Move up and down.
+    """
+
+    def __init__(self, parent, new=False, fixed_order=False):
         super().__init__(parent)
         self.columnconfigure(1, weight=1)
+        self.new, self.fixed_order = new, fixed_order
         self.title = ttk.Entry(self)
         self.criteria = text_box(self, 2)
         self.areas, self.depends = ttk.Entry(self), ttk.Entry(self)
@@ -221,7 +234,11 @@ class TaskForm(ttk.Frame):
         self.kind = ttk.Combobox(small, state="readonly", values=logic.tasklist.KINDS, width=8)
         self.order = ttk.Entry(small, width=8)
         self.state_box = ttk.Combobox(small, state="readonly", values=logic.tasklist.STATES, width=11)
-        for text, widget in (("Kind", self.kind), ("Order (lower first)", self.order), ("State", self.state_box)):
+        parts = [("Kind", self.kind)]
+        if not new:
+            parts += [("Order (Move up or down)" if fixed_order else "Order (lower first)", self.order),
+                      ("State", self.state_box)]
+        for text, widget in parts:
             ttk.Label(small, text=text, style="Muted.TLabel").pack(side="left", padx=(0, 6))
             widget.pack(side="left", padx=(0, 18))
         fields = (("Title", self.title), ("Done when", self.criteria),
@@ -234,18 +251,23 @@ class TaskForm(ttk.Frame):
 
     def load(self, task):
         task = task or {}
+        self.order.configure(state="normal")
         for widget, key in ((self.title, "title"), (self.areas, "areas"), (self.depends, "depends"),
                             (self.order, "order")):
             widget.delete(0, "end")
             widget.insert(0, task.get(key, ""))
+        if self.fixed_order:
+            self.order.configure(state="readonly")
         put(self.criteria, task.get("criteria", ""))
         self.kind.set(task.get("kind", ""))
         self.state_box.set(task.get("state", ""))
 
     def values(self):
-        return {"title": self.title.get(), "criteria": get(self.criteria).strip(),
-                "areas": self.areas.get(), "depends": self.depends.get(), "order": self.order.get(),
-                "kind": self.kind.get(), "state": self.state_box.get()}
+        values = {"title": self.title.get(), "criteria": get(self.criteria).strip(),
+                  "areas": self.areas.get(), "depends": self.depends.get(), "kind": self.kind.get()}
+        if not self.new:
+            values.update(order=self.order.get(), state=self.state_box.get())
+        return values
 
 
 # ---------------------------------------------------------------- sections shared by setup and settings
@@ -590,6 +612,13 @@ class WorkersSection(Section):
                 access = choice(more, logic.ACCESS_CHOICES, (role or {}).get("runtimeMode", "full-access"), 16)
                 access.pack(side="left")
                 self.extras[name] = (limit, access)
+        subheading(parent, "When AUDIT looks", "AUDIT is a second review after CHECK, by a worker that did not build "
+                                             "the change.")
+        self.audit = tk.StringVar(value=self.cfg.get("audit", "risk"))
+        for value, (title, explain) in logic.AUDIT_CHOICES.items():
+            ttk.Radiobutton(parent, text=title, value=value, variable=self.audit,
+                            command=self.audit_changed).pack(anchor="w")
+            label(parent, explain, "Muted.TLabel").pack(fill="x", padx=(26, 0))
         self.message = label(parent, "")
         self.message.pack(fill="x", pady=(16, 4))
         label(parent, "With any access other than Full access, a worker nobody is watching can stop at a permission "
@@ -620,8 +649,12 @@ class WorkersSection(Section):
         self.collect()
         self.validate()
 
+    def audit_changed(self):
+        self.collect()
+        self.validate()
+
     def validate(self):
-        problems = logic.role_problems(self.cfg["roles"], self.choices)
+        problems = self.problems()
         self.message.configure(text="\n".join(problems) if problems else
                                "BUILD and CHECK are on different providers, as they must be.",
                                style="needs_you.TLabel" if problems else "ok.TLabel")
@@ -637,9 +670,10 @@ class WorkersSection(Section):
                 form.update(timeout=limit.get(), access=chosen_key(access, logic.ACCESS_CHOICES))
             roles[name] = logic.role_from_form(name, form, self.choices, self.cfg["roles"].get(name))
         self.cfg["roles"] = roles
+        self.cfg["audit"] = self.audit.get()
 
     def problems(self):
-        return logic.role_problems(self.cfg["roles"], self.choices)
+        return logic.role_problems(self.cfg["roles"], self.choices, self.cfg.get("audit", "risk"))
 
 
 class RulesSection(Section):
@@ -771,7 +805,9 @@ class DeliverySection(Section):
         self.lines = ttk.Spinbox(line, from_=0, to=100000, width=8)
         self.lines.set(block["routine"]["max_changed_lines"])
         self.lines.pack(side="left", padx=(0, 8))
-        ttk.Label(line, text="changed lines, and only").pack(side="left", padx=(0, 12))
+        ttk.Label(line, text="changed lines").pack(side="left")
+        line = row(parent, padx=(26, 0))
+        ttk.Label(line, text="and only").pack(side="left", padx=(0, 12))
         self.kinds = {}
         for kind, title in logic.ROUTINE_KINDS.items():
             self.kinds[kind] = tk.BooleanVar(value=kind in block["routine"]["kinds"])
@@ -781,9 +817,17 @@ class DeliverySection(Section):
         self.method = choice(line, logic.MERGE_METHODS, block["merge_method"], 36)
         self.method.pack(side="left")
 
-        subheading(parent, "When CI fails")
+        subheading(parent, "Waiting for CI")
         line = row(parent)
-        ttk.Label(line, text="Run the failed jobs again").pack(side="left", padx=(0, 8))
+        ttk.Label(line, text="If no check appears on a pull request within").pack(side="left", padx=(0, 8))
+        self.none_after = ttk.Spinbox(line, from_=0, to=1440, width=6)
+        self.none_after.set(block["ci"]["none_after_minutes"])
+        self.none_after.pack(side="left", padx=(0, 8))
+        ttk.Label(line, text="minutes").pack(side="left")
+        label(parent, "KazT3 then treats it as having no checks and asks you whether to merge without them.",
+              "Muted.TLabel").pack(fill="x")
+        line = row(parent, pady=(10, 4))
+        ttk.Label(line, text="When CI fails, run the failed jobs again").pack(side="left", padx=(0, 8))
         self.rerun = ttk.Spinbox(line, from_=0, to=10, width=6)
         self.rerun.set(block["ci"]["rerun_failed"])
         self.rerun.pack(side="left", padx=(0, 8))
@@ -829,7 +873,8 @@ class DeliverySection(Section):
                      pre_publish=logic.pre_publish_from_text(self.check.get(), self.seconds.get(), self.before))
         block["routine"].update(max_changed_lines=number(self.lines.get()),
                                 kinds=[kind for kind, wanted in self.kinds.items() if wanted.get()])
-        block["ci"].update(rerun_failed=number(self.rerun.get()), required_checks=logic.lines(get(self.required)))
+        block["ci"].update(rerun_failed=number(self.rerun.get()), required_checks=logic.lines(get(self.required)),
+                           none_after_minutes=number(self.none_after.get()))
         self.cfg.update(delivery=block, publish=self.publish.get(), auto_merge=bool(self.merge.get()))
 
     def problems(self):
@@ -855,21 +900,21 @@ class ScoutBox(ttk.Frame):
         if not drafts:
             self.configure(height=1)
             return self.resized()
-        line = row(self, pady=(4, 2))
-        self.open_button = button(line, "Open the proposal", self.open, side="right", padx=0)
-        self.open_button.state(["disabled"])
-        button(line, "Copy “prepare the list”", self.copy, side="right")
-        label(line, f"Prepare with SCOUT: {lacking} of {drafts} draft(s) lack “Done when” or areas",
-              "Head.TLabel", wrap=False).pack(side="left")
+        label(self, f"Prepare with SCOUT: {lacking} of {drafts} draft(s) lack “Done when” or areas",
+              "Head.TLabel").pack(fill="x", pady=(4, 2))
         label(self, logic.SCOUT_GUIDE, "Muted.TLabel").pack(fill="x")
         self.latest = label(self, "", "Muted.TLabel")
         self.latest.pack(fill="x", pady=(0, 4))
+        line = row(self, pady=(0, 4))
+        button(line, "Copy “prepare the list”", self.copy)
+        self.open_button = button(line, "Open the proposal", self.open)
+        self.open_button.state(["disabled"])
         self.resized()
         settings = logic.settings_path(self.cfg["home"])
         if not settings.is_file():
             self.latest.configure(text="Say it once setup is finished.")
             return
-        home, latest, opener = self.cfg["home"], self.latest, self.open_button
+        latest, opener = self.latest, self.open_button
 
         def done(result):
             if not latest.winfo_exists():
@@ -877,7 +922,7 @@ class ScoutBox(ttk.Frame):
             if not result.ok:
                 latest.configure(text=f"What SCOUT has done is not known. {result.problem}", style="needs_you.TLabel")
             else:
-                found = logic.scout_view(home, result.data)
+                found = logic.scout_view(result.data)
                 self.proposal = found["proposal"]
                 latest.configure(text=found["line"])
                 opener.state(["!disabled"] if self.proposal else ["disabled"])
@@ -930,6 +975,10 @@ class ListSection(Section):
 
     def path(self):
         return Path(self.cfg.get("home") or ".") / "tasks.csv"
+
+    def recorded(self):
+        """Whether the helper can take the edits: it needs finished settings. Before that it is list migration."""
+        return bool(self.cfg.get("home")) and logic.settings_path(self.cfg["home"]).is_file()
 
     def show(self, report, keep=""):
         self.report = report
@@ -999,8 +1048,16 @@ class ListSection(Section):
     def save_row(self):
         def act():
             key = self.chosen()
-            self.show(logic.correct_row(self.path(), key, self.form.values()), keep=key)
-            self.app.say(f"{key} saved.", "ok")
+            form = self.form.values()
+            if self.recorded():
+                said = logic.save_task(self.cfg, key, form, self.app.helper)
+                if form["state"] == "done" and self.rows[key]["state"] != "done":
+                    said = self.app.finish_task(self.cfg, key) or said
+                report = logic.analyse_list(self.path())
+            else:
+                said, report = f"{key} saved.", logic.correct_row(self.path(), key, form)
+            self.show(report, keep=key)
+            self.app.say(said or "Nothing to change.", "ok")
 
         self.app.attempt(act)
 
@@ -1033,7 +1090,13 @@ class ListSection(Section):
             if count and not self.app.confirm("Confirm tasks", f"Mark {count} task(s) as ready to run? Read their "
                                                                "“Done when” and areas first."):
                 return
-            self.show(logic.confirm_ready(self.path(), self.report))
+            try:
+                report = (logic.confirm_recorded(self.cfg, self.report, self.app.helper) if self.recorded()
+                          else logic.confirm_ready(self.path(), self.report))
+            except SetupError:
+                self.show(logic.analyse_list(self.path()))  # some may have been confirmed before the refusal
+                raise
+            self.show(report)
             self.app.say("Confirmed.", "ok")
 
         self.app.attempt(act)
@@ -1337,7 +1400,7 @@ class Wizard(ttk.Frame):
                          "Orchestrator “prepare the list”.")
             left = "" if app.orchestrator_state == "ready" else (" Some Orchestrator steps on this page are still "
                                                                 "open; finish them before you start work.")
-            app.say(f"Setup is complete and the check passed.{count}{left} {NO_RUN_BUTTON}", "ok")
+            app.say(f"Setup is complete and the check passed.{count}{left} {NO_RUN_BUTTON}{notes_of(result)}", "ok")
             self.primary.configure(text="Open KazT3", command=lambda: app.show_main())
 
         app.background(lambda: app.helper("check", settings=path), done, "Checking the setup…")
@@ -1362,40 +1425,124 @@ class Tab(ttk.Frame):
             return []
 
 
-def from_record(app):
-    """The report and status answers, for knowing what is in progress. Problems are returned, not raised."""
+def notes_of(result):
+    """What `check` says the owner should know, as further lines of a message."""
+    notes = result.data.get("notes") if isinstance(result.data, dict) else None
+    return "".join(f"\n{note}" for note in notes) if isinstance(notes, list) else ""
+
+
+def ask_helper(app, *commands):
+    """One answer per command, in order. Problems are returned, not raised."""
     path = logic.settings_path(app.cfg["home"])
-    report = app.helper("report", settings=path)
-    status = app.helper("status", settings=path)
-    return report, status
+    return [app.helper(command, settings=path) for command in commands]
+
+
+def first_problem(results):
+    return next((r.problem for r in results if r.problem), "")
+
+
+class OpenNow(ttk.Frame):
+    """Providers at their limit, late workers, and what is open with whose move it is."""
+
+    def __init__(self, app, parent, changed):
+        super().__init__(parent)
+        self.app, self.changed, self.rows = app, changed, []
+        self.limits = ttk.Frame(self, height=1)
+        self.limits.pack(fill="x")
+        self.late = label(self, "", "needs_you.TLabel")
+        self.heading = label(self, "Open now", "Head.TLabel")
+        self.heading.pack(fill="x", pady=(8, 2))
+        self.note = label(self, "", "Muted.TLabel")
+        self.note.pack(fill="x")
+        self.table = Table(self, [("what", "What", 620, True)], 4, tree=("Whose move", 160), scale=app.scale)
+        self.table.view.bind("<<TreeviewSelect>>", lambda e: self.pick())
+        self.detail = label(self, "", "Muted.TLabel")
+
+    def show(self, upcoming, limits, status):
+        """Fill from the `next`, `limit` and `status` answers."""
+        for child in self.limits.winfo_children():
+            child.destroy()
+        for one in logic.limit_rows(limits.data if limits.ok else None):
+            line = row(self.limits, pady=(4, 0))
+            button(line, "Clear…", lambda name=one["provider"]: self.clear(name), side="right", padx=0)
+            label(line, f"{one['provider']} is at its limit since {one['since']}: {one['reason']}",
+                  "needs_you.TLabel").pack(side="left", fill="x", expand=True, padx=(0, 8))
+        notes = logic.late_notes(upcoming.data if upcoming.ok else None, status.data if status.ok else None)
+        line_or_nothing(self.late, "Late: " + " ".join(notes) if notes else "", self.heading)
+        self.rows = logic.open_rows(upcoming.data) if upcoming.ok else []
+        self.table.clear()
+        for index, one in enumerate(self.rows):
+            self.table.view.insert("", "end", iid=str(index), text=one["who"], values=(one["what"],))
+        self.detail.pack_forget()
+        if self.rows:
+            self.table.view.configure(height=min(len(self.rows), 5))
+            self.table.pack(fill="x", pady=(2, 2))
+            self.note.configure(text="Select a line to read more.", style="Muted.TLabel")
+            return
+        self.table.pack_forget()
+        data = upcoming.data if upcoming.ok else None
+        mode = data.get("mode") if isinstance(data, dict) else None
+        if not upcoming.ok:
+            self.note.configure(text=upcoming.problem, style="needs_you.TLabel")
+        elif mode in ("paused", "stopped"):
+            self.note.configure(text=f"You have {mode} the work, so nothing new starts.", style="needs_you.TLabel")
+        else:
+            start = data.get("start") if isinstance(data, dict) else None
+            text = f"Nothing waits for anyone. {len(start)} task(s) can start." if start else "Nothing is open."
+            self.note.configure(text=text, style="Muted.TLabel")
+
+    def pick(self):
+        key = self.table.selected()
+        if not key:
+            return
+        one = self.rows[int(key)]
+        move = ("Your move: answer in the Orchestrator session in T3." if one["yours"]
+                else f"Nothing for you to do. Next: {one['who']}.")
+        self.detail.configure(text=f"{one['what']}\n{move}\nWhat the Orchestrator is told: {one['next']}")
+        self.detail.pack(fill="x")
+
+    def clear(self, provider):
+        def act():
+            if not self.app.confirm("Clear the limit", f"Can {provider} work again? KazT3 will give it work again."):
+                return
+            said = logic.clear_limit(self.app.cfg, provider, self.app.helper)
+            self.changed()
+            self.app.say(said, "ok")
+
+        self.app.attempt(act)
 
 
 class OverviewTab(Tab):
     def build(self):
-        self.configure(padding=(28, 18))
-        line = row(self, pady=0)
+        self.page = ScrollPage(self, stretch=True)
+        self.page.pack(fill="both", expand=True)
+        inner = self.page.inner
+        line = row(inner, pady=0)
         label(line, "Overview", "Title.TLabel", wrap=False).pack(side="left")
         button(line, "Refresh", self.refresh, side="right", padx=0)
-        label(self, NO_RUN_BUTTON, "Muted.TLabel").pack(fill="x", pady=(6, 2))
-        self.mode = label(self, "", "Head.TLabel")
+        label(inner, NO_RUN_BUTTON, "Muted.TLabel").pack(fill="x", pady=(6, 2))
+        self.mode = label(inner, "", "Head.TLabel")
         self.mode.pack(fill="x", pady=(2, 0))
-        self.note = label(self, "")
-        self.note.pack(fill="x")
-        self.hint = label(self, "", "needs_you.TLabel")
-        self.hint.pack(fill="x")
-        self.batch_area = ttk.Frame(self)
+        self.publishing = label(inner, "")
+        self.publishing.pack(fill="x")
+        self.note = label(inner, "")
+        self.hint = label(inner, "", "needs_you.TLabel")
+        self.open_now = OpenNow(self.app, inner, self.refresh)
+        self.open_now.pack(fill="x")
+        self.batch_area = ttk.Frame(inner)
         self.batch_area.pack(fill="x")
-        line = row(self.batch_area, pady=(6, 2))
+        line = row(self.batch_area, pady=(8, 2))
         label(line, "Batches", "Head.TLabel", wrap=False).pack(side="left")
         self.batch_note = label(line, "", "Muted.TLabel", wrap=False)
         self.batch_note.pack(side="left", padx=(12, 0))
         self.open_pr = button(line, "Open the pull request", self.open_pull_request, side="right", padx=0)
         self.batches = Table(self.batch_area, [("tasks", "Tasks", 200, True), ("stage", "Stage", 130, False),
                                                ("waits", "Waits for", 300, True)],
-                             3, tree=("Batch", 110), scale=self.app.scale)
+                             3, tree=("Batch", 140), scale=self.app.scale)
         self.batches.view.bind("<<TreeviewSelect>>", lambda e: self.pick_batch())
-        self.table = Table(self, [("why", "Why", 520, True)], 12, tree=("Task", 360), scale=self.app.scale)
-        self.table.pack(fill="both", expand=True, pady=(8, 0))
+        label(inner, "All tasks", "Head.TLabel").pack(fill="x", pady=(8, 0))
+        self.table = Table(inner, [("why", "Why", 520, True)], 10, tree=("Task", 360), scale=self.app.scale)
+        self.table.pack(fill="both", expand=True, pady=(4, 0))
         self.urls = {}
         self.refresh()
 
@@ -1404,18 +1551,22 @@ class OverviewTab(Tab):
         self.show_batches(None, None)
 
         def done(results):
-            report, status = results
+            report, status, upcoming, limits = results
             answers = [r.data for r in (report, status) if r.ok]
-            self.draw(answers)
+            self.draw(answers, logic.blocked_reason(self.cfg, limits.data if limits.ok else None))
             state = status.data if status.ok else None
             text, attention = logic.mode_line(state)
             self.mode.configure(text=text, style="needs_you.TLabel" if attention else "Head.TLabel")
+            self.publishing.configure(text=logic.publishing_line(upcoming.data if upcoming.ok else state))
             self.show_batches(report.data if report.ok else None, state)
-            problem = report.problem or status.problem
-            self.note.configure(text=f"What is in progress is not known. {problem}" if problem else "",
-                                style="needs_you.TLabel")
+            self.open_now.show(upcoming, limits, status)
+            problem = first_problem(results)
+            if problem and not self.note.cget("text"):
+                line_or_nothing(self.note, f"Some of this is not known. {problem}", self.open_now, "needs_you.TLabel")
+            self.page.fit()
 
-        self.app.background(lambda: from_record(self.app), done, "Reading the record…")
+        self.app.background(lambda: ask_helper(self.app, "report", "status", "next", "limit"), done,
+                            "Reading the record…")
 
     def show_batches(self, report, status):
         rows = logic.batch_rows(self.cfg, report, status)
@@ -1443,17 +1594,20 @@ class OverviewTab(Tab):
         if url:
             webbrowser.open(url)
 
-    def draw(self, answers):
+    def draw(self, answers, blocked=""):
         self.table.clear()
+        line_or_nothing(self.note, "", self.open_now)
         try:
-            sections = logic.overview(self.cfg, answers)
+            sections = logic.overview(self.cfg, answers, blocked)
             drafts = sum(len(rows) for name, rows in sections if name == "Not confirmed yet")
             startable = any(rows for name, rows in sections if name == "Can start now")
-            self.hint.configure(text=f"Nothing can start yet: {drafts} task(s) are still drafts. On the Tasks tab, "
-                                     "check each one and set its State to ready, or first tell the Orchestrator "
-                                     "“prepare the list”." if drafts and not startable else "")
+            hint = (f"Nothing can start yet: {drafts} task(s) are still drafts. On the Tasks tab, check each one and "
+                    "set its State to ready, or first tell the Orchestrator “prepare the list”."
+                    if drafts and not startable and not blocked else "")
+            line_or_nothing(self.hint, hint, self.open_now)
         except TaskError as exc:
-            self.note.configure(text="The task list has a problem:\n" + "\n".join(exc.problems), style="error.TLabel")
+            line_or_nothing(self.note, "The task list has a problem:\n" + "\n".join(exc.problems), self.open_now,
+                            "error.TLabel")
             return
         for heading_text, rows in sections:
             if not rows and heading_text not in ("Can start now", "Needs you"):
@@ -1477,17 +1631,18 @@ class TasksTab(Tab):
         button(line, "Refresh", self.refresh, side="right", padx=0)
         button(line, "Import a list…", lambda: self.app.show_setup("tasks"), side="right")
         button(line, "Open the folder", lambda: open_folder(self.cfg["home"]), side="right")
+        button(line, "Add a task…", self.add, side="right")
         self.note = label(inner, "", "error.TLabel")
         self.note.pack(fill="x")
         self.scout = ScoutBox(self.app, inner, self.cfg, self.page.fit)
         self.scout.pack(fill="x")
-        self.answers = []
+        self.answers, self.blocked = [], ""
         self.table = Table(inner, [("order", "Order", 60, False), ("kind", "Kind", 60, False),
                                    ("state", "State", 80, False), ("status", "Where it stands", 340, True)],
                            6, tree=("Task", 340), scale=self.app.scale)
         self.table.pack(fill="both", expand=True, pady=6)
         self.table.view.bind("<<TreeviewSelect>>", lambda e: self.pick())
-        self.form = TaskForm(inner)
+        self.form = TaskForm(inner, fixed_order=True)
         self.form.pack(fill="x")
         line = row(bottom, pady=(0, 4))
         button(line, "Save changes", self.save, "Primary.TButton")
@@ -1500,24 +1655,27 @@ class TasksTab(Tab):
         self.until = ttk.Entry(line, width=11)
         self.until.pack(side="left", padx=(0, 6))
         ttk.Label(line, text="YYYY-MM-DD, or empty", style="Muted.TLabel").pack(side="left", padx=(0, 16))
-        button(line, "Resume", lambda: self.simple("resume"))
+        button(line, "Resume", self.resume)
+        button(line, "Skip…", self.skip)
         self.rows = {}
         self.refresh()
 
-    def refresh(self):
-        self.draw()
+    def refresh(self, keep=""):
+        keep = keep or (self.table.selected() if self.rows else "")
+        self.draw(keep)
         self.scout.refresh()
 
         def done(results):
-            self.answers = [r.data for r in results if r.ok]
+            self.answers = [r.data for r in results[:2] if r.ok]
+            self.blocked = logic.blocked_reason(self.cfg, results[2].data if results[2].ok else None)
             self.draw(self.table.selected())
 
-        self.app.background(lambda: from_record(self.app), done, "Reading the record…")
+        self.app.background(lambda: ask_helper(self.app, "report", "status", "limit"), done, "Reading the record…")
 
     def draw(self, keep=""):
         self.table.clear()
         try:
-            rows = logic.task_rows(self.cfg, self.answers)
+            rows = logic.task_rows(self.cfg, self.answers, self.blocked)
         except TaskError as exc:
             self.rows = {}
             self.note.configure(text="\n".join(exc.problems) + "\nOpen the folder, fix tasks.csv, then Refresh.")
@@ -1539,40 +1697,74 @@ class TasksTab(Tab):
         if task:
             self.page.reveal(self.form)
 
-    def change(self, action, said):
+    def chosen(self):
+        key = self.table.selected()
+        if key not in self.rows:
+            raise SetupError("Select a task in the table first.")
+        return key
+
+    def change(self, action):
+        """Run one edit of the selected task. `action` returns what to tell, or nothing when nothing changed."""
         def act():
-            key = self.table.selected()
-            if key not in self.rows:
-                raise SetupError("Select a task in the table first.")
-            changed = action(key)
-            self.draw(key)
-            if changed:
-                self.scout.refresh()
-            self.app.say(said(key) if changed else "Nothing to change.", "ok")
+            key = self.chosen()
+            try:
+                said = action(key)
+            except SetupError:
+                self.refresh(key)  # part of it may have been saved before the refusal
+                raise
+            self.refresh(key)
+            self.app.say(said or "Nothing to change.", "ok")
 
         self.app.attempt(act)
 
     def save(self):
-        self.change(lambda key: logic.edit_task(self.cfg["tasks"], key, self.form.values()),
-                    lambda key: f"{key} saved. A change to what a task asks for raises its revision.")
+        def action(key):
+            form = self.form.values()
+            finish = form["state"] == "done" and self.rows[key]["state"] != "done"
+            said = logic.save_task(self.cfg, key, form, self.app.helper)
+            return (self.app.finish_task(self.cfg, key) or said) if finish else said
+
+        self.change(action)
+
+    def add(self):
+        def act():
+            values, problem = {"kind": "fix"}, ""
+            while True:  # a refused task comes back with what was typed, so nothing has to be typed again
+                values = self.app.ask_new_task(values, problem)
+                if values is None:
+                    return
+                try:
+                    key, said = logic.add_task(self.cfg, values, self.app.helper)
+                    break
+                except SetupError as exc:
+                    problem = str(exc)
+            self.refresh(key)
+            self.app.say(said, "ok")
+
+        self.app.attempt(act)
 
     def move(self, direction):
-        self.change(lambda key: logic.move_step(self.cfg["tasks"], key, direction), lambda key: f"{key} moved.")
+        self.change(lambda key: logic.move_step(self.cfg, key, direction, self.app.helper))
 
-    def simple(self, action):
-        self.change(lambda key: logic.list_action(self.cfg["tasks"], action, key), lambda key: f"{key} resumed.")
+    def resume(self):
+        self.change(lambda key: logic.resume(self.cfg, key, self.app.helper))
 
     def done(self):
-        def action(key):
-            if not self.app.confirm("Mark done", f"Mark {key} as done? Tasks that need it may then start."):
-                return []
-            return logic.list_action(self.cfg["tasks"], "done", key)
-
-        self.change(action, lambda key: f"{key} marked done.")
+        self.change(lambda key: self.app.finish_task(self.cfg, key, ask=True))
 
     def postpone(self):
-        self.change(lambda key: logic.list_action(self.cfg["tasks"], "postpone", key, self.until.get()),
-                    lambda key: f"{key} postponed.")
+        self.change(lambda key: logic.postpone(self.cfg, key, self.until.get(), self.app.helper))
+
+    def skip(self):
+        def action(key):
+            needing = logic.dependents(self.cfg["tasks"], key)
+            also = (f" {', '.join(needing)} need(s) it and is left out too. To set aside only {key}, use Postpone."
+                    if needing else "")
+            if not self.app.confirm("Skip task", f"Leave {key} out until you resume it?{also}"):
+                return ""
+            return logic.skip(self.cfg, key, bool(needing), self.app.helper)
+
+        self.change(action)
 
 
 class SettingsTab(Tab):
@@ -1637,7 +1829,7 @@ class SettingsTab(Tab):
 
             def done(result):
                 if result.ok:
-                    self.app.say("Saved, and the check passed.", "ok")
+                    self.app.say("Saved, and the check passed." + notes_of(result), "ok")
                 else:
                     self.app.say(f"Saved, but the check found a problem.\n{result.problem}", "error")
 
@@ -1664,25 +1856,45 @@ class LogTab(Tab):
 
     def build(self):
         self.configure(padding=(28, 18))
-        label(self, "Log", "Title.TLabel", wrap=False).pack(anchor="w")
-        label(self, "What happened, newest first. Select a line to read more.",
-              "Muted.TLabel").pack(fill="x", pady=(4, 6))
+        line = row(self, pady=0)
+        label(line, "Log", "Title.TLabel", wrap=False).pack(side="left")
+        button(line, "Refresh", self.refresh, side="right", padx=0)
+        self.mode = tk.StringVar(value="events")
+        for value, text in (("time", "Time and cost"), ("events", "Events")):
+            ttk.Radiobutton(line, text=text, value=value, variable=self.mode,
+                            command=self.switch).pack(side="right", padx=(0, 16))
+        self.explain = label(self, "", "Muted.TLabel")
+        self.explain.pack(fill="x", pady=(4, 6))
         line = row(self)
         self.task = self.filter(line, "Task", [self.ALL, *self.ids()], 12)
         self.show_kinds = self.filter(line, "Show", list(logic.LOG_VIEWS), 20)
         self.period = self.filter(line, "Since", list(logic.LOG_PERIODS), 14)
-        button(line, "Refresh", self.refresh, side="right", padx=0)
         self.note = label(self, "", "Muted.TLabel")
         self.note.pack(fill="x")
-        self.detail = text_box(self, 8, mono=True)
+
+        self.events_area = ttk.Frame(self)
+        self.detail = text_box(self.events_area, 8)
         self.detail.pack(side="bottom", fill="x", pady=(8, 0))
-        self.table = Table(self, [("time", "When", 140, False), ("task", "Task", 70, False),
-                                  ("kind", "What", 110, False), ("summary", "Summary", 500, True)],
-                           10, scale=self.app.scale)
+        self.table = Table(self.events_area, [("time", "When", 140, False), ("task", "Task", 70, False),
+                                              ("kind", "What", 110, False), ("summary", "Summary", 500, True)],
+                           8, scale=self.app.scale)
         self.table.pack(fill="both", expand=True)
         self.table.view.bind("<<TreeviewSelect>>", lambda e: self.pick())
-        self.entries = []
-        self.refresh()
+
+        self.time_area = ttk.Frame(self)
+        self.totals = Table(self.time_area, [("starts", "Worker starts", 130, False), ("minutes", "Minutes", 100, False),
+                                             ("late", "Late", 80, False)], 4, tree=("Provider", 260),
+                            scale=self.app.scale)
+        # packed before the upper table, so a small window shortens that one and keeps the totals
+        self.totals.pack(side="bottom", fill="x", pady=(2, 0))
+        label(self.time_area, "Per provider", "Head.TLabel").pack(side="bottom", fill="x", pady=(10, 0))
+        self.times = Table(self.time_area, [("provider", "Provider", 120, False), ("started", "Started", 140, False),
+                                            ("minutes", "Minutes", 70, False), ("result", "Result", 120, False),
+                                            ("late", "Late", 180, True)], 8, tree=("Task and role", 220),
+                           scale=self.app.scale)
+        self.times.pack(fill="both", expand=True)
+        self.entries, self.stories = [], {}
+        self.switch()
 
     def filter(self, line, title, values, width):
         ttk.Label(line, text=title, style="Muted.TLabel").pack(side="left", padx=(0, 6))
@@ -1692,17 +1904,34 @@ class LogTab(Tab):
         box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
         return box
 
+    def switch(self):
+        events = self.mode.get() == "events"
+        shown, hidden = (self.events_area, self.time_area) if events else (self.time_area, self.events_area)
+        hidden.pack_forget()
+        shown.pack(fill="both", expand=True)
+        self.show_kinds.configure(state="readonly" if events else "disabled")
+        self.explain.configure(text="What happened, newest first. Select a line to read all of it." if events else
+                               "Every worker start: who did it, how long it took, and whether it was over its time "
+                               "limit. More starts and minutes mean more cost.")
+        self.refresh()
+
+    def chosen_task(self):
+        return "" if self.task.get() == self.ALL else self.task.get()
+
     def refresh(self):
-        task = "" if self.task.get() == self.ALL else self.task.get()
-        view = self.show_kinds.get()
-        args = logic.history_args(task, view, self.period.get())
         path = logic.settings_path(self.cfg["home"])
+        self.stories = {}
+        if self.mode.get() == "time":
+            self.draw_time(None)
+            args = logic.since_args(self.period.get())
+            self.app.background(lambda: self.app.helper("report", *args, settings=path), self.draw_time,
+                                "Reading the record…")
+            return
+        view = self.show_kinds.get()
+        args = logic.history_args(self.chosen_task(), view, self.period.get())
         self.draw(None, view)
-
-        def done(result):
-            self.draw(result, view)
-
-        self.app.background(lambda: self.app.helper("history", *args, settings=path), done, "Reading the record…")
+        self.app.background(lambda: self.app.helper("history", *args, settings=path),
+                            lambda result: self.draw(result, view), "Reading the record…")
 
     def draw(self, result, view):
         data = result.data if result is not None and result.ok else None
@@ -1722,62 +1951,111 @@ class LogTab(Tab):
 
     def pick(self):
         key = self.table.selected()
-        if key:
-            put(self.detail, self.entries[int(key)]["detail"], readonly=True)
+        if not key:
+            return
+        entry = self.entries[int(key)]
+        put(self.detail, logic.log_detail(entry), readonly=True)
+        task = entry["task"]
+        # Only the story of one task has the findings in full, so fetch it when a row has findings.
+        if self.chosen_task() or not task or not entry["event"].get("findings"):
+            return
+
+        def done(result):
+            if result.ok:
+                self.stories[task] = result.data
+            if self.table.selected() == key:
+                put(self.detail, logic.log_detail(entry, self.stories.get(task)), readonly=True)
+
+        if task in self.stories:
+            return done(logic.Result(True, self.stories[task]))
+        path = logic.settings_path(self.cfg["home"])
+        self.app.background(lambda: self.app.helper("history", f"--task={task}", settings=path), done,
+                            "Reading the record…")
+
+    def draw_time(self, result):
+        self.times.clear()
+        self.totals.clear()
+        if result is None:
+            return
+        if not result.ok:
+            self.note.configure(text=result.problem, style="needs_you.TLabel")
+            return
+        found = logic.time_cost(result.data, self.chosen_task())
+        for one in found["tasks"]:
+            count = len(one["rows"])
+            group = self.times.view.insert(
+                "", "end", text=f"{one['task']}  {count} start{'' if count == 1 else 's'}", open=True,
+                tags=("group",), values=("", "", one["minutes"], "", f"{one['late']} late" if one["late"] else ""))
+            for start in one["rows"]:
+                self.times.view.insert(group, "end", text=start["role"], values=(
+                    start["provider"], start["started"], start["minutes"], start["result"], start["late"]))
+        self.totals.view.configure(height=min(max(len(found["providers"]), 2), 4))
+        for total in found["providers"]:
+            self.totals.view.insert("", "end", text=total["provider"],
+                                    values=(total["starts"], total["minutes"], total["late"]))
+        self.note.configure(text="" if found["tasks"] else "No worker has been started in this period.",
+                            style="Muted.TLabel")
 
 
 class ReliabilityTab(Tab):
     def build(self):
-        self.configure(padding=(28, 18))
-        line = row(self, pady=0)
+        self.page = ScrollPage(self, stretch=True)
+        self.page.pack(fill="both", expand=True)
+        inner = self.page.inner
+        line = row(inner, pady=0)
         label(line, "Reliability", "Title.TLabel", wrap=False).pack(side="left")
         button(line, "Refresh", self.refresh, side="right", padx=0)
-        label(self, "What is costing time: work that is late or on hold, and CI checks that fail without a reason.",
-              "Muted.TLabel").pack(fill="x", pady=(4, 0))
-        subheading(self, "Late or on hold")
-        self.late_note = label(self, "", "Muted.TLabel")
+        label(inner, "What is costing time: providers at their limit, work that is late or on hold, and CI checks "
+                     "that fail without a reason.", "Muted.TLabel").pack(fill="x", pady=(4, 0))
+        self.open_now = OpenNow(self.app, inner, self.refresh)
+        self.open_now.pack(fill="x", pady=(8, 0))
+        subheading(inner, "Late or on hold")
+        self.late_note = label(inner, "", "Muted.TLabel")
         self.late_note.pack(fill="x", pady=(0, 4))
-        self.late = Table(self, [("what", "What", 140, False), ("detail", "Detail", 500, True)],
-                          5, tree=("Task", 300), scale=self.app.scale)
-        self.late.pack(fill="both", expand=True)
+        self.late = Table(inner, [("what", "What", 140, False), ("detail", "Detail", 500, True)],
+                          4, tree=("Task", 300), scale=self.app.scale)
         self.late.view.bind("<<TreeviewSelect>>", lambda e: self.pick())
-        self.late_detail = label(self, "")
+        self.late_detail = label(inner, "")
         self.late_detail.pack(fill="x")
-        subheading(self, "Flaky checks", "Checks that failed and then passed with no change. The worst come first.")
-        self.flaky_note = label(self, "", "Muted.TLabel")
+        subheading(inner, "Flaky checks", "Checks that failed and then passed with no change. The worst come first.")
+        self.flaky_note = label(inner, "", "Muted.TLabel")
         self.flaky_note.pack(fill="x", pady=(0, 4))
-        self.flaky = Table(self, [("flaky", "Failed, then passed", 150, False), ("failed", "Really failed", 110, False),
-                                  ("pending", "Not known yet", 110, False), ("last", "Last seen", 150, False)],
-                           6, tree=("Check", 340), scale=self.app.scale)
-        self.flaky.pack(fill="both", expand=True)
+        self.flaky = Table(inner, [("flaky", "Failed, then passed", 150, False),
+                                   ("failed", "Really failed", 110, False), ("pending", "Not known yet", 110, False),
+                                   ("last", "Last seen", 150, False)],
+                           4, tree=("Check", 340), scale=self.app.scale)
         self.rows = []
         self.refresh()
 
     def refresh(self):
-        path = logic.settings_path(self.cfg["home"])
-        self.late.clear()
-        self.flaky.clear()
+        for table in (self.late, self.flaky):
+            table.clear()
+            table.pack_forget()
         self.late_detail.configure(text="")
 
         def done(results):
-            status, flaky = results
+            status, flaky, upcoming, limits = results
+            self.open_now.show(upcoming, limits, status)
             self.draw_late(status)
             self.draw_flaky(flaky)
+            self.page.fit()
 
-        self.app.background(lambda: (self.app.helper("status", settings=path), self.app.helper("flaky", settings=path)),
-                            done, "Reading the record…")
+        self.app.background(lambda: ask_helper(self.app, "status", "flaky", "next", "limit"), done,
+                            "Reading the record…")
 
     def draw_late(self, result):
         if not result.ok:
             self.late_note.configure(text=result.problem, style="needs_you.TLabel")
             return
         self.rows = logic.attention_rows(result.data)
+        if self.rows:
+            self.late.pack(fill="x", before=self.late_detail)
         for index, (name, what, detail) in enumerate(self.rows):
             self.late.view.insert("", "end", iid=str(index), text=name, values=(what, detail))
         text = "" if self.rows else "Nothing is late or on hold."
         waiting = logic.waiting_count(result.data)
         if waiting:
-            text = f"{text} {waiting} task(s) wait for your decision; see Overview.".strip()
+            text = f"{text} {waiting} task(s) wait for your decision; see “Open now”.".strip()
         self.late_note.configure(text=text, style="Muted.TLabel")
 
     def draw_flaky(self, result):
@@ -1785,6 +2063,8 @@ class ReliabilityTab(Tab):
             self.flaky_note.configure(text=result.problem, style="needs_you.TLabel")
             return
         rows = logic.flaky_rows(result.data)
+        if rows:
+            self.flaky.pack(fill="both", expand=True)
         for index, (check, *values) in enumerate(rows):
             self.flaky.view.insert("", "end", iid=str(index), text=check, values=values)
         self.flaky_note.configure(text="" if rows else "No check has failed in CI so far.", style="Muted.TLabel")
@@ -1855,9 +2135,9 @@ class CleanupTab(Tab):
         path = logic.settings_path(self.cfg["home"])
 
         def done(result):
+            self.preview()
             self.app.say(logic.answer_text(result).splitlines()[0] if result.ok else result.problem,
                          "ok" if result.ok else "error")
-            self.preview()
 
         self.app.background(lambda: self.app.helper("clean", settings=path), done, "Cleaning up…")
 
@@ -2146,6 +2426,53 @@ class App:
 
     def confirm(self, title, text):
         return messagebox.askyesno(title, text, parent=self.root)
+
+    def finish_task(self, cfg, key, ask=False):
+        """Mark a task done, asking before unfinished work is dropped. Returns what to say, or "" if declined."""
+        stage = logic.open_run_stage(cfg, key, self.helper)
+        if stage:
+            if not self.confirm("Mark done", logic.DONE_QUESTIONS[stage]):
+                return ""
+        elif ask and not self.confirm("Mark done", f"Mark {key} as done? Tasks that need it may then start."):
+            return ""
+        said = logic.mark_done(cfg, key, self.helper, drop_run=bool(stage))
+        if said is None:  # work was started after the first look
+            if not self.confirm("Mark done", logic.DONE_QUESTIONS["working"]):
+                return ""
+            said = logic.mark_done(cfg, key, self.helper, drop_run=True)
+        return said
+
+    def ask_new_task(self, values, problem=""):
+        """A small form for one new task. Returns what was typed, or None when cancelled."""
+        window = tk.Toplevel(self.root, background=PAGE)
+        window.title("Add a task")
+        window.transient(self.root)
+        window.geometry(f"{int(720 * self.scale)}x{int(380 * self.scale)}")
+        frame = ttk.Frame(window, padding=18)
+        frame.pack(fill="both", expand=True)
+        label(frame, "With “Done when” and areas the task is ready to run. Without them it stays a draft. You can "
+                     "also just tell the Orchestrator what you want added.", "Muted.TLabel").pack(fill="x",
+                                                                                                 pady=(0, 8))
+        answer = [None]
+        line = ttk.Frame(frame)
+        line.pack(side="bottom", fill="x", pady=(10, 0))
+        label(frame, problem, "error.TLabel").pack(side="bottom", fill="x")
+        form = TaskForm(frame, new=True)
+        form.pack(fill="x")
+        form.load(values)
+
+        def add():
+            answer[0] = form.values()
+            window.destroy()
+
+        button(line, "Add task", add, "Primary.TButton", side="right", padx=0)
+        button(line, "Cancel", window.destroy, side="right")
+        window.bind("<Return>", lambda e: None if e.widget is form.criteria else add())
+        window.bind("<Escape>", lambda e: window.destroy())
+        window.grab_set()
+        form.title.focus_set()
+        self.root.wait_window(window)
+        return answer[0]
 
     def clipboard(self, text):
         self.root.clipboard_clear()

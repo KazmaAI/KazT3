@@ -28,6 +28,8 @@
   "max_changed_lines": 800,
   "limits": {"repairs": 3, "starts": 10},
 
+  "audit": "risk",
+
   "parallel": 2,
   "features_wait_for_fixes": false,
 
@@ -40,7 +42,7 @@
     "pre_publish": {"argv": ["{python}", "-m", "pytest", "-q"], "timeout": 1800},
     "merge_method": "merge",
     "routine": {"max_changed_lines": 200, "kinds": ["fix", "finish"]},
-    "ci": {"rerun_failed": 1, "required_checks": []},
+    "ci": {"rerun_failed": 1, "required_checks": [], "none_after_minutes": 10},
     "gh": ["gh"]
   },
 

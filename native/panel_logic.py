@@ -40,7 +40,16 @@ ROLE_HELP = {
     "check": "Reviews BUILD's change. Must be a different provider from BUILD.",
     "scout": "Optional. Reads your project and proposes “Done when” and areas for draft tasks. With no "
              "provider here, CHECK's provider and model are used.",
-    "audit": "Optional. An extra reviewer, saved with your settings. This version does not start it on its own.",
+    "audit": "Optional. A second review after CHECK for some tasks (see below). With no provider here, another "
+             "worker with CHECK's provider and model does it.",
+}
+# when AUDIT looks: what is saved -> (the choice, what it means)
+AUDIT_CHOICES = {
+    "risk": ("For risky work (default)", "Only when a task is marked risky, or its change touches sensitive files "
+             "(sign-in, security, dependencies, build, database) or is bigger than a routine change."),
+    "always": ("For every task", "Every task gets the second review after CHECK, which costs one more worker start "
+               "per task."),
+    "never": ("Never by itself", "No audit unless you ask the Orchestrator for one for a particular task."),
 }
 TIMEOUTS = {"build": "45 minutes", "check": "20 minutes", "scout": "45 minutes", "audit": "20 minutes"}
 TIME_SUGGESTIONS = ["20 minutes", "45 minutes", "1 hour", "1 hour 30 minutes", "2 hours"]
@@ -70,6 +79,8 @@ MERGE_METHODS = {"merge": "Merge commit (keeps every commit)", "squash": "Squash
 ROUTINE_KINDS = {"fix": "Fixes", "finish": "Finishing unfinished work"}
 PROOF_KINDS = {"fix": "Fixes", "finish": "Finishing tasks", "new": "New features"}
 STATE_WORDS = {"ready": "Ready", "needs_you": "Needs you", "not_set_up": "Not set up"}
+# The owner's words the helper keeps with an edit made here. It is the owner acting.
+OWNER_SAID = "Changed in the KazT3 window"
 
 
 class SetupError(Exception):
@@ -337,8 +348,9 @@ def time_seconds(text):
     return sum(int(number) * {"h": 3600, "m": 60, "s": 1}[unit] for number, unit in found)
 
 
-def role_problems(roles, choices):
-    problems = []
+def role_problems(roles, choices, audit="risk"):
+    """What stops these roles from being used. `audit` is the setting for when AUDIT looks."""
+    problems = [] if audit in AUDIT_CHOICES else ["Choose when AUDIT looks."]
     for name in ("orchestrator", "build", "check"):
         role = roles.get(name) or {}
         if not role.get("instanceId") or not role.get("model"):
@@ -351,18 +363,28 @@ def role_problems(roles, choices):
         role = roles.get(name) or {}
         if role.get("instanceId") and role.get("timeout") and not time_seconds(role["timeout"]):
             problems.append(f"Write the time limit of {name.upper()} like “45 minutes” or “1 hour”.")
-    build, check = (roles.get("build") or {}), (roles.get("check") or {})
-    first, second = build.get("instanceId"), check.get("instanceId")
-    if first and second:
-        drivers = [driver_of(one["instanceId"], choices) or one.get("driver", "") for one in (build, check)]
-        if first == second or (drivers[0] and drivers[0] == drivers[1]):
-            problems.append("BUILD and CHECK must be on different providers, so the reviewer does not share "
-                            "the builder's blind spots. Change one of them.")
+    build, check, auditor = (roles.get(name) or {} for name in ("build", "check", "audit"))
+    if _same_provider(build, check, choices):
+        problems.append("BUILD and CHECK must be on different providers, so the reviewer does not share "
+                        "the builder's blind spots. Change one of them.")
+    if audit != "never" and _same_provider(build, auditor, choices):
+        problems.append("AUDIT must be on a different provider from BUILD, so the second look is not the builder's "
+                        "own. Change AUDIT's provider, clear it (CHECK's is then used), or set AUDIT to "
+                        "“Never by itself”.")
     for name in TIMEOUTS:
         if (roles.get(name) or {}).get("instanceId") == CLEAN_INSTANCE:
             problems.append(f"{name.upper()} cannot use {CLEAN_NAME}: that profile is not allowed to edit. "
                             "Choose another provider.")
     return problems
+
+
+def _same_provider(one, other, choices):
+    """As the helper judges it: the same instance, or two instances that share a driver."""
+    first, second = one.get("instanceId"), other.get("instanceId")
+    if not (first and second):
+        return False
+    drivers = [(driver_of(role["instanceId"], choices) or role.get("driver", "")).casefold() for role in (one, other)]
+    return first == second or bool(drivers[0]) and drivers[0] == drivers[1]
 
 
 # ---------------------------------------------------------------- the project folder
@@ -464,13 +486,13 @@ def create_home(home, project, env):
 def default_delivery():
     return {"remote": "origin", "branch_prefix": "kazt3/", "batch_size": 5, "pre_publish": None,
             "merge_method": "merge", "routine": {"max_changed_lines": 200, "kinds": ["fix", "finish"]},
-            "ci": {"rerun_failed": 1, "required_checks": []}, "gh": ["gh"]}
+            "ci": {"rerun_failed": 1, "required_checks": [], "none_after_minutes": 10}, "gh": ["gh"]}
 
 
 def default_settings():
     return {
         "home": "", "project": "", "target": "main", "tasks": "", "work_dir": "",
-        "roles": {},
+        "roles": {}, "audit": "risk",
         "checks": [], "regression": None, "test_paths": [], "require_regression_for": ["fix"],
         "protected": [".github/", "**/*.lock"], "never_publish": [], "max_changed_lines": 800,
         "limits": {"repairs": 3, "starts": 10}, "parallel": 2, "features_wait_for_fixes": False,
@@ -548,6 +570,7 @@ def delivery_problems(cfg):
         problems.append("Choose how a pull request is merged.")
     problems += _whole(routine.get("max_changed_lines"), 0, 100_000, "The line limit of a routine change")
     problems += _whole(ci.get("rerun_failed"), 0, 10, "The number of CI re-runs")
+    problems += _whole(ci.get("none_after_minutes"), 0, 1440, "The minutes to wait for a check to appear")
     if before is not None and not (isinstance(before, dict) and before.get("argv")):
         problems.append("The check before publishing needs a command. Clear the field to have no check.")
     if not block["gh"]:
@@ -578,8 +601,8 @@ def settings_problems(cfg, choices):
         problems.append(f"The branch “{cfg.get('target')}” does not exist. Choose one of the project's branches.")
     if not cfg.get("home"):
         problems.append("Choose the KazT3 folder.")
-    return (problems + test_problems(cfg) + role_problems(cfg.get("roles") or {}, choices) + rule_problems(cfg)
-            + delivery_problems(cfg))
+    return (problems + test_problems(cfg) + role_problems(cfg.get("roles") or {}, choices, cfg.get("audit", "risk"))
+            + rule_problems(cfg) + delivery_problems(cfg))
 
 
 def save_settings(cfg, choices):
@@ -795,13 +818,17 @@ def _walk(data, parent="", task=""):
             yield from _walk(value, parent, task)
 
 
+# the stage of a run -> what to say while it is at it
+DOING = {"build": "BUILD is working on it.", "check": "CHECK is reviewing it.", "audit": "AUDIT is looking at it."}
+
+
 def activity_from_record(answers, tasks):
     """{task id: {"stage", ...}} from the `report` and `status` answers, in the words `tasks` understands.
 
     Give the report first and the status last: a later answer about the same task wins.
     """
     by_list = {"achieved": "verified", "dropped": "parked", "waiting_for_owner": "parked", "working": "running"}
-    by_stage = {"build": "running", "check": "running", "running": "running", "parked": "parked",
+    by_stage = {**dict.fromkeys(DOING, "running"), "running": "running", "parked": "parked",
                 "verified": "verified", "published": "published", "merged": "merged"}
     found = {}
     for answer in answers:
@@ -816,6 +843,8 @@ def activity_from_record(answers, tasks):
             reason = one.get("why") or one.get("outcome")
             if stage == "parked" and reason:
                 entry["reason"] = str(reason)
+            if stage == "running" and str(one.get("stage", "")) in DOING:
+                entry["reason"] = DOING[one["stage"]]
             if parent == "dropped":  # given up by the owner: it holds nothing and must not restart by itself
                 entry.update(work=False, reason="you dropped its last run. Postpone it, or ask for it again.")
             found[key] = entry
@@ -828,10 +857,18 @@ OVERVIEW_SECTIONS = (("Can start now", ("start",)), ("Needs you", ("owner",)),
                      ("Not confirmed yet", ("draft",)), ("Done", ("done",)))
 
 
-def overview(cfg, answers=()):
+def blocked_reason(cfg, limits):
+    """Why no new task can start, from a `limit` answer: every task starts with BUILD."""
+    build = ((cfg.get("roles") or {}).get("build") or {}).get("instanceId")
+    if any(one["provider"] == build for one in limit_rows(limits)):
+        return f"Ready, but BUILD works on {build}, which is at its limit."
+    return ""
+
+
+def overview(cfg, answers=(), blocked=""):
     """[(heading, [(id, title, reason)])] from the task list and, if known, what is in progress."""
     tasks = tasklist.load(cfg["tasks"])
-    picked = tasklist.eligible(tasks, activity_from_record(answers, tasks), cfg)
+    picked = tasklist.eligible(tasks, activity_from_record(answers, tasks), cfg, blocked=blocked)
     sections = []
     for heading, codes in OVERVIEW_SECTIONS:
         rows = [(key, tasks[key]["title"], one["reason"]) for key, one in picked.status.items()
@@ -840,9 +877,9 @@ def overview(cfg, answers=()):
     return sections
 
 
-def task_rows(cfg, answers=()):
+def task_rows(cfg, answers=(), blocked=""):
     tasks = tasklist.load(cfg["tasks"])
-    picked = tasklist.eligible(tasks, activity_from_record(answers, tasks), cfg)
+    picked = tasklist.eligible(tasks, activity_from_record(answers, tasks), cfg, blocked=blocked)
     return [{**tasks[key], "status": one["reason"]} for key, one in picked.status.items()]
 
 
@@ -858,7 +895,7 @@ LOG_LIMIT = 200
 LOG_VIEWS = {
     "Failures and holds": ("gate", "verdict", "ci", "hold", "failed", "parked", "repair", "left_out", "ejected",
                            "closed"),
-    "Decisions": ("decision", "paused", "continued", "mode", "note"),
+    "Decisions": ("decision", "paused", "continued", "mode", "note", "limit"),
     "Everything": (),
 }
 LOG_PERIODS = {"All time": None, "Today": 0, "Last 7 days": 6, "Last 30 days": 29}
@@ -867,6 +904,7 @@ KIND_WORDS = {
     "verdict": "Review", "repair": "Sent back", "decision": "Your decision", "parked": "Needs you", "hold": "On hold",
     "verified": "Verified", "superseded": "Replaced", "failed": "Failed", "paused": "Paused",
     "continued": "Continued", "mode": "Run mode", "note": "Note", "clean": "Cleanup", "scout": "SCOUT",
+    "limit": "Provider limit",
     "batch": "Batch", "left_out": "Left out", "published": "Published", "ci": "CI", "ejected": "Taken out",
     "merged": "Merged", "closed": "Closed",
 }
@@ -879,10 +917,14 @@ def history_args(task="", view="Failures and holds", period="All time", today=No
         args += ["--task", task]
     if LOG_VIEWS[view]:
         args += ["--kinds", ",".join(LOG_VIEWS[view])]
-    if LOG_PERIODS[period] is not None:
-        day = (today or dt.date.today()) - dt.timedelta(days=LOG_PERIODS[period])
-        args += ["--since", day.isoformat()]
-    return args
+    return args + since_args(period, today)
+
+
+def since_args(period, today=None):
+    if LOG_PERIODS[period] is None:
+        return []
+    day = (today or dt.date.today()) - dt.timedelta(days=LOG_PERIODS[period])
+    return ["--since", day.isoformat()]
 
 
 def _passed(kind, summary):
@@ -904,8 +946,61 @@ def log_rows(data, view="Failures and holds"):
             continue
         key = str(event.get("task") or task or "")
         rows.append({"time": str(event.get("time", "")), "task": key, "kind": KIND_WORDS.get(kind, kind),
-                     "summary": summary, "detail": render({**event, **({"task": key} if key else {})})})
+                     "summary": summary, "event": event})
     return rows
+
+
+ACTOR_WORDS = {"owner": "you", "orchestrator": "the Orchestrator", "helper": "KazT3", "build": "BUILD",
+               "check": "CHECK", "audit": "AUDIT", "scout": "SCOUT"}
+
+
+def log_detail(row, story=None):
+    """Everything about one event. `story`, a `history --task` answer, has the findings in full."""
+    event = row["event"]
+
+    def mark(one):
+        return [one.get(key) for key in ("time", "run", "actor", "kind", "summary")]
+
+    event = next((one for one in _rows(story, "events") if mark(one) == mark(event)), event)
+    actor = str(event.get("actor", ""))
+    out = [f"{row['kind']}, {row['time']}" + (f", recorded by {ACTOR_WORDS.get(actor, actor)}" if actor else "")]
+    if row["task"]:
+        out.append(f"Task {row['task']}" + (f", revision {event['rev']}" if event.get("rev") else "")
+                   + (f", run {event['run']}" if event.get("run") else ""))
+    out += ["", row["summary"]]
+    findings = event.get("findings")
+    if isinstance(findings, list) and findings:
+        out += ["", "Findings:"] + [str(one) for one in findings]
+    return "\n".join(out)
+
+
+# -------- time and cost
+
+def time_cost(report, task=""):
+    """Where the time went, from a `report` answer: each task's worker starts, and totals per provider."""
+    times = report.get("worker_times") if isinstance(report, dict) else None
+    times = times if isinstance(times, dict) else {}
+    tasks, providers = [], {}
+    for key in sorted(times):
+        if task and key != task:
+            continue
+        rows = [{"role": str(one.get("role", "")).upper(), "provider": str(one.get("provider", "not known")),
+                 "started": str(one.get("started", "")), "minutes": int(one.get("minutes") or 0),
+                 "result": str(one.get("result", "")), "late": str(one.get("late", ""))}
+                for one in _rows(times, key)]
+        for one in rows:
+            total = providers.setdefault(one["provider"], {"starts": 0, "minutes": 0, "late": 0})
+            total["starts"] += 1
+            total["minutes"] += one["minutes"]
+            total["late"] += bool(one["late"])
+        tasks.append({"task": key, "rows": rows, "minutes": sum(one["minutes"] for one in rows),
+                      "late": sum(bool(one["late"]) for one in rows)})
+    if not task:  # the helper's own count of starts is the one that counts against the limits
+        starts = report.get("worker_starts") if isinstance(report, dict) else None
+        counted = starts.get("by_provider") if isinstance(starts, dict) else None
+        for name, count in (counted or {}).items():
+            providers.setdefault(name, {"starts": 0, "minutes": 0, "late": 0})["starts"] = count
+    return {"tasks": tasks, "providers": [{"provider": name, **total} for name, total in sorted(providers.items())]}
 
 
 # -------- what waits, and the run mode
@@ -955,6 +1050,50 @@ def flaky_rows(data):
              str(one.get("last", ""))) for one in _rows(data, "checks")]
 
 
+WHO_WORDS = {"owner": "You", "orchestrator": "Orchestrator", "build": "BUILD (working)",
+             "check": "CHECK (reviewing)", "audit": "AUDIT (looking)", "scout": "SCOUT (reading)"}
+PUBLISH_NOW = {"batch": "asks you once for each batch", "task": "asks you for every task",
+               "auto": "publishes without asking"}
+
+
+def open_rows(answer):
+    """What is open and whose move it is, from a `next` answer. Yours come first."""
+    rows = [{"who": WHO_WORDS.get(one.get("who_next"), str(one.get("who_next", ""))), "what": str(one.get("what", "")),
+             "next": str(one.get("next", "")), "yours": one.get("who_next") == "owner"} for one in _rows(answer, "open")]
+    return sorted(rows, key=lambda row: not row["yours"])
+
+
+def limit_rows(answer):
+    """Providers at their limit, from a `limit` answer."""
+    return [{"provider": str(one.get("provider", "")), "since": str(one.get("since", "")),
+             "reason": str(one.get("reason", ""))} for one in _rows(answer, "provider_limits") if one.get("provider")]
+
+
+def publishing_line(answer):
+    """One sentence about what waits to be published and on what terms, from a `next` or `status` answer."""
+    if not isinstance(answer, dict) or "verified_waiting" not in answer:
+        return ""
+    line = f"Verified and waiting to be published: {answer['verified_waiting']}."
+    if answer.get("publishing_problem"):
+        return f"{line} The delivery settings have a problem: {answer['publishing_problem']}"
+    how = PUBLISH_NOW.get(answer.get("publish"), str(answer.get("publish", "not known")))
+    return (f"{line} A batch holds up to {answer.get('batch_size', '?')}. KazT3 {how}. Auto-merge is "
+            f"{'on' if answer.get('auto_merge') else 'off'}.")
+
+
+def late_notes(*answers):
+    """The notes about workers that are over their time, or were when they reported."""
+    notes = []
+    for answer in answers:
+        if not isinstance(answer, dict):
+            continue
+        if isinstance(answer.get("late"), str) and answer["late"]:
+            notes.append(answer["late"])
+        for key in ("working", "waiting_for_owner", "held"):
+            notes += [f"{one.get('task', '')}: {one['late']}" for one in _rows(answer, key) if one.get("late")]
+    return list(dict.fromkeys(notes))
+
+
 def attention_rows(status):
     """(task, what is wrong, detail) for workers over their time and work on hold."""
     rows = []
@@ -966,6 +1105,11 @@ def attention_rows(status):
     for one in _rows(status, "held"):
         name = f"{one.get('task', '')}  {one.get('title', '')}".strip()
         rows.append((name, "On hold", str(one.get("outcome", ""))))
+    for key in ("working", "waiting_for_owner"):
+        for one in _rows(status, key):
+            if one.get("late"):
+                name = f"{one.get('task', '')}  {one.get('title', '')}".strip()
+                rows.append((name, "Took too long", str(one["late"])))
     return rows
 
 
@@ -990,8 +1134,8 @@ def draft_gaps(path):
     return len(drafts), sum(1 for t in drafts if not (t["criteria"] and t["areas"]))
 
 
-def scout_view(home, data):
-    """{"line", "proposal"} from a `scout-status` answer: the latest run and its proposal file, if written."""
+def scout_view(data):
+    """{"line", "proposal"} from a `scout-status` answer: the latest run, and the proposal file it names."""
     runs = _rows(data, "runs")
     if not runs:
         return {"line": "SCOUT has not been asked yet.", "proposal": None}
@@ -1008,13 +1152,10 @@ def scout_view(home, data):
     if isinstance(left, int) and left:
         line += f" {left} draft(s) not looked at yet."
     proposal = None
-    for run in reversed(runs):
-        if "proposed" not in run:
-            continue
-        named = run.get("proposal")  # the place the helper uses, unless its answer names another
-        candidate = Path(named) if named else Path(home) / "scout" / str(run.get("run", "")) / "proposal.md"
-        if candidate.is_file():
-            proposal = candidate
+    for run in reversed(runs):  # the latest proposal that is still on disk
+        named = run.get("proposal")
+        if named and Path(named).is_file():
+            proposal = Path(named)
             break
     if proposal:
         line += f"\nProposal: {proposal}"
@@ -1151,7 +1292,7 @@ def confirm_ready(path, report):
 
 
 def edit_task(path, task_id, form):
-    """Change a task in the list in use. A change to what it asks for raises its revision."""
+    """Change the list file itself: for what the helper has no command for (see `save_task`)."""
     book = tasklist.TaskFile(path)
     task = book.tasks[task_id]
     changes = changed_fields(task, form)
@@ -1166,31 +1307,198 @@ def edit_task(path, task_id, form):
     return book.rewrite({task_id: changes})
 
 
-def move_step(path, task_id, direction):
+# -------- list edits through the helper, which records each one as the owner's decision
+
+EDIT_FIELDS = ("title", "kind", "criteria", "areas", "depends")
+DONE_QUESTIONS = {
+    "working": "This task is being worked on. Marking it done will stop that work and drop it. Continue?",
+    "parked": "This task has unfinished work that waits for you. Marking it done will drop that work. Continue?",
+}
+
+
+def refusal(result):
+    """Why the helper did not change the list. Its advice is for the Orchestrator, so only the reason is kept."""
+    data = result.data if isinstance(result.data, dict) else {}
+    said = str(data.get("outcome") or result.problem)
+    if "being worked on" in said:
+        said += " Tell the Orchestrator what should change, or wait until it has finished."
+    return said
+
+
+def _tell(cfg, helper, command, *args):
+    result = helper(command, *args, settings=settings_path(cfg["home"]))
+    if not result.ok or not isinstance(result.data, dict):
+        raise SetupError(refusal(result))
+    return result.data
+
+
+def _field_args(fields):
+    """Options for `add` and `edit`. Written as --name=value, so a text may begin with a dash."""
+    args = []
+    for name, value in fields.items():
+        if name == "areas":
+            args += [f"--areas={one}" for one in value.split()]
+        elif name == "depends":
+            args += [f"--depends={one}" for one in value.split()] or ["--depends"]
+        else:
+            args.append(f"--{name}={value}")
+    return args
+
+
+def _cancels(data):
+    """What to ask for when a change left a worker behind. Only the status of that one task names it to the
+    Orchestrator, so the task is named."""
+    out = [str(one.get("task", "")) for one in _rows(data, "cancel") if one.get("worker_ref")]
+    if not out:
+        return ""
+    asked = " and ".join(f"“Status {key}”" for key in out)
+    return f" A worker was on it: ask the Orchestrator for {asked} so that it stops that worker."
+
+
+def add_task(cfg, form, helper):
+    """Append a new task. Returns (its id, what to tell the owner)."""
+    fields = {name: str(form.get(name, "")).strip() for name in EDIT_FIELDS}
+    if not fields["title"]:
+        raise SetupError("Give the task a title: one sentence that says what it is.")
+    fields = {name: value for name, value in fields.items() if value}
+    fields.setdefault("kind", "fix")
+    data = _tell(cfg, helper, "add", *_field_args(fields), f"--owner-said={OWNER_SAID}")
+    key = data.get("task", "")
+    if data.get("state") == "ready":
+        return key, f"Added {key}. It is ready to run."
+    return key, (f"Added {key} as a draft. It needs “Done when” and areas before it can run: fill them in here, or "
+                 "tell the Orchestrator “prepare the list”.")
+
+
+def save_task(cfg, task_id, form, helper):
+    """Save the edited form of one task. Returns what to tell the owner, or "" when nothing changed.
+
+    Marking a task done is not done here: it has its own question, see `mark_done`.
+    """
+    path = cfg["tasks"]
+    task = tasklist.load(path)[task_id]
+    changes = changed_fields(task, form)
+    wanted = changes.pop("state", None)
+    if not changes and wanted in (None, "done"):
+        return ""
+    _require_complete({**task, **changes, "state": wanted or task["state"]})  # before anything is written
+    fields = {name: changes.pop(name) for name in EDIT_FIELDS if name in changes}
+    if fields.get("areas") == "":  # the helper cannot clear the areas
+        changes["areas"] = fields.pop("areas")
+    worker = ""
+    if fields:
+        worker = _cancels(_tell(cfg, helper, "edit", task_id, *_field_args(fields), f"--owner-said={OWNER_SAID}"))
+    if wanted == "postponed" and task["state"] != "postponed":
+        worker = _cancels(_tell(cfg, helper, "postpone", task_id)) or worker
+    elif wanted in ("draft", "decision"):  # no command for this
+        changes["state"] = wanted
+    if changes:
+        edit_task(path, task_id, changes)  # the order, cleared areas, and those states
+    now = tasklist.load(path)[task_id]["state"]
+    if wanted == "ready" and now != "ready":
+        if now == "draft":
+            _tell(cfg, helper, "edit", task_id, f"--owner-said={OWNER_SAID}")
+        elif now == "postponed":
+            _tell(cfg, helper, "resume", task_id)
+        else:  # no command: it waited for a decision, or was done and is reopened
+            edit_task(path, task_id, {"state": "ready"})
+    said = f"{task_id} saved."
+    if task["state"] == "draft" and wanted is None and tasklist.load(path)[task_id]["state"] == "ready":
+        said += " It has “Done when” and areas now, so it is ready to run."
+    elif int(tasklist.load(path)[task_id]["rev"]) > int(task["rev"]):
+        said += " What it asks for changed, so it has a new revision."
+    return said + worker
+
+
+def open_run_stage(cfg, task_id, helper):
+    """"working" or "parked" when the task has started work that is not finished, else ""."""
+    data = _tell(cfg, helper, "status", f"--task={task_id}")
+    stage = data.get("stage") if data.get("run") else ""
+    if stage == "parked":
+        return "parked"
+    return "working" if stage in (*DOING, "held") else ""
+
+
+def mark_done(cfg, task_id, helper, drop_run=False):
+    """Returns what to tell the owner, or None when the helper first needs a yes to drop an open run."""
+    args = [task_id] + (["--drop-run"] if drop_run else [])
+    result = helper("done", *args, settings=settings_path(cfg["home"]))
+    data = result.data if isinstance(result.data, dict) else {}
+    if not result.ok:
+        if not drop_run and "--drop-run" in str(data.get("next", "")):
+            return None
+        raise SetupError(refusal(result))
+    if not data.get("changed"):
+        return str(data.get("outcome", "Nothing to change."))
+    return f"{task_id} marked done." + (" Its unfinished work was dropped." if drop_run else "") + _cancels(data)
+
+
+def postpone(cfg, task_id, until, helper):
+    until = until.strip()
+    data = _tell(cfg, helper, "postpone", task_id, *([f"--until={until}"] if until else []))
+    if not data.get("changed"):
+        return str(data.get("outcome", "Nothing to change."))
+    return f"{task_id} postponed" + (f" until {until}." if until else " until you resume it.") + _cancels(data)
+
+
+def resume(cfg, task_id, helper):
+    data = _tell(cfg, helper, "resume", task_id)
+    if "changed" in data and not data["changed"]:
+        return str(data.get("outcome", "Nothing to change."))
+    return f"{task_id} resumed."
+
+
+def dependents(path, task_id):
+    """The tasks that are left out with one that is skipped: every ready or undecided task that needs it."""
+    tasks = tasklist.load(path)
+    return [key for key, task in tasks.items() if key != task_id and task["state"] in ("ready", "decision")
+            and task_id in tasklist._prerequisites(tasks, [task])]
+
+
+def skip(cfg, task_id, cascade, helper):
+    data = _tell(cfg, helper, "skip", task_id, *(["--cascade"] if cascade else []))
+    changed = data.get("changed") or []
+    if not changed:
+        return str(data.get("outcome", "Nothing to change."))
+    return f"Skipped {', '.join(changed)}. Resume brings a task back." + _cancels(data)
+
+
+def move_step(cfg, task_id, direction, helper):
     """Move one place up (-1) or down (+1) among the tasks of the same group."""
-    book = tasklist.TaskFile(path)
-    task = book.tasks[task_id]
+    tasks = tasklist.load(cfg["tasks"])
+    task = tasks[task_id]
     if task["state"] == "done":
         raise SetupError(f"{task_id} is done, so it has no place in the queue.")
-    group = [t["id"] for t in tasklist.ordered(book.tasks)
+    group = [t["id"] for t in tasklist.ordered(tasks)
              if (t["kind"] == "new") == (task["kind"] == "new") and t["state"] != "done"]
-    index = group.index(task_id)
-    other = index + direction
+    other = group.index(task_id) + direction
     if not 0 <= other < len(group):
         kind = "new features" if task["kind"] == "new" else "fixes and unfinished work"
         raise SetupError(f"{task_id} is already {'first' if direction < 0 else 'last'} among the {kind}.")
-    return book.move(task_id, group[other]) if direction < 0 else book.move(group[other], task_id)
+    # The helper places one task before another, so moving down moves the neighbour up.
+    first, before = (task_id, group[other]) if direction < 0 else (group[other], task_id)
+    _tell(cfg, helper, "move", first, f"--before={before}")
+    return f"{task_id} moved {'up' if direction < 0 else 'down'}."
 
 
-def list_action(path, action, task_id, until=""):
-    book = tasklist.TaskFile(path)
-    if action == "postpone":
-        return book.postpone(task_id, until.strip() or None)
-    if action == "resume":
-        return book.resume(task_id)
-    if action == "done":
-        return book.mark_done(task_id)
-    raise SetupError(f"Unknown action {action}.")
+def confirm_recorded(cfg, report, helper):
+    """`confirm_ready` for a finished setup: every confirmation goes through the helper."""
+    entries = report["groups"]["ready_after_confirm"]
+    if not entries:
+        raise SetupError("Nothing is waiting for your confirmation. Fill in criteria and areas first.")
+    for entry in entries:
+        save_task(cfg, entry["id"], {"state": "ready"}, helper)
+    return analyse_list(cfg["tasks"])
+
+
+def clear_limit(cfg, provider, helper):
+    """The owner says a provider can work again."""
+    data = _tell(cfg, helper, "limit", f"--provider={provider}", "--clear")
+    said = str(data.get("outcome", f"{provider} counts as working again."))
+    waiting = ", ".join(str(one.get("task", "")) for one in _rows(data, "waiting"))
+    if waiting:
+        said += f" Tell the Orchestrator that {provider} works again, so that it carries on with {waiting}."
+    return said
 
 
 # ---------------------------------------------------------------- delivery

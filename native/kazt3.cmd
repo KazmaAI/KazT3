@@ -17,7 +17,7 @@ if not errorlevel 1 set "PYW=pyw -3"
 goto found
 
 :py_is_old
-py -3 -c "pass" >nul 2>nul
+py -3 -I -c "pass" >nul 2>nul
 if not errorlevel 1 set "OLD=py -3"
 
 :try_python
@@ -29,7 +29,7 @@ if not errorlevel 1 set "PYW=pythonw"
 goto found
 
 :python_is_old
-python -c "pass" >nul 2>nul
+python -I -c "pass" >nul 2>nul
 if not errorlevel 1 set "OLD=python"
 goto no_python
 
@@ -39,7 +39,7 @@ if "%~1"=="" goto window
 exit /b %ERRORLEVEL%
 
 :window
-%PY% -c "import tkinter" >nul 2>nul
+%PY% -I -c "import tkinter" >nul 2>nul
 if errorlevel 1 goto no_tk
 if not defined PYW goto console_window
 start "" %PYW% -I -B "%HERE%panel.py"

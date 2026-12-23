@@ -1,10 +1,32 @@
 # KazT3 quick start
 
 KazT3 works through your task list with several AI workers. One AI session in the T3 Code app, the
-**Orchestrator**, hands out the work. A small helper on your computer holds the rules and keeps a
-record of every step. The KazT3 window is where you set things up and see what happened.
+**Orchestrator**, hands out the work and tells you what happened. A small helper on your computer
+holds the rules and keeps a record of every step. The KazT3 window is where you set things up and
+look at what happened.
 
 The window never starts work. Work starts when you tell the Orchestrator to.
+
+## Who does what
+
+The Orchestrator only passes work around. It never writes or reviews code. It has four kinds of
+workers:
+
+| Worker | What it does |
+|---|---|
+| **BUILD** | writes the change in its own private copy of your project |
+| **CHECK** | reviews that change; it is always a different AI provider from BUILD |
+| **AUDIT** | a second review after CHECK, for some tasks: what else could break, and whether the tests prove anything |
+| **SCOUT** | reads your project and proposes "done when" and areas for draft tasks; it changes nothing |
+
+You choose when **AUDIT** looks:
+
+- **For risky work** (the default): the task is marked risky, or the change touches sensitive files
+  (sign-in, security, dependencies, build, database) or is bigger than a routine change.
+- **For every task**: costs one more worker start per task.
+- **Never by itself**: only when you ask for it ("have T003 audited").
+
+AUDIT may not use BUILD's provider, unless it is set to never run by itself.
 
 ## Install
 
@@ -18,8 +40,8 @@ You need:
 - To publish as pull requests: a GitHub repository set up as a Git remote, and the GitHub CLI
   (<https://cli.github.com>), signed in once with `gh auth login`
 
-Put the KazT3 folder anywhere. There is nothing else to install. Double-click `native\kazt3.cmd`;
-the window tells you what is missing and how to get it.
+Put the KazT3 program folder anywhere. There is nothing else to install. Double-click
+`native\kazt3.cmd`; the window tells you what is missing and how to get it.
 
 ## First run
 
@@ -29,10 +51,9 @@ The window walks you through nine steps:
 2. **Your project.** Pick its folder (a Git repository) and the branch work is meant for.
 3. **KazT3 folder.** Everything KazT3 creates lives in this one folder, outside your project.
 4. **Tests.** KazT3 reads how your project is tested. Check the commands and confirm them.
-5. **Workers.** Which provider and model is the Orchestrator, and which build (BUILD), review
-   (CHECK) and prepare your list (SCOUT). You can also set each worker's time limit and access.
+5. **Workers.** Provider and model for each role, time limits, access, and when AUDIT looks.
 6. **Rules.** Protected files, words that must never be published, limits and switches.
-7. **Delivery.** Where finished work is published and when you are asked. See below.
+7. **Delivery.** Where finished work is published, when you are asked, and how long to wait for CI.
 8. **Task list.** Import the list you have, or start from the example. See what blocks each task
    and fix it in place. Your original list is only read.
 9. **Orchestrator.** Buttons do what they safely can. Anything that changes T3 is shown to you
@@ -44,17 +65,38 @@ You can close the window at any point after step 3; it carries on where you left
 watching. It lets them reach anything your Windows account can. KazT3 controls which work is
 *accepted*, not what a worker can touch.
 
-## Preparing your list
+## Your task list
 
-A task runs only when it says when it is done, names the folders it may change, and its state is
-`ready`. An imported list often lacks the first two. You can fill them in yourself on the **Tasks**
-tab, or let KazT3 propose them:
+A task runs only when it says **when it is done**, names the **areas** (folders or files) it may
+change, and its state is **ready**. Without those it stays a draft.
 
-1. Tell the Orchestrator **prepare the list**. A read-only worker (SCOUT) reads your project.
+**Add or change a task** in either of two ways:
+
+- Tell the Orchestrator, for example "Add a task: the export should skip cancelled orders. Done
+  when the file has none. It may change the export folder."
+- In the window, on the **Tasks** tab: **Add a task…**, or select a task, edit it and press
+  **Save changes**.
+
+Either way the change is recorded as your decision. Good to know:
+
+- Giving a draft its "done when" and areas makes it ready.
+- Changing what a ready task asks for gives it a new revision, so earlier work on it no longer
+  counts.
+- A task that is being worked on cannot be changed. Tell the Orchestrator what should be
+  different instead.
+- **Postpone** sets one task aside, until a date if you like. **Skip** also leaves out the tasks
+  that need it. **Resume** brings a task back. **Move up** and **Move down** change the order;
+  fixes and unfinished work always come before new features.
+- **Mark done** is for work finished without KazT3. If the task is being worked on, you are asked
+  first, because that work is then dropped.
+
+**Preparing drafts.** An imported list often lacks "done when" and areas. You can fill them in
+yourself, or:
+
+1. Tell the Orchestrator **prepare the list**. SCOUT reads your project.
 2. The Orchestrator gives you the result. The Tasks tab has a button that opens the full proposal.
-3. Answer with what you accept and what to change. Only what you approve becomes ready.
-
-What you wrote yourself is kept unless you ask for SCOUT's text instead.
+3. Answer with what you accept and what to change. Only what you approve becomes ready. What you
+   wrote yourself is kept unless you ask for SCOUT's text instead.
 
 ## Daily use
 
@@ -64,9 +106,11 @@ In T3, open the Orchestrator session and say what you want:
 |---|---|
 | Start | proposes the next task and waits for your yes |
 | Run until blocked | keeps going; sets aside only what needs you |
+| Add a task, Change a task | writes your words into the list |
 | Prepare the list | has SCOUT propose the missing details |
-| Publish, Merge | combines verified work and asks you; merges once CI is green |
-| Status, Why?, History | tells you where things stand, from the record |
+| Have it audited | adds an AUDIT for that task |
+| Publish, Merge | combines verified work and asks you; merges when you agree |
+| Status, Why?, History, List | tells you where things stand, from the record |
 | Skip, Postpone, Resume, Move | changes the queue |
 | Pause, Stop, Continue | holds and releases the work |
 
@@ -74,33 +118,93 @@ A task that needs your decision waits alone. The others carry on.
 
 Open `kazt3.cmd` when you want to look or change something:
 
-- **Overview:** what can start, what needs you, the batches and what each waits for, and whether
-  work is paused.
-- **Tasks:** edit, confirm, reorder, postpone, resume, mark done.
+- **Overview:** whether work is paused, what waits to be published and on what terms, what is open
+  and whose move it is, providers at their limit, late workers, batches, and every task.
+- **Tasks:** add, edit, confirm, reorder, postpone, resume, skip, mark done.
 - **Settings:** everything from setup, plus a health check.
-- **Log:** filter by task, by kind (failures and holds, decisions, everything) and by date.
-- **Reliability:** work that is late or on hold, and CI checks that fail and then pass.
+- **Log:** what happened, by task, kind and date; select a line to read all of it, including every
+  review finding in full. **Time and cost** shows each worker start, how long it took, whether it
+  was late, and totals per provider.
+- **Reliability:** what is open, providers at their limit, work that is late or on hold, and CI
+  checks that fail and then pass.
 - **Cleanup:** removes working copies you no longer need, after showing you which.
+
+### When a provider reaches its limit
+
+The task that hit the limit is set aside, nothing more is started on that provider, and work that
+uses other providers goes on. When it works again, tell the Orchestrator, or press **Clear…** on
+the Overview or Reliability tab and then tell the Orchestrator so that it carries on.
+
+### When a worker takes too long
+
+Each role has a time limit. A late worker is shown on the Overview. The Orchestrator cannot wake
+itself for a worker that hangs: if nothing happens for longer than the limit, ask it for
+**Status**.
+
+## Verified is not done
+
+| Word | What it means | Where the work is |
+|---|---|---|
+| **Verified** | it passed your tests and the independent review (and AUDIT, if one was needed) | saved in your project's Git, not yet in your branch |
+| **Published** | it is in a pull request | on your Git remote, waiting for CI and the merge |
+| **Done** | the pull request was merged, or you marked the task done | in your target branch |
+
+KazT3 never moves your own branches. After a merge, update your branch yourself. Until verified
+work is merged, tasks that would change the same files wait.
 
 ## Delivery
 
 Verified tasks are combined into a **batch** and published as one pull request, so CI runs once for
 all of them. On the Delivery step (also in Settings) you choose:
 
-- which Git remote to publish to, and how branch names start;
+- which Git remote to publish to, and how branch names start (the remote must already have your
+  target branch);
 - when you are asked before publishing: once for each batch, for every task, or never;
 - how many tasks a batch holds, and an optional check to run before anything leaves your computer;
 - whether routine fixes are merged automatically (off unless you turn it on), and how to merge;
-- how many times a failed CI job is run again, and which checks must pass.
+- how many times a failed CI job is run again, and which checks must pass;
+- how long to wait for a check to appear (10 minutes unless you change it).
 
-Without a Git remote nothing is published; verified work stays saved in your project's Git.
+**With CI:** KazT3 waits for the checks. A failed job is run again; if it still fails, the task
+that broke it can be taken out of the batch and repaired. When CI is green you are asked whether
+to merge, unless automatic merging is on and the batch is routine.
+
+**Without CI:** if no check appears in the time you set, KazT3 says so and asks you. A batch that
+no check looked at is merged only with your yes, whatever the settings say.
+
+**Without a Git remote or the GitHub CLI:** nothing is published. Verified work stays saved in your
+project's Git.
+
 KazT3 never deploys anything. If your project deploys by itself after a merge, keep automatic
 merging off.
+
+## What you will see in the Orchestrator session
+
+The Orchestrator reports in short cards. Each starts with the task, then what changed, who acts
+next and what happens next. These two are made-up examples.
+
+An update:
+
+> **T004 — Show the delivery fee before payment — verified**
+> The tests and the independent review passed. Nothing for you to do.
+> Next: it is published with the next batch. T005 starts now.
+
+A task that needs you:
+
+> **T007 — Leave cancelled orders out of the export — parked, needs you**
+> Cause: the reviewer asks whether refunded orders should be left out as well.
+> Recommended: if keeping them is fine, accept the point as it is. Otherwise say what should
+> happen to refunded orders, and BUILD tries again.
+> Other choices: say more exactly when it is done, or give this attempt up.
+> Other tasks continue.
+
+Answer in your own words. A bare "Yes" only approves the one thing the card proposed.
 
 ## Cleaning up
 
 The **Cleanup** tab shows which private working copies can go and why the others stay, then removes
-them when you confirm. Accepted work is already saved in your project's Git.
+them when you confirm. Accepted work is already saved in your project's Git, and unsaved work is
+saved there before a copy is removed.
 
 ## Uninstall
 
@@ -121,8 +225,8 @@ program folder.
 ## Good to know
 
 - Your KazT3 folder holds `settings.json`, `tasks.csv`, `record.db`, notes and the working copies.
-- You can open `tasks.csv` in a spreadsheet. Save it as "CSV UTF-8". The window keeps dated copies
-  of earlier versions beside it.
+- You can open `tasks.csv` in a spreadsheet. Save it as "CSV UTF-8". Dated copies of earlier
+  versions are kept beside it.
 - Helper commands work from a terminal too, for example
   `kazt3.cmd status --settings "<KazT3 folder>\settings.json"`.
 - After updating KazT3, open **Setup → Orchestrator** and copy the instructions again if it says

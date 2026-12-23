@@ -135,7 +135,8 @@ class SettingsTests(Case):
         cfg["delivery"] = {"remote": "upstream", "branch_prefix": "work/kite-", "batch_size": 3,
                            "pre_publish": {"argv": ["make", "test"], "timeout": 60}, "merge_method": "squash",
                            "routine": {"max_changed_lines": 25, "kinds": ["fix"]},
-                           "ci": {"rerun_failed": 2, "required_checks": ["build / tests"]}, "gh": ["gh"]}
+                           "ci": {"rerun_failed": 2, "required_checks": ["build / tests"], "none_after_minutes": 3},
+                           "gh": ["gh"]}
         logic.save_settings(cfg, choices)
         loaded = logic.load_settings(cfg["home"])
         self.assertEqual(loaded["delivery"], cfg["delivery"])
@@ -169,7 +170,9 @@ class SettingsTests(Case):
         logic.settings_path(cfg["home"]).write_text(json.dumps(old), encoding="utf-8")
         loaded = logic.load_settings(cfg["home"])
         self.assertEqual((loaded["publish"], loaded["auto_merge"], loaded["delivery"]["remote"]), ("task", True, "fork"))
-        self.assertEqual(loaded["delivery"]["ci"], {"rerun_failed": 0, "required_checks": []})
+        self.assertEqual(loaded["delivery"]["ci"],
+                         {"rerun_failed": 0, "required_checks": [], "none_after_minutes": 10})
+        self.assertEqual(loaded["audit"], "risk")
         self.assertNotIn("publish", loaded["delivery"])
         saved = json.loads(logic.save_settings(loaded, choices).read_text(encoding="utf-8"))
         self.assertEqual(saved["roles"]["build"]["driver"], "codex")
@@ -181,8 +184,8 @@ class SettingsTests(Case):
         cfg["delivery"].update(remote="", branch_prefix="/x", batch_size=0, merge_method="octopus", gh=[],
                                pre_publish={"timeout": 5})
         cfg["delivery"]["routine"]["max_changed_lines"] = "many"
-        cfg["delivery"]["ci"]["rerun_failed"] = -1
-        self.assertEqual(len(logic.delivery_problems(cfg)), 9)
+        cfg["delivery"]["ci"].update(rerun_failed=-1, none_after_minutes="soon")
+        self.assertEqual(len(logic.delivery_problems(cfg)), 10)
         copy = logic.merge(cfg)
         copy["delivery"]["routine"]["kinds"].append("new")
         self.assertNotIn("new", cfg["delivery"]["routine"]["kinds"])  # an edited copy changes nothing else
@@ -363,6 +366,30 @@ class ComputerTests(Case):
         self.assertIn("usage: kaz", done.stdout)
 
     @unittest.skipUnless(os.name == "nt", "the launcher is for Windows")
+    def test_the_launcher_works_from_another_folder_and_from_a_path_with_spaces(self):
+        program = self.root / "Kite Tools (new)" / "native"
+        shutil.copytree(HERE, program, ignore=shutil.ignore_patterns("local", "__pycache__", "test_*"))
+        elsewhere = self.root / "some other folder"
+        elsewhere.mkdir()
+        # files in the current folder must not stand in for parts of Python
+        (elsewhere / "tkinter.py").write_text("raise SystemExit(3)", encoding="utf-8")
+        project = make_project(self.root)
+        home = self.root / "kite home"
+        logic.create_home(home, project, self.env)
+        cfg = logic.with_home(logic.default_settings(), home)
+        cfg.update(project=str(project), roles=logic.default_roles(logic.instance_choices(self.env)),
+                   checks=logic.checks_from_rows([("tests", "{python} -m unittest discover", "600")]))
+        logic.start_from_example(home)
+        path = logic.save_settings(cfg, logic.instance_choices(self.env))
+        for command in ("check", "doctor", "next"):
+            done = subprocess.run(f'cmd /s /c ""{program / "kazt3.cmd"}" {command} --settings "{path}""',
+                                  cwd=elsewhere, capture_output=True, text=True, timeout=120, encoding="utf-8")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            answer = json.loads(done.stdout)
+            self.assertNotIn("hold", (answer.get("stage"),), f"{command}: {answer}")
+        self.assertNotRegex((HERE / "kazt3.cmd").read_text(encoding="ascii"), r"%(PY|OLD)% -c ")
+
+    @unittest.skipUnless(os.name == "nt", "the launcher is for Windows")
     def test_the_launcher_says_in_one_sentence_that_python_is_too_old(self):
         shutil.copy2(HERE / "kazt3.cmd", self.root)
         rule = (HERE / "minimum.py").read_text(encoding="utf-8")
@@ -485,22 +512,22 @@ class ScoutTests(Case):
         self.assertEqual(logic.draft_gaps(self.root / "tasks.csv"), (4, 2))
 
     def test_the_latest_proposal_is_shown_with_its_file(self):
-        self.assertIn("not been asked", logic.scout_view(self.root, {"runs": []})["line"])
-        folder = self.root / "scout" / "ab12"
+        self.assertIn("not been asked", logic.scout_view({"runs": []})["line"])
+        written = self.root / "elsewhere" / "proposal.md"
         data = {"runs": [{"run": "ab12", "stage": "reviewed", "asked": 4, "proposed": 3, "accepted": 1,
-                          "refused": 1}], "left_to_scout": 2}
-        self.assertIsNone(logic.scout_view(self.root, data)["proposal"])  # no file written
-        folder.mkdir(parents=True)
-        (folder / "proposal.md").write_text("# Proposal", encoding="utf-8")
-        found = logic.scout_view(self.root, data)
-        self.assertEqual(found["proposal"], folder / "proposal.md")
+                          "refused": 1, "proposal": str(written)}], "left_to_scout": 2}
+        self.assertIsNone(logic.scout_view(data)["proposal"])  # no file written
+        written.parent.mkdir()
+        written.write_text("# Proposal", encoding="utf-8")
+        found = logic.scout_view(data)
+        self.assertEqual(found["proposal"], written)  # the place the helper names, not one worked out here
         for words in ("4 draft(s) asked", "3 proposed", "1 written", "1 refused", "2 draft(s) not looked at",
                       "proposal.md"):
             self.assertIn(words, found["line"])
         data["runs"].append({"run": "cd34", "stage": "scout is reading", "asked": 2})
-        later = logic.scout_view(self.root, data)
+        later = logic.scout_view(data)
         self.assertIn("reading 2 draft(s)", later["line"])
-        self.assertEqual(later["proposal"], folder / "proposal.md")  # the last finished one stays reachable
+        self.assertEqual(later["proposal"], written)  # the last finished one stays reachable
 
 
 # ---------------------------------------------------------------- the task list
@@ -569,7 +596,7 @@ class ListTests(Case):
             logic.drop_row(self.path, "B1")  # B3 depends on it
         self.assertEqual(self.path.read_bytes(), before)
 
-    def test_editing_postponing_moving_and_finishing(self):
+    def test_the_list_file_is_changed_directly_only_where_the_helper_cannot(self):
         logic.start_from_example(self.home)
         with self.assertRaises(SetupError):
             logic.edit_task(self.path, "T004", {"state": "ready"})
@@ -579,21 +606,6 @@ class ListTests(Case):
         logic.edit_task(self.path, "T001", {"criteria": "Exactly the threshold ships free."})
         self.assertEqual(tasklist.load(self.path)["T001"]["rev"], "2")
         self.assertEqual(logic.edit_task(self.path, "T001", {"order": "15"}), [])
-
-        logic.move_step(self.path, "T002", -1)
-        self.assertEqual([t["id"] for t in tasklist.ordered(tasklist.load(self.path))][:2], ["T002", "T001"])
-        logic.move_step(self.path, "T002", 1)
-        self.assertEqual([t["id"] for t in tasklist.ordered(tasklist.load(self.path))][:2], ["T001", "T002"])
-        with self.assertRaises(SetupError):
-            logic.move_step(self.path, "T001", -1)
-        with self.assertRaises(SetupError):
-            logic.move_step(self.path, "T002", 1)  # features never come before fixes
-
-        logic.list_action(self.path, "postpone", "T001", "2999-01-01")
-        self.assertEqual(tasklist.load(self.path)["T001"]["until"], "2999-01-01")
-        logic.list_action(self.path, "resume", "T001")
-        logic.list_action(self.path, "done", "T001")
-        self.assertEqual(tasklist.load(self.path)["T001"]["state"], "done")
 
     def test_overview_shows_what_the_record_knows(self):
         logic.start_from_example(self.home)
@@ -681,7 +693,7 @@ class HelperTests(Case):
         self.assertEqual(logic.flaky_rows(flaky.data), [], flaky.problem)
         scout = logic.run_helper("scout-status", settings=path)
         self.assertTrue(scout.ok, scout.problem)
-        self.assertIn("not been asked", logic.scout_view(cfg["home"], scout.data)["line"])
+        self.assertIn("not been asked", logic.scout_view(scout.data)["line"])
 
     def test_a_real_run_shows_up_in_overview_log_and_cleanup(self):
         """`prepare` and `gate` are local and deterministic, so this starts no AI worker."""
@@ -725,7 +737,7 @@ class HelperTests(Case):
         self.assertEqual(logic.history_args("T001", "Everything", "Last 7 days", today=day),
                          ["--limit", "200", "--task", "T001", "--since", "2027-03-04"])
         self.assertEqual(logic.history_args("", "Decisions", "Today", today=day)[2:],
-                         ["--kinds", "decision,paused,continued,mode,note", "--since", "2027-03-10"])
+                         ["--kinds", "decision,paused,continued,mode,note,limit", "--since", "2027-03-10"])
 
     def test_log_keeps_what_did_not_pass_and_the_order_given(self):
         newest_first = [
@@ -985,6 +997,302 @@ class RemovalTests(Case):
         self.assertTrue(logic.home_keep_reason(self.env, {**self.cfg, "home": str(self.root)}))
 
 
+# ---------------------------------------------------------------- a finished setup with real helper data
+
+TIMER_TEST = """import unittest
+from oven.timer import SECONDS
+
+
+class Timer(unittest.TestCase):
+    def test_length(self):
+        self.assertGreaterEqual(SECONDS, 90)
+"""
+# a made-up list: two fixes, one marked risky, a draft, and one that waits for a decision
+BAKERY = [
+    {"id": "K001", "title": "Show 90 seconds as 1:30", "kind": "fix", "order": "10", "state": "ready",
+     "areas": "oven/", "criteria": "A 90 second timer shows 1:30.", "risk": "high"},
+    {"id": "K002", "title": "List each flour with its weight", "kind": "finish", "order": "20", "state": "ready",
+     "areas": "reports/", "criteria": "The report lists each flour with its weight.", "depends": "K001"},
+    {"id": "K003", "title": "Add a pickup time picker", "kind": "new", "order": "10", "state": "draft"},
+    {"id": "K004", "title": "Choose the loaf for the poster", "kind": "new", "order": "20", "state": "decision",
+     "areas": "web/", "criteria": "The poster shows one loaf."},
+]
+
+
+class Workshop(Case):
+    """A finished setup whose helper is the real one. A "worker" is this test writing files."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg, self.choices = self.filled_settings()
+        project = Path(self.cfg["project"])
+        (project / "tests").mkdir()
+        (project / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (project / "tests" / "test_timer.py").write_text(TIMER_TEST, encoding="utf-8")
+        for args in (["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "t"]):
+            subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+        self.cfg["require_regression_for"] = []
+        self.path = Path(self.cfg["tasks"])
+        self.path.unlink()
+        tasklist.write_new(self.path, [dict.fromkeys(tasklist.FIELDS, "") | {"rev": "1"} | one for one in BAKERY])
+        self.settings = logic.save_settings(self.cfg, self.choices)
+        self.cfg = logic.load_settings(self.cfg["home"])
+
+    def helper(self, command, *args, **options):
+        return logic.run_helper(command, *args, **options)
+
+    def kaz(self, command, *args):
+        result = self.helper(command, *args, settings=self.settings)
+        self.assertTrue(result.ok, f"{command}: {result.problem}")
+        return result.data
+
+    def task(self, key):
+        return tasklist.load(self.path)[key]
+
+    def decisions(self, key):
+        events = self.kaz("history", f"--task={key}")["events"]
+        return [e["summary"] for e in events if e["kind"] == "decision" and e["actor"] == "owner"]
+
+    def build(self, key="K001"):
+        """BUILD changes the timer and reports; the helper's answer to `gate` comes back."""
+        started = self.kaz("prepare", f"--task={key}")
+        self.kaz("sent", "--run", started["run"], "--role", "build", "--ref", f"{key}-build")
+        folder = Path(started["worker"]["folder"])
+        (folder / "oven" / "timer.py").write_text("SECONDS = 90  # shown as 1:30\n", encoding="utf-8")
+        self.report(folder, {"summary": "shows 1:30", "regression_tests": [], "blocked": ""})
+        return self.kaz("gate", "--run", started["run"])
+
+    def report(self, folder, answer):
+        (Path(folder) / ".kaz" / "result.json").write_text(json.dumps(answer), encoding="utf-8")
+
+    def review(self, answer, role="check", verdict="PASS", findings=()):
+        folder = Path(answer["worker"]["folder"])
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, check=True, capture_output=True,
+                              text=True).stdout.strip()
+        self.kaz("sent", "--run", answer["run"], "--role", role, "--ref", f"{answer['task']}-{role}")
+        self.report(folder, {"commit": head, "verdict": verdict, "findings": list(findings)})
+        return self.kaz("verdict", "--run", answer["run"])
+
+
+class AuditTests(Workshop):
+    def test_audit_is_a_setting_the_helper_accepts(self):
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8"))["audit"], "risk")
+        for value in logic.AUDIT_CHOICES:
+            self.cfg["audit"] = value
+            logic.save_settings(self.cfg, self.choices)
+            self.assertTrue(self.kaz("check")["audit"].startswith(value + ":"))
+        self.cfg["audit"] = "sometimes"
+        with self.assertRaises(SetupError) as caught:
+            logic.save_settings(self.cfg, self.choices)
+        self.assertIn("when AUDIT looks", str(caught.exception))
+
+    def test_audit_may_not_be_the_builders_provider_unless_it_never_runs(self):
+        roles = self.cfg["roles"]
+        roles["audit"] = {**roles["audit"], "instanceId": "codex", "driver": "codex"}
+        for when in ("risk", "always"):
+            self.assertIn("AUDIT must be on a different provider",
+                          " ".join(logic.role_problems(roles, self.choices, when)))
+            self.cfg["audit"] = when
+            with self.assertRaises(SetupError):
+                logic.save_settings(self.cfg, self.choices)
+        self.cfg["audit"] = "never"
+        logic.save_settings(self.cfg, self.choices)
+        self.assertTrue(self.kaz("check")["ok"])
+        shared = {"codex": "codex", "codexToo": "codex", "claudeAgent": "claudeAgent"}
+        roles["audit"] = {"instanceId": "codexToo", "model": "m"}
+        self.assertIn("AUDIT", " ".join(logic.role_problems(roles, shared)))  # two instances of one provider
+        del roles["audit"]
+        self.assertEqual(logic.role_problems(roles, self.choices), [])
+
+    def test_an_audit_shows_as_work_in_progress_with_its_time_and_findings(self):
+        answer = self.build()
+        answer = self.review(answer)
+        self.assertEqual(answer["stage"], "audit", answer)
+        self.kaz("sent", "--run", answer["run"], "--role", "audit", "--ref", "K001-audit")
+        status, report = self.kaz("status"), self.kaz("report")
+        sections = {name: rows for name, rows in logic.overview(self.cfg, [report, status])}
+        self.assertEqual([(r[0], r[2]) for r in sections["In progress"]], [("K001", "AUDIT is looking at it.")])
+        upcoming = self.kaz("next")
+        self.assertIn(("AUDIT (looking)", False), [(r["who"], r["yours"]) for r in logic.open_rows(upcoming)])
+        rows = logic.open_rows(upcoming)
+        self.assertEqual([r["yours"] for r in rows], sorted([r["yours"] for r in rows], reverse=True))  # yours first
+        self.assertTrue(rows[0]["yours"] and "K004" in rows[0]["what"])
+        self.assertIn("Verified and waiting to be published: 0. A batch holds up to 5. KazT3 asks you once for each "
+                      "batch. Auto-merge is off.", logic.publishing_line(upcoming))
+
+        long = "The pickup screen breaks. " + "It was tried with an order of seven loaves. " * 30 + "END"
+        folder = Path(answer["worker"]["folder"])
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, check=True, capture_output=True,
+                              text=True).stdout.strip()
+        self.report(folder, {"commit": head, "verdict": "FIX", "findings": [long]})
+        self.kaz("verdict", "--run", answer["run"])
+        everything = self.kaz("history", *logic.history_args("", "Everything"))
+        row = next(r for r in logic.log_rows(everything, "Everything") if r["event"].get("findings")
+                   and r["kind"] == "Review")
+        self.assertNotIn("END", logic.log_detail(row))  # the list of all tasks shortens it
+        detail = logic.log_detail(row, self.kaz("history", "--task=K001"))
+        self.assertIn("END", detail)
+        self.assertIn("Findings:", detail)
+
+        cost = logic.time_cost(self.kaz("report"))
+        self.assertEqual([one["task"] for one in cost["tasks"]], ["K001"])
+        self.assertEqual([r["role"] for r in cost["tasks"][0]["rows"]][:3], ["BUILD", "CHECK", "AUDIT"])
+        self.assertEqual({r["provider"] for r in cost["tasks"][0]["rows"]}, {"codex", "claudeAgent"})
+        self.assertEqual({r["provider"]: r["starts"] for r in cost["providers"]},
+                         self.kaz("report")["worker_starts"]["by_provider"])
+
+
+class ListEditTests(Workshop):
+    """Every change the window can make through the helper is kept as the owner's decision."""
+
+    def test_adding_a_task(self):
+        form = {"title": "-v is printed twice", "kind": "fix", "criteria": "It is printed once.",
+                "areas": "oven/ reports/", "depends": "K001"}
+        key, said = logic.add_task(self.cfg, form, self.helper)
+        self.assertEqual((self.task(key)["state"], self.task(key)["areas"], self.task(key)["depends"]),
+                         ("ready", "oven/ reports/", "K001"))
+        self.assertIn("ready to run", said)
+        self.assertIn(logic.OWNER_SAID, self.decisions(key)[0])
+        key, said = logic.add_task(self.cfg, {"title": "Print the labels", "kind": "new"}, self.helper)
+        self.assertEqual(self.task(key)["state"], "draft")
+        self.assertIn("prepare the list", said)
+        before = self.path.read_bytes()
+        for form, words in (({"title": "  "}, "title"), ({"title": "x", "depends": "K999"}, "K999")):
+            with self.assertRaises(SetupError) as caught:
+                logic.add_task(self.cfg, form, self.helper)
+            self.assertIn(words, str(caught.exception))
+            self.assertNotIn("kaz ", str(caught.exception))  # commands are for the Orchestrator
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_editing_goes_through_the_helper(self):
+        self.assertEqual(logic.save_task(self.cfg, "K001", {"title": self.task("K001")["title"]}, self.helper), "")
+        said = logic.save_task(self.cfg, "K001", {"criteria": "It shows 1:30, never 90."}, self.helper)
+        self.assertIn("new revision", said)
+        self.assertEqual(self.task("K001")["rev"], "2")
+        self.assertIn("Changed in the list: criteria.", self.decisions("K001")[0])
+        said = logic.save_task(self.cfg, "K003", {"criteria": "A time can be chosen.", "areas": "web/",
+                                                  "state": "draft"}, self.helper)
+        self.assertEqual(self.task("K003")["state"], "ready")  # giving the details releases a draft
+        self.assertIn("ready to run", said)
+        logic.save_task(self.cfg, "K003", {"depends": "K001"}, self.helper)
+        logic.save_task(self.cfg, "K003", {"depends": ""}, self.helper)
+        self.assertEqual(self.task("K003")["depends"], "")
+        logic.save_task(self.cfg, "K003", {"state": "postponed"}, self.helper)
+        logic.save_task(self.cfg, "K003", {"state": "ready"}, self.helper)
+        self.assertEqual(self.decisions("K003")[-2:], ["Postponed", "Resumed"])
+        logic.save_task(self.cfg, "K004", {"state": "ready"}, self.helper)  # no command for a decision row
+        self.assertEqual(self.task("K004")["state"], "ready")
+        logic.save_task(self.cfg, "K004", {"state": "draft", "areas": ""}, self.helper)
+        self.assertEqual((self.task("K004")["state"], self.task("K004")["areas"]), ("draft", ""))
+        said = logic.save_task(self.cfg, "K004", {"state": "ready", "areas": "web/"}, self.helper)
+        self.assertEqual(self.task("K004")["state"], "ready")
+        before = self.path.read_bytes()
+        with self.assertRaises(SetupError):
+            logic.save_task(self.cfg, "K001", {"state": "ready", "areas": ""}, self.helper)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_draft_is_confirmed_as_written(self):
+        logic.edit_task(self.path, "K003", {"criteria": "A time can be chosen.", "areas": "web/"})
+        logic.save_task(self.cfg, "K003", {"state": "ready"}, self.helper)
+        self.assertEqual(self.task("K003")["state"], "ready")
+        self.assertEqual(len(self.decisions("K003")), 1)
+        logic.edit_task(self.path, "K003", {"state": "draft"})
+        report = logic.confirm_recorded(self.cfg, logic.analyse_list(self.path), self.helper)
+        self.assertEqual(report["groups"]["ready_after_confirm"], [])
+        self.assertEqual(len(self.decisions("K003")), 2)
+
+    def test_postpone_resume_move_and_skip(self):
+        self.assertIn("until 2999-01-01", logic.postpone(self.cfg, "K001", "2999-01-01", self.helper))
+        self.assertEqual(self.task("K001")["until"], "2999-01-01")
+        with self.assertRaises(SetupError) as caught:
+            logic.postpone(self.cfg, "K001", "2001-01-01", self.helper)
+        self.assertIn("not in the future", str(caught.exception))
+        logic.resume(self.cfg, "K001", self.helper)
+        self.assertEqual(self.task("K001")["state"], "ready")
+        self.assertIn("not postponed", logic.resume(self.cfg, "K001", self.helper))
+
+        order = lambda: [t["id"] for t in tasklist.ordered(tasklist.load(self.path))]
+        logic.move_step(self.cfg, "K002", -1, self.helper)
+        self.assertEqual(order()[:2], ["K002", "K001"])
+        logic.move_step(self.cfg, "K002", 1, self.helper)
+        self.assertEqual(order()[:2], ["K001", "K002"])
+        for key, direction in (("K001", -1), ("K002", 1)):  # features never come before fixes
+            with self.assertRaises(SetupError):
+                logic.move_step(self.cfg, key, direction, self.helper)
+
+        self.assertEqual(logic.dependents(self.path, "K001"), ["K002"])
+        self.assertIn("K001, K002", logic.skip(self.cfg, "K001", True, self.helper))
+        self.assertEqual([self.task(k)["state"] for k in ("K001", "K002")], ["postponed", "postponed"])
+        self.assertIn("Skipped", self.decisions("K002")[-1])
+
+    def test_a_task_that_is_being_worked_on(self):
+        started = self.kaz("prepare", "--task=K001")
+        self.kaz("sent", "--run", started["run"], "--role", "build", "--ref", "K001-build")
+        self.assertEqual(logic.open_run_stage(self.cfg, "K001", self.helper), "working")
+        self.assertEqual(logic.open_run_stage(self.cfg, "K002", self.helper), "")
+        before = self.path.read_bytes()
+        with self.assertRaises(SetupError) as caught:
+            logic.save_task(self.cfg, "K001", {"title": "Another"}, self.helper)
+        self.assertIn("being worked on", str(caught.exception))
+        self.assertNotIn("kaz ", str(caught.exception))
+        self.assertIsNone(logic.mark_done(self.cfg, "K001", self.helper))  # it asks first
+        self.assertEqual(self.path.read_bytes(), before)
+        said = logic.mark_done(self.cfg, "K001", self.helper, drop_run=True)
+        self.assertIn("unfinished work was dropped", said)
+        self.assertIn("“Status K001”", said)  # the one question that names the worker to the Orchestrator
+        self.assertIn("K001-build", json.dumps(self.kaz("status", "--task=K001")))
+        self.assertEqual(self.task("K001")["state"], "done")
+        self.assertEqual(logic.open_run_stage(self.cfg, "K001", self.helper), "")
+        self.assertEqual(self.kaz("status")["counts"], {"dropped": 1})
+
+    def test_a_parked_task_and_a_provider_at_its_limit(self):
+        started = self.kaz("prepare", "--task=K001")
+        self.kaz("sent", "--run", started["run"], "--role", "build", "--ref", "K001-build")
+        self.kaz("failed", "--run", started["run"], "--role", "build", "--reason", "usage limit, resets at 5pm")
+        self.assertEqual(logic.open_run_stage(self.cfg, "K001", self.helper), "parked")
+        limits = self.kaz("limit")
+        self.assertEqual([r["provider"] for r in logic.limit_rows(limits)], ["codex"])
+        self.assertIn("usage limit", logic.limit_rows(limits)[0]["reason"])
+        blocked = logic.blocked_reason(self.cfg, limits)
+        rows = {r["id"]: r["status"] for r in logic.task_rows(self.cfg, [self.kaz("status")], blocked)}
+        self.assertIn("usage limit", rows["K001"])
+        logic.save_task(self.cfg, "K003", {"criteria": "A time can be chosen.", "areas": "web/"}, self.helper)
+        rows = {r["id"]: r["status"] for r in logic.task_rows(self.cfg, [self.kaz("status")], blocked)}
+        self.assertEqual(rows["K003"], blocked)
+        said = logic.clear_limit(self.cfg, "codex", self.helper)
+        self.assertIn("working again", said)
+        self.assertIn("carries on with K001", said)
+        self.assertEqual(logic.limit_rows(self.kaz("limit")), [])
+
+
+class AttentionTests(Case):
+    def test_late_workers_are_named_once(self):
+        note = "BUILD of K001 has been out for 50 minutes; its limit is 45 minutes."
+        upcoming = {"late": note}
+        status = {"late": note, "working": [{"task": "K002", "late": "CHECK took 30 minutes; its limit is 20."}]}
+        self.assertEqual(logic.late_notes(upcoming, status, None),
+                         [note, "K002: CHECK took 30 minutes; its limit is 20."])
+        self.assertEqual([r[1] for r in logic.attention_rows(status)], ["Took too long"])
+        self.assertEqual((logic.open_rows(None), logic.limit_rows({}), logic.publishing_line({})), ([], [], ""))
+        wrong = {"verified_waiting": 1, "publishing_problem": "publish must be batch."}
+        self.assertIn("publish must be batch", logic.publishing_line(wrong))
+
+    def test_time_and_cost_add_up(self):
+        def start(role, provider, minutes, **more):
+            return {"role": role, "provider": provider, "minutes": minutes, "started": "s", "result": "reported", **more}
+
+        report = {"worker_times": {"K002": [start("build", "codex", 50, late="its limit is 45 minutes")],
+                                   "K001": [start("build", "codex", 10), start("check", "claudeAgent", 5)]},
+                  "worker_starts": {"by_provider": {"codex": 2, "claudeAgent": 1}}}
+        found = logic.time_cost(report)
+        self.assertEqual([(t["task"], t["minutes"], t["late"]) for t in found["tasks"]],
+                         [("K001", 15, 0), ("K002", 50, 1)])
+        self.assertEqual(found["providers"], [{"provider": "claudeAgent", "starts": 1, "minutes": 5, "late": 0},
+                                              {"provider": "codex", "starts": 2, "minutes": 60, "late": 1}])
+        self.assertEqual(logic.time_cost(report, "K001")["providers"][1]["minutes"], 10)
+        self.assertEqual(logic.time_cost(None), {"tasks": [], "providers": []})
+
+
 # ---------------------------------------------------------------- the widgets
 
 def tk_root():
@@ -1106,8 +1414,10 @@ class WindowTests(Case):
         tab.postpone()
         self.assertEqual(tasklist.load(home / "tasks.csv")["B1"]["state"], "postponed")
         tab.table.view.selection_set("B1")
-        tab.simple("resume")
+        tab.resume()
         self.assertEqual(tasklist.load(home / "tasks.csv")["B1"]["state"], "ready")
+        history = logic.run_helper("history", "--task=B1", settings=logic.settings_path(home))
+        self.assertEqual([e["actor"] for e in history.data["events"] if e["kind"] == "decision"], ["owner", "owner"])
 
         app.show_tab("settings")
         app.view.sections[3].numbers["parallel"].set("4")
@@ -1123,6 +1433,8 @@ class WindowTests(Case):
         delivery.rerun.set("3")
         delivery.required.insert("1.0", "unit\nlint")
         app.view.sections[1].proof["new"].set(True)
+        app.view.sections[2].audit.set("always")
+        delivery.none_after.set("5")
         limit, access = app.view.sections[2].extras["build"]
         limit.set("2 hours")
         app.view.sections[2].fields["audit"][0].set("")
@@ -1136,7 +1448,9 @@ class WindowTests(Case):
         self.assertEqual((now["delivery"]["batch_size"], now["delivery"]["merge_method"]), (2, "rebase"))
         self.assertEqual(now["delivery"]["pre_publish"], {"argv": ["make", "test"], "timeout": 1800})
         self.assertEqual(now["delivery"]["routine"]["kinds"], ["fix"])
-        self.assertEqual(now["delivery"]["ci"], {"rerun_failed": 3, "required_checks": ["unit", "lint"]})
+        self.assertEqual(now["delivery"]["ci"],
+                         {"rerun_failed": 3, "required_checks": ["unit", "lint"], "none_after_minutes": 5})
+        self.assertEqual(now["audit"], "always")
         self.assertEqual(now["require_regression_for"], ["fix", "new"])
         self.assertEqual(now["roles"]["build"]["timeout"], "2 hours")
         self.assertNotIn("audit", now["roles"])
@@ -1270,6 +1584,134 @@ class WindowTests(Case):
         self.assertEqual(again.view.key, "workers")
         self.assertEqual(again.cfg["project"], str(project))
         self.assertTrue(again.cfg["checks"])
+
+
+class WorkshopWindowTests(Workshop):
+    """The everyday window against the real helper."""
+
+    def open_app(self):
+        root = tk_root()
+        self.addCleanup(root.destroy)
+        import panel
+        self.errors, self.asked = [], []
+        app = panel.App(root, self.env, threaded=False)
+        app.confirm = lambda title, text: self.asked.append(text) or self.answer
+        self.answer = True
+        root.report_callback_exception = lambda kind, value, trace: self.errors.append(value)
+        return panel, root, app
+
+    def select(self, app, root, key):
+        app.view.table.view.selection_set(key)
+        root.update()
+
+    def test_marking_done_work_in_progress_asks_plainly(self):
+        self.kaz("prepare", "--task=K001")
+        _, root, app = self.open_app()
+        app.show_tab("tasks")
+        self.select(app, root, "K001")
+        self.answer = False
+        app.view.done()
+        self.assertEqual(self.asked, ["This task is being worked on. Marking it done will stop that work and drop "
+                                      "it. Continue?"])
+        self.assertEqual(self.task("K001")["state"], "ready")
+        self.answer = True
+        self.select(app, root, "K001")
+        app.view.done()
+        self.assertEqual(self.task("K001")["state"], "done")
+        self.assertIn("unfinished work was dropped", app.message.cget("text"))
+        self.select(app, root, "K002")
+        app.view.done()  # nothing open: the ordinary question
+        self.assertIn("Tasks that need it may then start", self.asked[-1])
+        self.assertEqual(self.errors, [])
+
+    def test_adding_and_skipping_from_the_tasks_tab(self):
+        _, root, app = self.open_app()
+        app.show_tab("tasks")
+        typed = [{"title": "Print labels", "kind": "fix", "criteria": "", "areas": "", "depends": "K999"},
+                 {"title": "Print labels", "kind": "fix", "criteria": "A label prints.", "areas": "reports/",
+                  "depends": ""}]
+        shown = []
+        app.ask_new_task = lambda values, problem="": shown.append((values, problem)) or typed.pop(0)
+        app.view.add()
+        self.assertIn("K999", shown[1][1])  # refused, and asked again with what was typed
+        self.assertEqual(shown[1][0]["title"], "Print labels")
+        key = app.view.table.selected()
+        self.assertEqual(self.task(key)["state"], "ready")
+        self.select(app, root, "K001")
+        app.view.skip()
+        self.assertIn("K002 need(s) it", self.asked[-1])
+        self.assertEqual(self.task("K002")["state"], "postponed")
+        self.assertEqual(self.errors, [])
+
+    def test_the_add_task_window(self):
+        panel, root, app = self.open_app()
+
+        def fill(window):
+            frame = window.winfo_children()[0]
+            form = next(w for w in frame.winfo_children() if isinstance(w, panel.TaskForm))
+            form.title.insert(0, "Sweep the floor")
+            line = next(w for w in frame.winfo_children() if "Add task" in all_text(w))
+            next(w for w in line.winfo_children() if w.cget("text") == "Add task").invoke()
+
+        with mock.patch.object(root, "wait_window", fill):
+            values = app.ask_new_task({"kind": "new"})
+        self.assertEqual((values["title"], values["kind"]), ("Sweep the floor", "new"))
+        self.assertNotIn("state", values)
+        with mock.patch.object(root, "wait_window", lambda window: window.destroy()):
+            self.assertIsNone(app.ask_new_task({}))
+
+    def test_overview_reliability_and_time_show_the_record(self):
+        answer = self.review(self.build())
+        self.kaz("failed", "--run", answer["run"], "--role", "audit", "--reason", "quota reached")
+        _, root, app = self.open_app()
+        for tab in ("overview", "reliability"):
+            app.show_tab(tab)
+            root.update()
+            now = app.view.open_now
+            self.assertIn("claudeAgent is at its limit", all_text(now.limits))
+            self.assertIn("You", [r["who"] for r in now.rows])
+            now.table.view.selection_set("0")
+            root.update()
+            self.assertIn("Your move", now.detail.cget("text"))
+        app.show_tab("overview")
+        self.assertIn("A batch holds up to 5", app.view.publishing.cget("text"))
+        self.answer = False
+        app.view.open_now.clear("claudeAgent")
+        self.assertEqual(len(logic.limit_rows(self.kaz("limit"))), 1)
+        self.answer = True
+        app.view.open_now.clear("claudeAgent")
+        self.assertEqual(logic.limit_rows(self.kaz("limit")), [])
+        self.assertIn("working again", app.message.cget("text"))
+        self.assertNotIn("is at its limit", all_text(app.view.open_now.limits))
+
+        app.show_tab("log")
+        app.view.mode.set("time")
+        app.view.switch()
+        root.update()
+        tasks = app.view.times.view.get_children()
+        self.assertIn("K001", app.view.times.view.item(tasks[0], "text"))
+        self.assertEqual(len(app.view.totals.view.get_children()), 2)
+        app.view.mode.set("events")
+        app.view.switch()
+        app.view.show_kinds.set("Everything")
+        app.view.refresh()
+        index = next(i for i, e in enumerate(app.view.entries) if e["event"].get("findings") or e["kind"] == "Failed")
+        app.view.table.view.selection_set(str(index))
+        root.update()
+        self.assertIn("quota reached", app.view.detail.get("1.0", "end"))
+        self.assertEqual(self.errors, [])
+
+    def test_the_list_step_records_edits_once_setup_is_finished(self):
+        _, root, app = self.open_app()
+        app.show_setup("tasks")
+        section = app.view.section
+        section.table.view.selection_set("K001")
+        root.update()
+        section.form.title.delete(0, "end")
+        section.form.title.insert(0, "Show ninety seconds as 1:30")
+        section.save_row()
+        self.assertIn("Changed in the list: title.", self.decisions("K001")[0])
+        self.assertEqual(self.errors, [])
 
 
 if __name__ == "__main__":
