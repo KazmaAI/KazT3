@@ -34,6 +34,22 @@ def pick(*rows, activity=None, **settings):
     return tasks.eligible(listing(*rows), activity, settings, TODAY)
 
 
+class Importance(unittest.TestCase):
+    def test_it_is_the_word_the_value_starts_with(self):
+        for value, level in (("High · predictable replies", "high"), ("critical", "critical"), ("Low: later", "low"),
+                             ("Highly wanted", ""), ("", ""), ("Worth it · high", "")):
+            self.assertEqual(tasks.importance({"value": value}), level, value)
+
+    def test_changing_it_keeps_the_rest(self):
+        self.assertEqual(tasks.with_importance("High · predictable replies", "low"), "Low · predictable replies")
+        self.assertEqual(tasks.with_importance("predictable replies", "medium"), "Medium · predictable replies")
+        self.assertEqual(tasks.with_importance("High · predictable replies", "none"), "predictable replies")
+        self.assertEqual(tasks.with_importance("", "critical"), "Critical")
+        self.assertEqual(tasks.with_importance("High", ""), "")
+        with self.assertRaises(tasks.TaskError):
+            tasks.with_importance("", "urgent")
+
+
 class NextId(unittest.TestCase):
     def test_it_looks_like_the_others(self):
         for ids, expected in (([], "T001"), (["T001", "T002"], "T003"), (["KX-9", "KX-10", "T1"], "KX-11"), (["B07", "B08a"], "B08"),

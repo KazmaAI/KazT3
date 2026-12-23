@@ -383,7 +383,8 @@ class TaskForm(ttk.Frame):
         self.kind = ttk.Combobox(small, state="readonly", values=logic.tasklist.KINDS, width=8)
         self.order = ttk.Entry(small, width=8)
         self.state_box = ttk.Combobox(small, state="readonly", values=logic.tasklist.STATES, width=11)
-        parts = [("Kind", self.kind)]
+        self.importance = ttk.Combobox(small, state="readonly", values=("", *logic.IMPORTANCE), width=9)
+        parts = [("Kind", self.kind), ("Importance", self.importance)]
         if not new:
             parts += [("Order (Move up or down)" if fixed_order else "Order (lower first)", self.order),
                       ("State", self.state_box)]
@@ -409,11 +410,13 @@ class TaskForm(ttk.Frame):
             self.order.configure(state="readonly")
         put(self.criteria, task.get("criteria", ""))
         self.kind.set(task.get("kind", ""))
+        self.importance.set(logic.importance(task))
         self.state_box.set(task.get("state", ""))
 
     def values(self):
         values = {"title": self.title.get(), "criteria": get(self.criteria).strip(),
-                  "areas": self.areas.get(), "depends": self.depends.get(), "kind": self.kind.get()}
+                  "areas": self.areas.get(), "depends": self.depends.get(), "kind": self.kind.get(),
+                  "importance": self.importance.get()}
         if not self.new:
             values.update(order=self.order.get(), state=self.state_box.get())
         return values

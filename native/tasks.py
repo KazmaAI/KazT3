@@ -54,6 +54,7 @@ REQUIRED_FIELDS = "id title kind order rev state areas criteria depends risk val
 FIELDS = REQUIRED_FIELDS + ["until", "note"]
 KINDS = ("fix", "finish", "new")
 STATES = ("ready", "postponed", "decision", "done", "draft")
+IMPORTANCE = ("critical", "high", "medium", "low")
 STAGES = ("running", "parked", "verified", "published", "merged")
 # The owner may change these freely without changing what a task asks for.
 NOT_SCOPE = ("order", "value", "impact", "effort", "state", "until", "note")
@@ -262,6 +263,31 @@ def signature(task):
 
 def _queue_key(task):
     return task["kind"] == "new", int(task["order"]), task["id"]
+
+
+def _level(value):
+    """(the importance a value column starts with or "", the rest of its text)."""
+    text = (value or "").strip()
+    found = re.match(r"([A-Za-z]+)(?:\s*[·:,;-]\s*|\s*$)", text)
+    if found and found[1].lower() in IMPORTANCE:
+        return found[1].lower(), text[found.end():].strip()
+    return "", text
+
+
+def importance(task):
+    """How important the owner calls a task: critical, high, medium, low, or "" when the list does not say.
+
+    It is the word the value column starts with, as in "High · predictable replies".
+    """
+    return _level(task.get("value"))[0]
+
+
+def with_importance(value, level):
+    """The value column with another importance, keeping whatever else it says. "" or "none" takes it away."""
+    level = "" if level in ("", "none", None) else level
+    _require(level in ("", *IMPORTANCE), f"'{level}' is not an importance. Use one of: {', '.join(IMPORTANCE)}, or none.")
+    rest = _level(value)[1]
+    return " · ".join(part for part in (level.capitalize(), rest) if part)
 
 
 def ordered(tasks):

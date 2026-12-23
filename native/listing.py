@@ -19,6 +19,7 @@ from kaz import Hold, rec, require, task_list
 FIELDS = ("title", "kind", "criteria", "areas", "depends")
 ASK_INSTEAD = "The list was not changed. Tell the owner why and ask what they want instead; the same command would be refused again."
 SHOWN = 20  # longest list of rows put into an answer
+SAID = {"value": "importance"}  # the list keeps the importance in its value column
 
 
 def one_line(text):
@@ -72,6 +73,8 @@ def add(settings, args):
         key = args.id or task_list.next_id(book.tasks, {run["task"]["id"] for run in record.runs()})
         # Nothing runs that the owner did not ask for in full: what, when it is done, and where.
         ready = bool(words and fields.get("criteria") and fields.get("areas"))
+        if args.importance:
+            fields["value"] = task_list.with_importance("", args.importance)
         try:
             changed = book.add(fields | {"id": key, "state": "ready" if ready else "draft"}, after=args.after, before=args.before)
         except task_list.TaskError as exc:
@@ -90,6 +93,8 @@ def edit(settings, args):
         task = book.tasks.get(key)
         require(task, f"There is no task {key} in the list.", "Run: kaz list, or add it with kaz add --title TEXT --kind KIND "
                                                              "--owner-said TEXT", "orchestrator")
+        if args.importance:  # kept in the value column, in front of what it already says
+            fields["value"] = task_list.with_importance(task["value"], args.importance)
         reopening = task["state"] == "done" and fields.get("state", "done") != "done"
         found = implied(task, fields, reopening)
         # A wish the list already meets is never refused, whatever runs there are.
@@ -116,9 +121,9 @@ def change(record, book, key, fields, words):
         raise refused(exc) from None
     if not changed:
         return answer(book, key, "The list already says so. Nothing needed doing.", changed)
-    note(record, key, words, "Changed in the list: " + ", ".join(fields) + ".", fields=fields,
+    note(record, key, words, "Changed in the list: " + ", ".join(SAID.get(name, name) for name in fields) + ".", fields=fields,
          before={name: task[name] for name in fields})
-    outcome = f"{key} was changed: {', '.join(name for name in fields if name not in ('rev', 'until'))}."
+    outcome = f"{key} was changed: {', '.join(SAID.get(name, name) for name in fields if name not in ('rev', 'until'))}."
     if book.tasks[key]["rev"] != task["rev"]:
         outcome += f" It is now revision {book.tasks[key]['rev']}"
         outcome += ", so earlier work on it no longer counts." if record.runs(key) else "."
@@ -170,9 +175,9 @@ def require_allowed(record, tasks, task, fields, reopening, resumes):
     # A run that already waits can be set aside for good, and one that goes on is not changed under anybody's hands.
     if resumes or (held and state == "postponed" and set(fields) <= {"state", "order"}):
         return
-    if set(fields) - {"order"}:
+    if set(fields) - {"order", "value"}:
         require_free(record, task, held, reopening)
-    else:  # the place in the queue changes nothing about work under way
+    elif "order" in fields:  # the place in the queue and the importance change nothing about work under way
         require(task["state"] != "done", f"{key} is already done, so its place in the queue does not matter.", "Run: kaz next",
                 "orchestrator")
 
@@ -279,6 +284,8 @@ def add_fields(parser, *, new):
     parser.add_argument("--criteria", metavar="TEXT", help="what can be seen when it is done")
     parser.add_argument("--areas", nargs="+", action="extend", metavar="PATH", help="the folders or files it may change")
     parser.add_argument("--depends", nargs="*", action="extend", metavar="ID", help="tasks that must be done first")
+    parser.add_argument("--importance", choices=(*task_list.IMPORTANCE, "none"),
+                        help="how important the owner calls it; none takes it away")
     parser.add_argument("--owner-said", metavar="TEXT", help="the owner's words")
 
 

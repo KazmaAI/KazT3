@@ -935,13 +935,8 @@ def overview(cfg, answers=(), blocked=""):
     return sections
 
 
-IMPORTANCE = ("critical", "high", "medium", "low")
-
-
-def importance(task):
-    """The level the list's value column starts with ("High · predictable replies"), or "" when it names none."""
-    words = re.split(r"[^A-Za-z]+", str(task.get("value") or "").strip(), maxsplit=1)
-    return words[0].lower() if words[0].lower() in IMPORTANCE else ""
+IMPORTANCE = tasklist.IMPORTANCE
+importance = tasklist.importance
 
 
 def _times(cfg, query):
@@ -1381,7 +1376,8 @@ def report_summary(report):
 
 
 def changed_fields(task, form):
-    return {name: value.strip() for name, value in form.items() if value.strip() != task.get(name, "")}
+    now = {**task, "importance": importance(task)}  # the form shows it by itself; the list keeps it in `value`
+    return {name: value.strip() for name, value in form.items() if value.strip() != now.get(name, "")}
 
 
 def _require_complete(task):
@@ -1410,7 +1406,7 @@ def drop_row(path, task_id):
 
 # -------- list edits through the helper, which records each one as the owner's decision
 
-EDIT_FIELDS = ("title", "kind", "criteria", "areas", "depends")
+EDIT_FIELDS = ("title", "kind", "criteria", "areas", "depends", "importance")
 DONE_QUESTIONS = {
     "working": "This task is being worked on. Marking it done will stop that work and drop it. Continue?",
     "parked": "This task has unfinished work that waits for you. Marking it done will drop that work. Continue?",
@@ -1439,6 +1435,8 @@ def _field_args(fields):
     for name, value in fields.items():
         if name in ("areas", "depends"):  # "--areas=" alone empties the column
             args += [f"--{name}={one}" for one in value.split() or [""]]
+        elif name == "importance":
+            args.append(f"--importance={value or 'none'}")
         else:
             args.append(f"--{name}={value}")
     return args

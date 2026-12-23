@@ -1033,6 +1033,18 @@ class TaskList(Case):
         self.assert_hold(self.kaz("postpone", "T999"), "no task T999")
         self.assert_hold(self.kaz("postpone", "T002", "--until", "soon"), "not a date")
 
+    def test_importance_is_set_without_touching_the_work(self):
+        self.write_tasks({"value": "worth it"})
+        self.prepare()  # BUILD is working on T001
+        answer = self.kaz("edit", "T001", "--importance", "high", "--owner-said", "this one matters")
+        self.assertEqual(answer["outcome"], "T001 was changed: importance.")
+        row = tasks.load(self.home / "tasks.csv")["T001"]
+        self.assertEqual((row["value"], row["rev"], tasks.importance(row)), ("High · worth it", "1", "high"))
+        self.kaz("edit", "T001", "--importance", "none", "--owner-said", "never mind")
+        self.assertEqual(tasks.load(self.home / "tasks.csv")["T001"]["value"], "worth it")
+        added = self.kaz("add", "--title", "Second", "--kind", "fix", "--importance", "critical")
+        self.assertEqual(tasks.load(self.home / "tasks.csv")[added["task"]]["value"], "Critical")
+
     def test_postponing_a_running_task_stops_it_at_the_next_step(self):
         self.prepare()
         self.fix()

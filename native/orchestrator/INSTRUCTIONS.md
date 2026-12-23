@@ -219,7 +219,8 @@ earlier run's work.
     kaz add --title 'TITLE' --kind fix --criteria 'TEXT' --areas PATH --owner-said 'WORDS'
     kaz edit ID --criteria 'TEXT' --owner-said 'WORDS'
 
-Both take `--title`, `--kind`, `--criteria`, `--areas`, `--depends`; `add` also `--after ID` or
+Both take `--title`, `--kind`, `--criteria`, `--areas`, `--depends`, `--importance` (`critical`, `high`,
+`medium`, `low`, or `none` to take it away; it may change while the task is worked on); `add` also `--after ID` or
 `--before ID`. `edit` also takes `--state` (`ready`, `draft`, `decision`, `postponed`, `done`) and
 `--order N`. To empty a field, write `--areas=` (also `--depends=`): some shells drop `''`. Fill
 `--criteria` and `--areas` only with what the owner said or agreed to; without them the task stays

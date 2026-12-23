@@ -1508,6 +1508,13 @@ class WindowTests(Case):
         self.assertEqual(logic.importance({"value": "Highly wanted"}), "")
         self.assertEqual(logic.importance({"value": ""}), "")
 
+    def test_importance_is_saved_as_its_own_option(self):
+        task = {"id": "T001", "title": "A", "value": "High · worth it"}
+        self.assertEqual(logic.changed_fields(task, {"title": "A", "importance": "high"}), {})
+        self.assertEqual(logic.changed_fields(task, {"title": "A", "importance": "low"}), {"importance": "low"})
+        self.assertEqual(logic._field_args({"importance": "low"}), ["--importance=low"])
+        self.assertEqual(logic._field_args({"importance": ""}), ["--importance=none"])
+
     def test_last_changes_reads_the_record_without_writing(self):
         import record
         home = self.root / "timed-home"
