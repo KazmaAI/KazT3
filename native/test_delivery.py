@@ -488,6 +488,161 @@ class WhenToPublish(Delivery):
         self.assertIn("kaz eject", self.decide("--audit")["next"])  # too late: it is in the pull request
 
 
+class AlreadyInTarget(Delivery):
+    """The same change reaches the target branch by another way before it is published."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_tasks({})  # one task, so that nothing else is going on
+
+    def one(self):
+        self.verified("T001", {"shop/shipping.py": FIXED})
+
+    def arrives(self):
+        self.push_to_origin("main", {"shop/shipping.py": FIXED})
+
+    def refused(self):
+        answer = self.kaz("next")
+        self.assertEqual((answer["who_next"], answer["to_publish"]), ("owner", ["T001"]), answer)
+        self.assertEqual([one["next"] for one in answer["open"]],
+                         ["Ask the owner whether to mark it done: kaz done T001"], answer)
+        self.assertIn("T001 cannot be published: Everything it changes is already in main.", answer["open"][0]["what"])
+        self.assertNotIn("kaz batch", json.dumps(answer))
+        return answer
+
+    def stage(self, batch_id):
+        with record.Record(self.home / "record.db") as book:
+            return book.batch(batch_id)["stage"]
+
+    def test_next_does_not_ask_for_the_same_batch_again(self):
+        self.one()
+        self.arrives()
+        self.assertIn("kaz batch", self.kaz("next")["next"])
+        for _ in range(2):
+            answer = self.batch()
+            self.assertEqual((answer["stage"], answer["who_next"]), ("nothing", "owner"), answer)
+            self.assertEqual(answer["next"], "Ask the owner whether to mark it done: kaz done T001")
+        self.assertEqual(len(self.events("left_out")), 1)
+        self.refused()
+        self.kaz("pause")
+        self.assertEqual(len(self.kaz("next")["open"]), 1)  # closing it starts nothing
+        self.kaz("continue")
+        self.kaz("done", "T001")
+        self.assertNotIn("T001", json.dumps(self.kaz("next")["open"]))
+
+    def test_a_change_of_the_target_or_the_task_asks_again(self):
+        self.one()
+        self.arrives()
+        self.batch()
+        self.refused()
+        self.push_to_origin("main", {"shop/shipping.py": FIXED.replace(">=", "> 1 +")})
+        git(self.project, "fetch", "-q", "origin")  # until this computer hears of it, nothing has changed
+        self.assertEqual(self.kaz("next")["next"].count("kaz batch"), 1)
+        answer = self.batch()
+        self.assertIn("kaz rework --task T001", answer["next"])
+        answer = self.kaz("next")
+        self.assertIn("kaz rework --task T001", answer["next"])
+        self.assertNotIn("kaz batch", json.dumps(answer))
+        self.write_tasks({"criteria": "Something else"})
+        self.assertIn("kaz batch", self.kaz("next")["next"])
+        answer = self.batch()
+        self.assertIn("Its text in the list changed", answer["left_out"][0]["why"])
+        self.assertNotIn("kaz batch", json.dumps(self.kaz("next")))
+
+    def test_a_proposal_that_came_true_is_closed(self):
+        self.one()
+        self.batch()
+        proposed = self.batch_id
+        self.arrives()
+        answer = self.batch()
+        self.assertEqual((answer["stage"], answer["closed_batches"]), ("nothing", [proposed]), answer)
+        self.assertEqual(self.stage(proposed), "closed")
+        self.assertIn("already in main", [e for e in self.events("closed")][-1]["summary"])
+        self.refused()
+        self.assertNotIn("batches", self.kaz("status"))
+        self.batch_id = proposed
+        answer = self.publish("--owner-said", "Yes")
+        self.assert_hold(answer, "already in main")
+        self.assertEqual(answer["next"], "Run: kaz next")
+        self.assertFalse(self.at_origin(f"kazt3/batch-{proposed}"))
+
+    def test_publish_notices_it_by_itself(self):
+        self.one()
+        self.batch()
+        self.arrives()
+        answer = self.publish()  # no need to ask the owner for a yes first
+        self.assert_hold(answer, "already in main")
+        self.assertEqual((answer["next"], self.stage(self.batch_id)), ("Run: kaz next", "closed"))
+        self.assertFalse(self.at_origin(f"kazt3/batch-{self.batch_id}"))
+        self.assertEqual(self.seen()["prs"], [])
+        self.refused()
+
+    def test_a_part_of_a_proposal_that_came_true_needs_a_new_one(self):
+        self.write_tasks({}, {"id": "T002", "order": "20", "areas": "docs/"}, {"id": "T003", "order": "30", "areas": "web/"})
+        self.three()
+        self.batch()
+        self.arrives()
+        self.assert_hold(self.publish("--owner-said", "Yes"), "T001 can no longer be published as proposed")
+        self.assertFalse(self.at_origin(f"kazt3/batch-{self.batch_id}"))
+        answer = self.batch()
+        self.assertEqual(self.ids(answer["tasks"]), ["T002", "T003"])
+        self.assertEqual(self.publish("--owner-said", "Yes")["stage"], "published")
+
+    def test_a_proposal_whose_task_was_finished_otherwise_is_closed(self):
+        self.one()
+        self.batch()
+        proposed = self.batch_id
+        self.kaz("done", "T001")
+        answer = self.kaz("next")
+        self.assertIn(f"Nothing in proposed batch {proposed} can be published", json.dumps(answer["open"]))
+        self.assertEqual(self.batch()["closed_batches"], [proposed])
+        self.assertNotIn(proposed, json.dumps(self.kaz("next")))
+
+    def test_a_check_that_fails_on_the_target_is_not_asked_for_again(self):
+        self.one()
+        self.write_settings({"pre_publish": {"argv": ["{python}", "-c", "raise SystemExit(3)"]}})
+        self.assert_hold(self.batch(), "on main itself")
+        answer = self.kaz("next")
+        self.assertEqual(answer["who_next"], "owner", answer)
+        self.assertIn("The owner repairs main", answer["next"])
+        self.assertNotIn("can be published together", json.dumps(answer))
+        self.write_settings({"pre_publish": {"argv": ["{python}", "-c", "pass"]}})
+        self.assertIn("kaz batch", self.kaz("next")["next"])
+        self.assertEqual(self.batch()["stage"], "proposed")
+
+
+class SharedInDelivery(Delivery):
+    def setUp(self):
+        super().setUp()
+        self.write_settings(shared_areas=["changelog.d/"])
+
+    def test_the_same_new_file_clashes_for_the_later_task(self):
+        self.verified("T001", {"changelog.d/next.md": "one\n"})
+        self.verified("T002", {"changelog.d/next.md": "two\n"})
+        self.verified("T003", {"changelog.d/other.md": "three\n"})
+        answer = self.batch()
+        self.assertEqual(self.ids(answer["tasks"]), ["T001", "T003"])
+        self.assertIn("same places as an earlier task", answer["left_out"][0]["why"])
+
+
+class PausedDelivery(Delivery):
+    def test_a_pull_request_is_followed_up_and_nothing_new_is_published(self):
+        self.verified("T001", {"shop/shipping.py": FIXED})
+        self.kaz("pause")
+        answer = self.kaz("next")
+        self.assertEqual((answer["open"], answer["who_next"]), ([], "owner"), answer)
+        self.kaz("continue")
+        self.batch()
+        self.kaz("pause")
+        self.assertEqual(self.kaz("next")["open"], [])
+        self.kaz("continue")
+        self.publish("--owner-said", "Yes")
+        self.kaz("pause")
+        answer = self.kaz("next")
+        self.assertIn(f"kaz ci --batch {self.batch_id}", answer["next"])
+        self.assertEqual(len(answer["open"]), 1)
+
+
 class Publishing(Delivery):
     def test_the_owner_is_asked_and_repeating_does_nothing_twice(self):
         self.three()

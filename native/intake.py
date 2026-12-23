@@ -7,6 +7,7 @@ Standard library only.
 Public API
   read_source(path)                      what was found in a list, before any conversion
   convert(source_path, draft_path)       write a new draft task list and return its report
+  merge_into(list_path, source_path)     append what another list adds to a task list already in use
   analyse(tasks)                         report for a task list already loaded
   report_text(report)                    the report as plain text
   apply_corrections(draft_path, corrections, out_path=None)
@@ -323,10 +324,15 @@ def _assign_ids(items):
             key = f"T{number:03}"
         taken.add(key.casefold())
         ids.append(key)
-        for name in (original, _clean(item["cells"].get("id", ""))):  # "A7", or "7" for T7
-            if name:
-                renamed.setdefault(name.casefold(), key)
+        _remember_names(renamed, item, key)
     return ids, originals, renamed
+
+
+def _remember_names(renamed, item, key):
+    """The names by which other rows of the same source may mean this one: "A7", or "7" for T7."""
+    for name in (_original_id(item), _clean(item["cells"].get("id", ""))):
+        if name:
+            renamed.setdefault(name.casefold(), key)
 
 
 def _kind_word(text):
@@ -385,23 +391,29 @@ def _note(parts):
     return _shorten(" | ".join(f"{label}: {text.replace('|', '/')}" for label, text in parts if text), MAX_NOTE)
 
 
-def _build_task(item, position, key, original, renamed):
-    cells, guesses = item["cells"], []
-    title = _clean(cells["title"])
+def _title_and_kind(item, original):
+    """(title without the id and kind written in front of it, the kind named there or "")."""
+    title = _clean(item["cells"]["title"])
     leading = LEADING_ID.match(title)
     if leading and leading[1].casefold() == original.casefold():
         title = title[leading.end():]
     prefix = LEADING_KIND.match(title)
-    prefix_kind = _kind_word(prefix[1] or prefix[2]) if prefix else ""
-    if prefix:
-        title = title[prefix.end():] or title
+    if not prefix:
+        return title, ""
+    return title[prefix.end():] or title, _kind_word(prefix[1] or prefix[2])
+
+
+def _build_task(item, place, key, original, renamed):
+    """A draft row and the guesses made for it. `place` is its order when the source gives none."""
+    cells, guesses = item["cells"], []
+    title, prefix_kind = _title_and_kind(item, original)
 
     kind, order = _kind_and_order(cells, title, prefix_kind)
     if not kind:
         kind = _guess_kind(title)
         guesses.append(_problem("kind_guessed", f"kind '{kind}' was guessed from the title", guess=True))
     if order is None:
-        order = position * 10
+        order = place
         if _clean(cells.get("order", "")):
             guesses.append(_problem("order_guessed", "its priority had no number, so its place in the file "
                                                      "gives the order", guess=True))
@@ -445,7 +457,7 @@ def convert(source_path, draft_path):
     ids, originals, renamed = _assign_ids(found["items"])
     built, guesses = [], {}
     for position, (item, key, original) in enumerate(zip(found["items"], ids, originals), start=1):
-        task, guesses[key] = _build_task(item, position, key, original, renamed)
+        task, guesses[key] = _build_task(item, position * 10, key, original, renamed)
         built.append(task)
     tasklist.write_new(draft, built)
     _require(_read_bytes(source) == original_bytes,
@@ -453,6 +465,121 @@ def convert(source_path, draft_path):
     report = analyse(tasklist.load(draft), guesses)
     report.update(format=found["format"], tables=found["tables"], skipped=found["skipped"])
     return report
+
+
+# ---------------------------------------------------------------- adding another list to the one in use
+
+def _own_ids(items):
+    """The id each source row gives itself, or "" when it has none that can be used. The first of a repeated id keeps it."""
+    seen, ids = set(), []
+    for item in items:
+        text = _original_id(item)
+        usable = tasklist.ID_PATTERN.fullmatch(text) and text.casefold() not in seen
+        seen.add(text.casefold())
+        ids.append(text if usable else "")
+    return ids
+
+
+def _as_stored(text):
+    """A value as the list keeps it, for comparing a source with a list."""
+    return " ".join(tasklist.safe_cell(text).split())
+
+
+def _matching_rows(items, own, tasks):
+    """For each source row the id it already has in the list, or "".
+
+    A row with an id is matched by that id only. A row without one is matched by its title, so that
+    importing the same list again does not add everything twice.
+    """
+    by_id = {key.casefold(): key for key in tasks}
+    found = [by_id.get(key.casefold(), "") if key else "" for key in own]
+    titles = {}
+    for key, task in tasks.items():
+        if key not in found:
+            titles.setdefault(_as_stored(task["title"]).casefold(), []).append(key)
+    for number, (item, key) in enumerate(zip(items, own)):
+        if not key:
+            title = _shorten(_title_and_kind(item, _original_id(item))[0], MAX_TITLE)
+            same = titles.get(_as_stored(title).casefold())
+            found[number] = same.pop(0) if same else ""
+    return found
+
+
+def _ids_for(own, matches, tasks, taken):
+    """The id each source row has in the merged list: the one it matched, its own, or the next free one."""
+    used, ids = {*taken, *filter(None, own)}, []
+    for key, match in zip(own, matches):
+        key = match or key or tasklist.next_id(tasks, used)
+        used.add(key)
+        ids.append(key)
+    return ids
+
+
+def _differences(fresh, known):
+    """What the source says differently about a task the list has. Only what the source states counts."""
+    found = [name for name in ("title", "criteria", "areas") if fresh[name] and _as_stored(fresh[name]) != _as_stored(known[name])]
+    # The list's note may have grown since, so only parts of the source that it lacks count.
+    if any(part and _as_stored(part) not in _as_stored(known["note"]) for part in fresh["note"].split(" | ")):
+        found.append("details")
+    return found
+
+
+def _append_new(book, found, taken):
+    """Append the source rows the list lacks. Returns (ids added, rows it already had)."""
+    items = found["items"]
+    own = _own_ids(items)
+    matches = _matching_rows(items, own, book.tasks)
+    ids = _ids_for(own, matches, book.tasks, taken)
+    renamed = {}
+    for item, key in zip(items, ids):
+        _remember_names(renamed, item, key)
+    renamed = {key.casefold(): key for key in book.tasks} | renamed
+    order = max((int(task["order"]) for task in book.tasks.values()), default=0)
+    new, already = [], []
+    for item, match, key in zip(items, matches, ids):
+        order += 0 if match else 10
+        task, _ = _build_task(item, order, key, _original_id(item), renamed)
+        if match:
+            known = book.tasks[match]
+            already.append({"id": match, "title": known["title"], "differs": _differences(task, known)})
+        else:
+            new.append(task)
+    return book.append(new), already
+
+
+def _what_new_rows_lack(tasks, added):
+    """(ids the source shows as finished, ids that need acceptance criteria or areas)."""
+    codes = {entry["id"]: {problem["code"] for problem in entry["problems"]}
+             for entries in analyse(tasks)["groups"].values() for entry in entries}
+    finished = [key for key in added if codes[key] & {"done", "dropped"}]
+    lacking = [key for key in added if key not in finished and not (tasks[key]["criteria"] and tasks[key]["areas"])]
+    return finished, lacking
+
+
+def merge_into(list_path, source_path, taken=()):
+    """Add to a task list what another list has and this one lacks. The source is only read.
+
+    Rows already in the list are not changed, whatever the source says. The others are appended as
+    drafts, behind everything else unless the source gives them an order. A dated copy of the list is
+    kept. Without a list yet this is the first import. `taken` are ids that must not be given out again.
+
+    Returns {"added": [{"id", "title"}], "already": [{"id", "title", "differs": [...]}],
+    "finished_in_source": [ids], "need_details": [ids], "skipped": [...]}.
+    """
+    target, source = Path(list_path), Path(source_path)
+    _require(source.resolve() != target.resolve(), "That is the list already in use. Pick the other list.")
+    if target.exists():
+        book = tasklist.TaskFile(target)
+        found = _parse_source(_read_bytes(source), source.suffix)
+        added, already = _append_new(book, found, taken)
+        skipped = found["skipped"]
+    else:
+        skipped = convert(source, target)["skipped"]
+        added, already = list(tasklist.load(target)), []
+    tasks = tasklist.load(target)
+    finished, lacking = _what_new_rows_lack(tasks, added)
+    return {"added": [{"id": key, "title": tasks[key]["title"]} for key in added], "already": already,
+            "finished_in_source": finished, "need_details": lacking, "skipped": skipped}
 
 
 # ---------------------------------------------------------------- the blockers report

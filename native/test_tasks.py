@@ -248,6 +248,32 @@ class Selecting(unittest.TestCase):
         selection = pick(*rows, activity={"A": {"stage": "parked", "work": False}})
         self.assertEqual(selection.start, ["B"])
 
+    def test_tasks_that_meet_only_in_a_shared_area_run_together(self):
+        rows = (task("A", areas="shop/ changelog.d/"), task("B", areas="web/ changelog.d/"))
+        self.assertEqual(pick(*rows).start, ["A"])  # without the setting nothing changes
+        self.assertEqual(pick(*rows, shared_areas=["changelog.d/"]).start, ["A", "B"])
+        # Also against work that is already out.
+        selection = pick(*rows, activity={"A": {"stage": "published"}}, shared_areas=["changelog.d"])
+        self.assertEqual(selection.start, ["B"])
+
+    def test_what_counts_as_meeting_only_in_a_shared_area(self):
+        shared = ["changelog.d/", "packages/*/changes"]
+        for first, second, clash in (
+                ("changelog.d/", "changelog.d/", False), ("changelog.d", "Changelog.d/", False), ("docs/", "docs/", True),
+                ("changelog.d/*.md", "changelog.d/", False), ("packages/a/changes/", "packages/a/changes/", False),
+                ("packages/a/", "packages/a/", True), ("packages/a/", "packages/a/changes/", False),
+                ("changelog.d/index.md", "changelog.d/", False),  # the other may only add
+                ("changelog.d/index.md", "changelog.d/index.md", True),  # both name it, so both may change it
+                ("changelog.d/next/", "changelog.d/next/", False), ("./", "changelog.d/", False),  # everything, which meets the shared folder only inside it
+                ("change*", "changelog.d/", False),
+                ("change*", "change*", True)):
+            with self.subTest(first=first, second=second):
+                self.assertEqual(tasks.areas_overlap([first], [second], shared), clash)
+        self.assertTrue(tasks.areas_overlap(["changelog.d/", "shop/"], ["changelog.d/", "shop/cart.py"], shared))
+        for wrong in ("changelog.d/", [""], ["../x"], [3]):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(tasks.TaskError, "shared_areas"):
+                pick(task("A"), shared_areas=wrong)
+
     def test_a_run_may_hold_more_than_the_task_names(self):
         rows = (task("A", areas="shop/"), task("B", areas="web/"))
         selection = pick(*rows, activity={"A": {"stage": "parked", "areas": ["shop/", "web/"]}})

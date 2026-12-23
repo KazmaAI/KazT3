@@ -17,6 +17,9 @@ holding up the others. Commands of kaz.py; see "Command modules" there.
 Everything is built with Git plumbing in the project's repository. The owner's branches, index and
 files are never touched. A batch's stage is proposed, published, merged, closed or replaced.
 Commands may be repeated: a step that was interrupted is finished by the next command.
+
+A batch that comes up empty is remembered with its reasons and with what they depended on. While
+none of that changes, `kaz next` says what is needed and does not ask for the same batch again.
 """
 from __future__ import annotations
 
@@ -127,9 +130,23 @@ def merge_onto(repo, tip, base, candidate):
     return tree, clashes
 
 
-def leave_out(member, why, next_step, detail=""):
+def leave_out(member, why, next_step, detail="", who="orchestrator", follow_up=False):
+    """`follow_up`: the step only closes something, so it may be offered while the work is paused."""
     return {"task": member["task"], "title": member["title"], "rev": member["rev"], "run": member["run"],
-            "candidate": member["candidate"], "why": why, "next": next_step, "detail": detail or why}
+            "ref": member.get("ref", ""),
+            "candidate": member["candidate"], "why": why, "next": next_step, "who": who, "follow_up": follow_up,
+            "detail": detail or why}
+
+
+def already_there(member, target):
+    return leave_out(member, f"Everything it changes is already in {target}.",
+                     f"Ask the owner whether to mark it done: kaz done {member['task']}", who="owner", follow_up=True)
+
+
+def has_change(repo, tip, base, candidate):
+    """Whether a commit already holds everything that base..candidate does."""
+    tree, clashes = merge_onto(repo, tip, base, candidate)
+    return not clashes and tree == repo.git("rev-parse", tip + "^{tree}")
 
 
 def rework_step(member):
@@ -153,8 +170,9 @@ def build_chain(repo, base, target, members):
                                       "Nothing to do now. It stays verified for a later batch."))
             continue
         if tree == repo.git("rev-parse", tip + "^{tree}"):
-            left.append(leave_out(one, f"Everything it changes is already in {target} or in an earlier task of this batch.",
-                                  f"If the owner agrees that it is finished, run: kaz done {one['task']}"))
+            left.append(already_there(one, target) if not chain or has_change(repo, base, one["base"], one["candidate"]) else
+                        leave_out(one, "Everything it changes is already in an earlier task of this batch.",
+                                  "Nothing to do now. It stays verified until that task is in the project."))
             continue
         message = (f"{' '.join(one['title'].split())}\n\nTask {one['task']} revision {one['rev']}. "
                    "Built, tested and independently reviewed through KazT3.")
@@ -199,13 +217,14 @@ def candidates(settings, record, repo):
         held = kaz.held_by_list(state, task)
         if held:
             left.append(leave_out(one, f"It is set aside in the list ({task_list.effective_state(task)}).",
-                                  f"When the owner wants it published: kaz resume {task['id']}"))
+                                  f"When the owner wants it published: kaz resume {task['id']}", who="owner"))
         elif task_list.signature(task) != state["signature"]:
             left.append(leave_out(one, "Its text in the list changed after it was verified.",
-                                  "Undo that change in the list, or raise rev there and prepare it again."))
+                                  "Undo that change in the list, or raise rev there and prepare it again.", who="owner"))
         elif repo.resolve(state["ref"]) != state["candidate"]:
             left.append(leave_out(one, f"Its reference {state['ref']} was moved or removed by something else.",
-                                  f"Restore it with git update-ref {state['ref']} {state['candidate']}, or prepare the task again."))
+                                  f"Restore it with git update-ref {state['ref']} {state['candidate']}, or prepare the task again.",
+                                  who="owner"))
         else:
             ready.append(one)
     return ready, left
@@ -229,7 +248,8 @@ def member_of(state):
     unproven += [f"Raised in review, accepted by the owner: {short(text, 200)}" for text in accepted]
     if not proven:
         unproven.insert(0, "No automated test ran for this task.")
-    return {"task": task["id"], "title": task["title"], "rev": task["rev"], "run": state["run"], "kind": task["kind"],
+    return {"task": task["id"], "title": task["title"], "rev": task["rev"], "run": state["run"], "ref": state["ref"],
+            "kind": task["kind"],
             "risk": task.get("risk", ""), "candidate": state["candidate"], "base": state["base"],
             "summary": short(summary), "proven": [*proven, review], "not_proven": unproven}
 
@@ -494,18 +514,22 @@ def propose(settings, record):
     chosen, repo = options(settings), kaz.Repo(settings["project"])
     ready, left = candidates(settings, record, repo)
     if not ready:
-        note_left_out(record, left)
-        return nothing_to_batch(left)
+        return came_up_empty(settings, record, chosen, repo, left)
     base = forward(settings, chosen, repo)
     own = notes(settings)  # after the look at the remote, so it is about now
     told = {"notes": own} if own else {}
     chain, more = fill(settings, chosen, repo, base, ready)
     left += more
-    chain, more = check_together(settings, chosen, repo, base, chain)
+    try:
+        chain, more = check_together(settings, chosen, repo, base, chain)
+    except Hold as exc:  # nobody can publish these now, so next must not ask for this batch again
+        refused = [leave_out(one, short(str(exc), 400), f"{exc.next} Then run: kaz batch", who=exc.who) for one in chain]
+        note_left_out(record, refused, standstill(settings, chosen, repo, refused))
+        raise
     left += more
-    note_left_out(record, left)
     if not chain:
-        return nothing_to_batch(left) | told
+        return came_up_empty(settings, record, chosen, repo, left) | told
+    note_left_out(record, left)
     classify(settings, chosen, repo, chain)
     waiting = len(ready) - len(chain) - sum(one["run"] in {r["run"] for r in ready} for one in left)
 
@@ -514,7 +538,8 @@ def propose(settings, record):
     batch = Batch(settings, record, same or new_batch_state(record, chosen, settings["target"], base, chain))
     batch.state["left_out"] = {one["run"]: one["candidate"] for one in left}  # asking again would give the same
     batch.state.update(tasks=chain, tier=tier_of(chain), checked=bool(chosen["pre_publish"]), ask=closed_before(record, chain))
-    if not same:
+    # A task that was refused before and fits now gets the event too, which ends that memory.
+    if not same or any(standing_refusal(record, one["task"], one["run"]).get("seen") for one in chain):
         batch.tell("batch", "helper", f"Combined in batch {batch.state['batch']} with {len(chain) - 1} other task(s)",
                    commit=batch.state["commit"], base=base, tier=batch.state["tier"])
     repo.git("update-ref", batch.state["ref"], batch.state["commit"])
@@ -525,12 +550,40 @@ def propose(settings, record):
     return proposal(batch, left, waiting) | told
 
 
+def came_up_empty(settings, record, chosen, repo, left):
+    """No verified task can be published. Records why, so that next says what is needed, and closes
+    the proposals: none of their tasks can be published any more."""
+    note_left_out(record, left, standstill(settings, chosen, repo, left))
+    closed = []
+    for state in record.batches("proposed"):
+        close(Batch(settings, record, state), why_gone(state["tasks"], left))
+        closed.append(state["batch"])
+    answer = nothing_to_batch(left)
+    return answer | ({"closed_batches": closed} if closed else {})
+
+
+def why_gone(members, left):
+    """One sentence for each task of a proposal."""
+    found = {one["run"]: one["why"] for one in left}
+    return " ".join(f"{one['task']}: {found.get(one['run'], 'It is no longer verified and wanted.')}" for one in members)
+
+
+def close(batch, why):
+    batch.state["closed_because"] = why
+    batch.tell("closed", "helper", f"Proposed batch {batch.state['batch']} was closed, nothing was published: {short(why)}")
+    withdraw(batch, "closed")
+
+
 def replace(batch):
+    withdraw(batch, "replaced")
+
+
+def withdraw(batch, stage):
     """Give up a proposal. If publishing it was interrupted, its branch must not stay behind."""
     if batch.state["pushing"]:
         with contextlib.suppress(Hold):
             batch.remote.delete(batch.state["branch"], batch.state["commit"])
-    batch.end("replaced")
+    batch.end(stage)
     batch.save()
 
 
@@ -562,11 +615,48 @@ def last_left_out(record, one):
     return events[-1]["data"] if events else None
 
 
-def note_left_out(record, left):
+def standing_refusal(record, key, run):
+    """What was recorded when a batch last left this run out, or {} when a batch has taken it since."""
+    events = [e for e in record.events(task=key, kinds=("left_out", "batch")) if e["run"] == run]
+    return events[-1]["data"] if events and events[-1]["kind"] == "left_out" else {}
+
+
+def circumstances(settings, chosen, repo, tasks, key, ref):
+    """What a refusal to publish a task depended on: the target branch, the candidate, the task in the list
+    and the check before publishing. Reads this computer only, so that next can compare without asking the remote."""
+    target = settings["target"]
+    names = (f"refs/heads/{target}", f"refs/remotes/{chosen['remote']}/{target}", kaz.target_ref(settings), ref)
+    task = tasks.get(key)
+    return {"refs": [repo.resolve(name) for name in names], "check": chosen["pre_publish"],
+            "list": [task_list.signature(task), task_list.effective_state(task)] if task else []}
+
+
+def standstill(settings, chosen, repo, left):
+    """{run: circumstances} for tasks left out for reasons of their own, not because of what else was in the batch."""
+    tasks = task_list.load(settings["tasks"])
+    return {one["run"]: circumstances(settings, chosen, repo, tasks, one["task"], one["ref"]) for one in left}
+
+
+def note_left_out(record, left, seen=()):
+    """`seen` is the standstill of those that would be refused again as things are."""
     for one in left:
-        if (last_left_out(record, one) or {}).get("why") != one["why"]:
+        data = {key: one[key] for key in ("candidate", "why", "detail", "next", "who", "follow_up")}
+        data["seen"] = dict(seen).get(one["run"])
+        known = standing_refusal(record, one["task"], one["run"])
+        if any(known.get(name) != data[name] for name in ("candidate", "why", "seen")):
             record.write([rec.event("left_out", "helper", short(one["why"]), task=one["task"], rev=one["rev"], run=one["run"],
-                                    data={key: one[key] for key in ("candidate", "why", "detail")})])
+                                    data=data)])
+
+
+def still_refused(settings, chosen, repo, record, tasks, waiting):
+    """{task: what was recorded} for verified tasks that kaz batch would refuse again, because nothing has changed."""
+    found = {}
+    for key in waiting:
+        state = record.runs(key)[-1]
+        data = standing_refusal(record, key, state["run"])
+        if data.get("seen") and data["seen"] == circumstances(settings, chosen, repo, tasks, key, state["ref"]):
+            found[key] = data
+    return found
 
 
 def shown_left_out(left):
@@ -574,8 +664,11 @@ def shown_left_out(left):
 
 
 def nothing_to_batch(left):
+    who, step = "orchestrator", "Follow the next step of each task left out." if left else "Run: kaz next"
+    if len(left) == 1:
+        who, step = left[0]["who"], left[0]["next"]
     return {"stage": "nothing", "outcome": "No verified task can be published now.", "left_out": shown_left_out(left),
-            "who_next": "orchestrator", "next": "Follow the next step of each task left out." if left else "Run: kaz next"}
+            "who_next": who, "next": step}
 
 
 def proposal(batch, left, waiting):
@@ -643,8 +736,17 @@ def pr_text(batch):
 
 def publish(batch, args):
     state = batch.state
+    if state.get("closed_because"):
+        refuse_closed(state)
     if state["stage"] != "proposed":
         return already_published(batch)
+    # Once the branch is pushed, the target may rightly have the change: sync reads that from the pull request.
+    gone = [] if state["pushing"] else unpublishable(batch)
+    if len(gone) == len(state["tasks"]):
+        note_left_out(batch.record, gone, standstill(batch.settings, batch.chosen, batch.repo, gone))
+        close(batch, why_gone(state["tasks"], gone))
+        refuse_closed(state)
+    refuse_gone(gone)
     approve(batch, args.owner_said or "")
     require_still_verified(batch)
     title, body = pr_text(batch)
@@ -676,6 +778,12 @@ def publish(batch, args):
     return already_published(batch)
 
 
+def refuse_closed(state):
+    tasks = ", ".join(one["task"] for one in state["tasks"])
+    raise Hold(f"{tasks} can no longer be published as proposed, so batch {state['batch']} was closed and nothing was published. "
+               f"{state['closed_because']}", "Run: kaz next", "orchestrator")
+
+
 def already_published(batch):
     state = batch.state
     if state["stage"] == "published":
@@ -698,14 +806,35 @@ def approve(batch, words):
         batch.tell("decision", "owner", f"Publishing batch {state['batch']} approved: {short(words)}", reason=words)
 
 
-def require_still_verified(batch):
-    """Between the proposal and the push a task may have been dropped, sent back or changed in the list."""
+def unverified(batch):
+    """The tasks of a proposal that are no longer verified and wanted as they were proposed."""
     ready, left = candidates(batch.settings, batch.record, batch.repo)
     current = {(one["run"], one["candidate"]) for one in ready}
-    gone = [one["task"] for one in batch.state["tasks"] if (one["run"], one["candidate"]) not in current]
-    why = " ".join(f"{one['task']}: {one['why']}" for one in left if one["task"] in gone)
-    require(not gone, f"{', '.join(gone)} can no longer be published as proposed. {why}".strip(),
+    found = {one["run"]: one for one in left}
+    return [found.get(one["run"]) or leave_out(one, "It is no longer verified and wanted.", "Run: kaz batch")
+            for one in batch.state["tasks"] if (one["run"], one["candidate"]) not in current]
+
+
+def unpublishable(batch):
+    """The tasks of a proposal that publishing would be wrong for now, as left out."""
+    gone = unverified(batch)
+    state, target = batch.state, forward(batch.settings, batch.chosen, batch.repo)
+    if target != state["base"]:
+        lost = {one["run"] for one in gone}
+        gone += [already_there(one, state["target"]) for one in state["tasks"]
+                 if one["run"] not in lost and has_change(batch.repo, target, one["before"], one["commit"])]
+    return gone
+
+
+def refuse_gone(gone):
+    why = " ".join(f"{one['task']}: {one['why']}" for one in gone)
+    require(not gone, f"{', '.join(one['task'] for one in gone)} can no longer be published as proposed. {why}",
             "Run kaz batch for a new proposal.", "orchestrator")
+
+
+def require_still_verified(batch):
+    """Between the proposal and the push a task may have been dropped, sent back or changed in the list."""
+    refuse_gone(unverified(batch))
     require(batch.repo.resolve(batch.state["ref"]) == batch.state["commit"], f"Reference {batch.state['ref']} was moved.",
             "Run kaz batch for a new proposal.", "orchestrator")
 
@@ -1161,12 +1290,30 @@ def open_items(settings, record, tasks, waiting, idle):
     chosen = options(settings)
     found = [published_item(Batch(settings, record, state)) for state in record.batches("published")]
     proposed = record.batches("proposed")
-    if batch_is_due(record, chosen, proposed, waiting, idle):
-        found.append(guidance.item(f"{len(waiting)} verified task(s) can be published together.", "orchestrator", "Run: kaz batch",
-                                   batch_full=len(waiting) >= chosen["batch_size"]))
-    else:
-        found += [proposed_item(chosen, state) for state in proposed if set(waiting) & {one["task"] for one in state["tasks"]}]
+    refused = still_refused(settings, chosen, kaz.Repo(settings["project"]), record, tasks, waiting) if waiting else {}
+    found += refused_items(refused)
+    free = [key for key in waiting if key not in refused]
+    if batch_is_due(record, chosen, proposed, free, idle):
+        found.append(guidance.item(f"{len(free)} verified task(s) can be published together.", "orchestrator", "Run: kaz batch",
+                                   batch_full=len(free) >= chosen["batch_size"]))
+        return found
+    for state in proposed:
+        names = {one["task"] for one in state["tasks"]}
+        if set(free) & names:
+            found.append(proposed_item(chosen, state))
+        elif not set(waiting) & names:  # done, set aside or dropped since: kaz batch closes it
+            found.append(guidance.item(f"Nothing in proposed batch {state['batch']} can be published any more.", "orchestrator",
+                                       "Run: kaz batch"))
     return found
+
+
+def refused_items(refused):
+    """One item for each reason and step, naming every task it holds."""
+    grouped = {}
+    for key, data in refused.items():
+        grouped.setdefault((data["why"], data["next"], data["who"], data["follow_up"]), []).append(key)
+    return [guidance.item(f"{', '.join(keys)} cannot be published: {why}", who, step, **({"follow_up": True} if follow_up else {}))
+            for (why, step, who, follow_up), keys in grouped.items()]
 
 
 def batch_is_due(record, chosen, proposed, waiting, idle):
@@ -1191,20 +1338,25 @@ def proposed_item(chosen, state):
 
 
 def published_item(batch):
+    """What is open about a pull request. All of it finishes work, so it is followed up while paused too."""
     state, memory = batch.state, batch.state["ci"]
     names, left, number = ", ".join(one["task"] for one in state["tasks"]), minutes_left(state), f"--batch {state['batch']}"
     look = f"Run: kaz ci {number}"
+
+    def item(what, who, step, **more):
+        return guidance.item(what, who, step, follow_up=True, **more)
+
     if memory["state"] == "green" and may_merge_alone(batch):
-        return guidance.item(f"CI is green for {names}.", "orchestrator", f"Run: kaz merge {number}")
+        return item(f"CI is green for {names}.", "orchestrator", f"Run: kaz merge {number}")
     if memory["state"] == "green":
-        return guidance.item(f"CI is green for {names}, and the owner has not said whether to merge.", "owner",
-                             f"If they agree, run: kaz merge {number} --owner-said TEXT")
+        return item(f"CI is green for {names}, and the owner has not said whether to merge.", "owner",
+                    f"If they agree, run: kaz merge {number} --owner-said TEXT")
     if memory.get("asked_owner"):
-        return guidance.item(f"The pull request with {names} waits for the owner: {memory['asked_owner']}", "owner",
-                             f"To see what to ask, run: kaz ci {number}")
+        return item(f"The pull request with {names} waits for the owner: {memory['asked_owner']}", "owner",
+                    f"To see what to ask, run: kaz ci {number}")
     if left:
-        return guidance.item(f"CI is checking {names}.", "orchestrator", f"Look again in {left} minutes. {look}", look_again_minutes=left)
-    return guidance.item(f"The pull request with {names} is open.", "orchestrator", f"It is time to look at CI. {look}")
+        return item(f"CI is checking {names}.", "orchestrator", f"Look again in {left} minutes. {look}", look_again_minutes=left)
+    return item(f"The pull request with {names} is open.", "orchestrator", f"It is time to look at CI. {look}")
 
 
 def keep_folder(settings, record, name):

@@ -1516,13 +1516,14 @@ def open_items(settings, record, tasks, waiting, idle):
     current, found = open_run_of(runs), []
     if current:
         who, step = after_status(runs, 0)
-        found.append(guidance.item("SCOUT has instructions." if who == "orchestrator" else "SCOUT is reading.", who, step))
+        found.append(guidance.item("SCOUT has instructions." if who == "orchestrator" else "SCOUT is reading.", who, step,
+                                   follow_up=True))
     remaining = left_to_scout(tasks, runs, draft_path(settings, None))
     if remaining and not current and scout_role(settings)["providerInstanceId"] not in workers.limited(record):
         found.append(guidance.item(f"{plural(len(remaining), 'draft')} cannot run without details.", "orchestrator",
                                    "Run: kaz scout-prepare"))
     found += [guidance.item(f"The owner has not answered SCOUT's proposal for {plural(len(not_accepted(state)), 'task')}.", "owner",
-                            accept_step(run_id)) for run_id, state in runs.items() if not_accepted(state)]
+                            accept_step(run_id), follow_up=True) for run_id, state in runs.items() if not_accepted(state)]
     return found
 
 

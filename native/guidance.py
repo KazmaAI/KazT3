@@ -49,7 +49,13 @@ def step_for(task, result, facts=None):
 # ---------------------------------------------------------------- everything that is open
 
 def item(what, who, step, **more):
+    """One open thing. follow_up=True: it finishes something and starts nothing, so it is also shown while paused."""
     return {"what": what, "who_next": who, "next": step, **more}
+
+
+def cancel_item(row, command):
+    return item(f"Cancel the {row['role'].upper()} worker of {row['task']} ({row['worker_ref']}) if it is still running.",
+                "orchestrator", f"When it has ended, run: {command}")
 
 
 def run_items(record, held):
@@ -65,12 +71,13 @@ def run_items(record, held):
         role = state["stage"]
         command = f"kaz {kaz.AFTER[role]} --run {run_id}"
         if state["recheck"] or state["todo"]:
-            now.append(item(f"{key} waits for the helper, not for a worker.", "orchestrator", f"Run: {command}"))
+            now.append(item(f"{key} waits for the helper, not for a worker.", "orchestrator", f"Run: {command}", follow_up=True))
         elif worker and not worker["ref"]:
             now.append(item(f"The {role.upper()} worker of {key} has not been started.", "orchestrator",
-                            f"Run: kaz status --task {key}, and send its worker_message to {role.upper()}"))
+                            f"Run: kaz status --task {key}, and send its worker_message to {role.upper()}", follow_up=True))
         elif worker:
-            later.append(item(f"{role.upper()} is working on {key} ({worker['ref']}).", role, f"When it has ended, run: {command}"))
+            later.append(item(f"{role.upper()} is working on {key} ({worker['ref']}).", role, f"When it has ended, run: {command}",
+                              follow_up=True))
     return now, later
 
 
@@ -78,9 +85,13 @@ def owner_items(tasks, facts, picked):
     rows = [(tasks[key], result) for key, result in picked.status.items() if result["status"] in ("owner", "incomplete", "draft")]
     found = []
     for task, result in rows:
-        who, step = step_for(task, result, facts.get(task["id"]))
+        known = facts.get(task["id"], {})
+        who, step = step_for(task, result, known)
         if who == "owner":
-            found.append(item(f"{task['id']} {task['title']}: {result['reason']}", who, step, task=task["id"]))
+            # A run that waits for the owner was under way; the rest would start something.
+            stopped_work = known.get("stage") == "parked" and not known.get("dropped")
+            found.append(item(f"{task['id']} {task['title']}: {result['reason']}", who, step, task=task["id"],
+                              **({"follow_up": True} if stopped_work else {})))
     return found
 
 
@@ -103,7 +114,8 @@ def module_items(settings, record, tasks, waiting, idle):
             try:
                 yield from module.open_items(settings, record, tasks, waiting, idle)
             except kaz.Hold as exc:  # wrong settings for one module must not hide the rest
-                yield item(f"The settings for {name} are wrong: {exc}.", "owner", "The owner corrects them. Then run: kaz check")
+                yield item(f"The settings for {name} are wrong: {exc}.", "owner", "The owner corrects them. Then run: kaz check",
+                           follow_up=True)
 
 
 def nothing_open(tasks):
@@ -130,6 +142,15 @@ def next_step(tasks, start, items):
         return "owner", ("Nothing can go on without the owner. Tell them what is in `open`, once. "
                          f"First: {first['what']} {first['next']}.{more}")
     return first["who_next"], f"Nothing new can start. {first['what']} {first['next']}"
+
+
+def paused_step(items):
+    """The one thing to do while nothing new may start."""
+    if not items:
+        return "owner", ("The owner has paused the work and nothing is under way. Start nothing until they say so and you run: "
+                         "kaz continue")
+    first = items[0]
+    return first["who_next"], f"The owner has paused the work, so start nothing new. Still under way: {first['what']} {first['next']}"
 
 
 # ---------------------------------------------------------------- a run that waits for the owner
