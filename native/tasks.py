@@ -12,12 +12,13 @@ Public API
   eligible(tasks, activity, ...)       what can start now, and why everything else cannot
   overview(tasks, activity, ...)       the same as plain text
   effective_state(task, today)         the state after postpone dates are applied
-  TaskFile(path)                       postpone, resume, move, skip, set_state, mark_done
+  TaskFile(path)                       postpone, resume, move, skip, set_state, mark_done, add, edit
+  next_id(tasks, taken)                a free id that looks like the others in the list
   write_new(path, tasks)               create a list, never over an existing file
 
 Activity (all keys but "stage" are optional):
   {task_id: {"stage": "running" | "parked" | "verified" | "published" | "merged",
-             "reason": "what the owner must decide",   # parked
+             "reason": "what the owner must decide",   # parked; running: what happens there now
              "work": True,                             # parked: unfinished changes exist
              "areas": ["shop/"]}}                      # if the run may touch more than the task says
   running = a worker is on it; parked = stopped for the owner; verified = checked, not yet
@@ -265,11 +266,14 @@ def ordered(tasks):
 
 
 def _area(entry):
-    """(literal part, is it a pattern). A pattern is only trusted up to its first wildcard."""
+    """(literal part, is it a pattern). A pattern is only trusted up to its first wildcard.
+
+    Only * and ? are wildcards, as in the helper: a folder may really be called [id].
+    """
     path = entry.replace("\\", "/").casefold()
     while path.startswith("./"):
         path = path[2:]
-    wildcard = re.search(r"[*?\[]", path)
+    wildcard = re.search(r"[*?]", path)
     if wildcard:
         return path[:wildcard.start()], True
     return path.rstrip("/"), False
@@ -352,7 +356,7 @@ def _own_status(task, facts, resumed):
     if stage == "merged":
         return _result("done", "Done.")
     if stage == "running":
-        return _result("running", "A worker is on it now.")
+        return _result("running", facts.get("reason") or "A worker is on it now.")
     if task["state"] == "done":
         return _result("done", "Done.")
     if stage == "verified":
@@ -395,8 +399,11 @@ def _prerequisites(tasks, roots):
     return found
 
 
-def eligible(tasks, activity=None, settings=None, today=None):
-    """Say for every task whether it can start now and, if not, why."""
+def eligible(tasks, activity=None, settings=None, today=None, blocked=""):
+    """Say for every task whether it can start now and, if not, why.
+
+    `blocked` is a reason why nothing at all can start now, although some tasks are ready for it.
+    """
     activity = activity or {}
     _check_activity(activity)
     parallel, features_wait = _options(settings or {})
@@ -449,7 +456,9 @@ def eligible(tasks, activity=None, settings=None, today=None):
         key = task["id"]
         clash = next((other["id"] for other in chosen
                       if areas_overlap(task["areas"].split(), other["areas"].split())), None)
-        if clash:
+        if blocked:
+            status[key] = _result("queued", blocked)
+        elif clash:
             status[key] = _result("queued", f"Would change the same files as {clash}, which starts first.")
         elif len(chosen) >= free:
             status[key] = _result("queued", f"Ready. Waits for a free worker (at most {parallel} at a time).")
@@ -461,9 +470,9 @@ def eligible(tasks, activity=None, settings=None, today=None):
     return Selection({task["id"]: status[task["id"]] for task in queue}, [task["id"] for task in chosen], resumed)
 
 
-def overview(tasks, activity=None, settings=None, today=None, limit=20):
+def overview(tasks, activity=None, settings=None, today=None, limit=20, blocked=""):
     """A plain summary an assistant can pass on to the owner."""
-    picked = eligible(tasks, activity, settings, today)
+    picked = eligible(tasks, activity, settings, today, blocked)
     counts = Counter(task["state"] for task in tasks.values())
     summary = ", ".join(f"{counts[state]} {state}" for state in STATES if counts[state])
     lines = [f"Tasks: {len(tasks)}" + (f" ({summary})" if summary else "")]
@@ -484,6 +493,42 @@ def overview(tasks, activity=None, settings=None, today=None, limit=20):
         if not ids:
             lines.append("- nothing")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- new tasks and places in the queue
+
+def next_id(tasks, taken=()):
+    """A free id in the pattern most ids of the list have, such as T014 after T013.
+
+    `taken` are ids that were used before and are no longer in the list: their story must not get mixed up.
+    """
+    used = {key.casefold() for key in (*tasks, *taken)}
+    numbered = [found.groups() for key in tasks if (found := re.fullmatch(r"(.*?)([0-9]+)", key))]
+    prefix = Counter(prefix for prefix, _ in numbered).most_common(1)[0][0] if numbered else "T"
+    digits = [number for other, number in numbered if other == prefix]
+    width = max(map(len, digits), default=3)
+    number = max(map(int, digits), default=0) + 1
+    while f"{prefix}{number:0{width}}".casefold() in used:
+        number += 1
+    return f"{prefix}{number:0{width}}"
+
+
+def _numbers(queue, index, task_id):
+    """{id: order} that puts a task at this place of a queue it is not in, changing as few rows as possible."""
+    if index == len(queue):
+        return {task_id: int(queue[-1]["order"]) + 10 if queue else 10}
+    low = int(queue[index - 1]["order"]) if index else -1
+    high = int(queue[index]["order"])
+    if high - low >= 2:
+        return {task_id: (low + high + 1) // 2}
+    last = max(low + 1, high)  # no free number between the neighbours, so push the following tasks down
+    numbers = {task_id: last}
+    for following in queue[index:]:
+        if int(following["order"]) > last:
+            break
+        last += 1
+        numbers[following["id"]] = last
+    return numbers
 
 
 # ---------------------------------------------------------------- writing
@@ -590,11 +635,11 @@ class TaskFile:
         _require(task_id in self.tasks, f"There is no task {task_id} in the list.")
         return self.tasks[task_id]
 
-    def _compose(self, updates, replace):
+    def _compose(self, updates, replace, added=()):
         document = self._document
         header = document.header
         changed_fields = {name for fields in updates.values() for name, value in fields.items() if value}
-        changed_fields |= {name for rows in replace.values() for task in rows
+        changed_fields |= {name for rows in (*replace.values(), added) for task in rows
                            for name, value in task.items() if value}
         widen = not changed_fields <= set(header)  # an older list without the until and note columns
         if widen:
@@ -616,6 +661,9 @@ class TaskFile:
                                     for name, cell in zip(header, padded)], _ending(raw)))
             else:
                 parts.append(raw)
+        if added and not _ending(parts[-1]):
+            parts.append(default_end)
+        parts += [_line([_safe_cell(task.get(name, "")) for name in header], default_end) for task in added]
         return (codecs.BOM_UTF8 if document.bom else b"") + "".join(parts).encode()
 
     def rewrite(self, updates=None, replace=None, out=None):
@@ -636,15 +684,55 @@ class TaskFile:
         changed = [*updates, *replace]
         if out is not None:
             _create(out, data)
-        elif data != self._data:
-            with _lock(self.path):
-                _require(_read_bytes(self.path) == self._data,
-                         "The task list changed after it was read (perhaps saved in a spreadsheet). "
-                         "Nothing was written. Read it again and repeat the change.")
-                _backup(self.path, self._data)
-                _replace_file(self.path, data)
-            self._open(data)
+        else:
+            self._save(data)
         return changed
+
+    def _save(self, data):
+        if data == self._data:
+            return
+        with _lock(self.path):
+            _require(_read_bytes(self.path) == self._data,
+                     "The task list changed after it was read (perhaps saved in a spreadsheet). "
+                     "Nothing was written. Read it again and repeat the change.")
+            _backup(self.path, self._data)
+            _replace_file(self.path, data)
+        self._open(data)
+
+    def add(self, task, *, after=None, before=None):
+        """Append a new row. Its place in the queue is the end of its kind, or beside another task."""
+        task = dict.fromkeys(FIELDS, "") | {"rev": "1", "state": "draft"} | task
+        key = task["id"]
+        _require(key.casefold() not in {other.casefold() for other in self.tasks}, f"The id {key} is already used in the list.")
+        unknown = [dep for dep in task["depends"].split() if dep not in self.tasks]
+        _require(not unknown, f"{key} depends on {', '.join(unknown)}, which is not in the list.")
+        numbers = self._place_of_new(task, after, before)
+        task["order"] = str(numbers.pop(key))
+        updates = {other: {"order": str(number)} for other, number in numbers.items()}
+        data = self._compose(updates, {}, [task])
+        parse(data)
+        self._save(data)
+        return [key, *updates]
+
+    def _place_of_new(self, task, after, before):
+        queue = [other for other in ordered(self.tasks) if (other["kind"] == "new") == (task["kind"] == "new")]
+        anchor = after or before
+        if not anchor:
+            return _numbers(queue, len(queue), task["id"])
+        place = next((n for n, other in enumerate(queue) if other["id"] == self._task(anchor)["id"]), None)
+        if place is None and after and task["kind"] == "new":
+            return _numbers(queue, 0, task["id"])  # every new feature comes after every fix anyway
+        _require(place is not None, "Fixes and unfinished work always come before new features, so this cannot be placed "
+                                    f"{'after' if after else 'before'} {anchor}.")
+        return _numbers(queue, place + bool(after), task["id"])
+
+    def edit(self, task_id, changes):
+        """Change what a task says. Another scope raises its revision, because earlier work no longer answers it."""
+        task = self._task(task_id)
+        changes = {name: value for name, value in changes.items() if value != task[name]}
+        if task["state"] != "draft" and "rev" not in changes and signature(task | changes) != signature(task):
+            changes["rev"] = str(int(task["rev"]) + 1)
+        return self.rewrite({task_id: changes}) if changes else []
 
     def set_state(self, task_id, state):
         task = self._task(task_id)
@@ -701,19 +789,7 @@ class TaskFile:
         previous = queue[index - 1] if index else None
         if _queue_key(task) < _queue_key(other) and (not previous or _queue_key(previous) < _queue_key(task)):
             return []
-        low = int(previous["order"]) if previous else -1
-        high = int(other["order"])
-        if high - low >= 2:
-            numbers = {task_id: (low + high + 1) // 2}
-        else:  # no free number between the neighbours, so push the following tasks down
-            last = max(low + 1, high)
-            numbers = {task_id: last}
-            for following in queue[index:]:
-                if int(following["order"]) > last:
-                    break
-                last += 1
-                numbers[following["id"]] = last
-        return self.rewrite({key: {"order": str(number)} for key, number in numbers.items()})
+        return self.rewrite({key: {"order": str(number)} for key, number in _numbers(queue, index, task_id).items()})
 
 
 # ---------------------------------------------------------------- command line

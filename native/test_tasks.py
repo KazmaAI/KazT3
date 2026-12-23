@@ -34,6 +34,14 @@ def pick(*rows, activity=None, **settings):
     return tasks.eligible(listing(*rows), activity, settings, TODAY)
 
 
+class NextId(unittest.TestCase):
+    def test_it_looks_like_the_others(self):
+        for ids, expected in (([], "T001"), (["T001", "T002"], "T003"), (["KX-9", "KX-10", "T1"], "KX-11"), (["B07", "B08a"], "B08"),
+                              (["alpha"], "T001"), (["T099"], "T100")):
+            self.assertEqual(tasks.next_id(dict.fromkeys(ids)), expected, ids)
+        self.assertEqual(tasks.next_id({"T001": {}}, taken=["t002", "T003"]), "T004")
+
+
 class FileCase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -49,6 +57,49 @@ class FileCase(unittest.TestCase):
 
     def backups(self):
         return sorted(self.folder.glob("tasks.csv.*.bak"))
+
+
+class Adding(FileCase):
+    def queue(self):
+        return [(t["id"], t["order"]) for t in tasks.ordered(tasks.load(self.path))]
+
+    def add(self, key, kind="fix", **place):
+        return tasks.TaskFile(self.path).add({"id": key, "title": "New", "kind": kind}, **place)
+
+    def test_a_row_is_appended_and_the_others_keep_their_text(self):
+        self.raw('A,"Title, one",fix,10,1,ready,a/,Works,,,,,,,', "B,Two,new,10,1,ready,b/,Works,,,,,,,", end="\r\n")
+        before = self.path.read_bytes()
+        self.assertEqual(self.add("C"), ["C"])
+        self.assertTrue(self.path.read_bytes().startswith(before))
+        self.assertEqual(tasks.load(self.path)["C"], dict.fromkeys(tasks.FIELDS, "") | {
+            "id": "C", "title": "New", "kind": "fix", "order": "20", "rev": "1", "state": "draft"})
+        self.assertEqual(self.backups()[0].read_bytes(), before)
+
+    def test_a_list_without_a_last_line_end_or_the_later_columns(self):
+        self.path.write_text(",".join(tasks.REQUIRED_FIELDS) + "\nA,Title,fix,10,1,ready,a/,Works,,,,,", encoding="utf-8")
+        self.add("C")
+        self.assertEqual(self.queue(), [("A", "10"), ("C", "20")])
+
+    def test_places(self):
+        self.write(task("A", order="10"), task("B", order="11"), task("D", order="30"), task("N", kind="new", order="5"))
+        self.assertEqual(self.add("C", after="B"), ["C"])
+        self.assertEqual(self.add("E", after="A"), ["E", "B"])  # no number is free, so B moves
+        self.assertEqual(self.add("F", before="A"), ["F"])
+        self.assertEqual(self.add("M", "new", after="D"), ["M"])  # every new feature comes after every fix
+        self.assertEqual([key for key, _ in self.queue()], ["F", "A", "E", "B", "C", "D", "M", "N"])
+        with self.assertRaisesRegex(tasks.TaskError, "always come before"):
+            self.add("X", after="N")
+
+    def test_an_edit_raises_the_revision_only_when_the_scope_changes(self):
+        self.write(task("A"), task("D", state="draft"))
+        book = tasks.TaskFile(self.path)
+        book.edit("A", {"note": "Soon"})
+        self.assertEqual(book.tasks["A"]["rev"], "1")
+        self.assertEqual(book.edit("A", {"title": "Other"}), ["A"])
+        self.assertEqual(book.tasks["A"]["rev"], "2")
+        self.assertEqual(book.edit("A", {"title": "Other"}), [])
+        book.edit("D", {"title": "Other"})
+        self.assertEqual(book.tasks["D"]["rev"], "1")
 
 
 class Reading(FileCase):
@@ -234,9 +285,12 @@ class Selecting(unittest.TestCase):
     def test_area_overlap(self):
         overlapping = [("shop/", "shop/cart.py"), ("Shop", "shop/x"), ("shop\\cart.py", "shop/"),
                        ("./shop", "shop"), ("*.py", "docs/"), ("shop/*.py", "shop/"),
-                       ("shop/*.py", "shop/sub/a.txt"), ("web/**", "web/a/*.ts"), ("*", "anything")]
+                       ("shop/*.py", "shop/sub/a.txt"), ("web/**", "web/a/*.ts"), ("*", "anything"),
+                       ("app/[id]/", "app/[id]/page.js"), ("app/[id]/*.js", "app/[id]/")]
         apart = [("shop/", "shopping/"), ("shop/cart.py", "shop/cart.pyc"), ("shop/*.py", "web/"),
-                 ("web/*.ts", "docs/*.md")]
+                 ("web/*.ts", "docs/*.md"),
+                 # Brackets are part of a name, as in kaz.matches, not a choice of letters.
+                 ("app/[id]/", "app/i/page.js"), ("app/[id]/", "app/[slug]/"), ("app/[id]/*.js", "app/i/")]
         for a, b in overlapping:
             self.assertTrue(tasks.areas_overlap([a], [b]), (a, b))
             self.assertTrue(tasks.areas_overlap([b], [a]), (b, a))
