@@ -62,7 +62,7 @@ ACCESS_CHOICES = {"full-access": "Full access", "auto": "Auto", "auto-accept-edi
 MODEL_SUGGESTIONS = {
     "claudeAgent": ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2",
                     "claude-sonnet-5-5", "claude-opus-5-5"],
-    "codex": ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-luna"],
+    "codex": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-luna"],
     "antigravity": ["gemini-3.8-flash", "gemini-4-argon", "gemini-4-carbon"],
 }
 EFFORT_OPTION = {"claudeAgent": "effort", "codex": "reasoningEffort"}

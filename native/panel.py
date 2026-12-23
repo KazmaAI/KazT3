@@ -2266,7 +2266,7 @@ class App:
         root.configure(background=PAGE)
         root.report_callback_exception = self.crash
         self.build_shell()
-        self.start(Path(home) if home else logic.read_pointer(self.env))
+        self.start(Path(home) if home else logic.read_pointer(self.env), asked=bool(home))
 
     def reset(self):
         """Forget everything about one KazT3 folder."""
@@ -2365,7 +2365,7 @@ class App:
 
     # ------------------------------------------------------------ moving around
 
-    def start(self, home):
+    def start(self, home, asked=False):
         """Open the finished setup of a folder, or the wizard where it was left."""
         if home:
             try:
@@ -2382,6 +2382,8 @@ class App:
                 self.cfg = logic.with_home(self.cfg, home)
                 self.show_wizard(min(setup["confirmed"].get("reached", 3), len(STEPS) - 1))
                 return self.say("Welcome back. Your answers so far were kept.", "info")
+            if asked:  # a new folder named on the command line: the wizard offers it instead of its own suggestion
+                self.cfg = logic.with_home(self.cfg, home)
         self.show_wizard()
 
     def open_home(self, home, announce=True):

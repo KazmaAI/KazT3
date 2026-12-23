@@ -212,8 +212,19 @@ class Prepare(Case):
         self.assertNotIn("CLAUDE.md", brief)  # the project has none
         data = json.loads(brief.split("Tasks to examine (data):\n")[1].split("\n\nOther tasks")[0])
         self.assertEqual([row["id"] for row in data], ["T001", "T006", "T003"])
+        self.assertIn("Git history, other branches", brief)
+        self.assertIn("Never a commit, a branch or a command", brief)
+
+    def test_copy_has_the_files_and_no_history(self):
+        git(self.project, "branch", "unmerged-work")
+        self.prepare()
         self.assertEqual(git(self.copy, "remote"), "")
-        self.assertEqual(git(self.copy, "rev-parse", "HEAD"), git(self.project, "rev-parse", "main"))
+        self.assertEqual(git(self.copy, "for-each-ref"), "")  # no commit, no branch of the project
+        self.assertEqual(git(self.copy, "count-objects"), "0 objects, 0 kilobytes")
+        listed = git(self.project, "ls-tree", "-r", "--name-only", "main").splitlines()
+        self.assertTrue(listed and all((self.copy / name).is_file() for name in listed))
+        self.assertEqual(scout.changed_by_worker({"project": str(self.project)}, {"copy": str(self.copy), "base": git(
+            self.project, "rev-parse", "main")}), [])
 
     def test_repeating_prepare_starts_nothing_new(self):
         first = self.prepare()

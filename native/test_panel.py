@@ -1491,6 +1491,22 @@ class WindowTests(Case):
         self.assertEqual(app.view.key, "parts")
         self.assertEqual(self.errors, [])
 
+    def test_a_new_folder_named_at_start_is_the_one_the_wizard_offers(self):
+        import panel
+        root = tk_root()
+        self.addCleanup(root.destroy)
+        wanted = self.root / "named-home"
+        app = panel.App(root, self.env, home=str(wanted), threaded=False)
+        root.update()
+        self.assertEqual(app.view.key, "parts")  # still the first step of the wizard
+        self.assertEqual(Path(app.cfg["home"]), wanted)
+        self.assertFalse(wanted.exists())  # nothing is created before the owner confirms the folder
+
+    def test_the_suggested_build_model_is_the_newest(self):
+        roles = logic.default_roles({"codex": "codex", "claudeAgent": "claudeAgent"})
+        self.assertEqual(roles["build"]["model"], logic.MODEL_SUGGESTIONS["codex"][0])
+        self.assertEqual(logic.MODEL_SUGGESTIONS["codex"][0], "gpt-6.3-astra")
+
     def test_a_whole_setup_and_every_tab(self):
         project = make_project(self.root)
         source = self.root / "bakery-plans.md"
