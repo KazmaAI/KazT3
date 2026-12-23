@@ -1,6 +1,6 @@
 # Setting up the Orchestrator in T3
 
-For T3 Code v0.1.17 on the desktop. Nothing here has been run live yet.
+For T3 Code v0.1.17 on the desktop. The current instructions and helper have not had a live run yet.
 
 **Start with the launcher.** Double-click `kazt3.cmd`. The setup window writes the settings and
 task list into `<home>`, and its **Orchestrator** step does most of what follows with buttons (copy
@@ -35,9 +35,13 @@ Orchestrator behaves. Four layers stop it:
 What you cannot switch off: T3's own built-in guidance to every agent (`orchestrator.md`
 overrides the parts that conflict), and any machine-wide or organisation-managed Claude settings.
 
-**This protects the Orchestrator only.** BUILD and CHECK run on your ordinary provider instances
-and load your personal instruction files. If you do not want that, give them their own profiles
+**This protects the Orchestrator only.** The workers (BUILD, CHECK, AUDIT, SCOUT) run on your
+ordinary provider instances and load your personal instruction files. If you do not want that, give them their own profiles
 the same way; that costs one more folder and sign-in each.
+
+The window also lets you pick an instance you already have for the Orchestrator. There is then no
+clean profile (steps 4 to 6 do not apply), your personal files and tools reach it, and the first
+message tells it to read `<home>/orchestrator.md`.
 
 ## Steps
 
@@ -50,12 +54,19 @@ the same way; that costs one more folder and sign-in each.
 
 The roles, under `roles` in the settings (the setup window writes them):
 
-| Role | Needed | What it does |
+| Role | Needed | What it does | Time limit if none is set |
+|---|---|---|---|
+| `build` | yes | writes the change | 45 minutes |
+| `check` | yes, on another provider than `build` | reviews it | 20 minutes |
+| `audit` | optional, on another provider than `build` (unless `audit` is `never`) | a second review after CHECK for some tasks. Without it, another worker with CHECK's provider and model does it | 20 minutes |
+| `scout` | optional | proposes "done when" and areas for draft tasks. Without it, SCOUT uses CHECK's provider and model | 45 minutes |
+
+Two settings go with them:
+
+| Setting | Values | What it does |
 |---|---|---|
-| `build` | yes | writes the change |
-| `check` | yes, on another provider than `build` | reviews it |
-| `scout` | optional | proposes "done when" and areas for draft tasks. Without it, SCOUT uses CHECK's provider and model |
-| `audit` | optional | accepted and saved, but no command starts it yet |
+| `audit` | `risk` (default), `always`, `never` | when AUDIT looks: for risky work (a task marked risky, sensitive files, a large change), for every task, or only when you ask for one |
+| `delivery.ci.none_after_minutes` | a whole number, default 10 | how long CI may report nothing before the project counts as having no CI; merging then needs your yes |
 
 ### 2. Make `<home>`
 - Not inside any Git repository. **[SOURCE]** (Codex reads instruction files from the
@@ -142,7 +153,7 @@ Never give this instance to a worker: it would get the Orchestrator's rules and 
 fine. **[UNVERIFIED]:** that the `t3` command is on your PATH with the desktop app.
 
 In that project's settings (**"Applying settings for …" → the project**):
-- Providers: leave on only the Orchestrator instance and the ones BUILD and CHECK use. **[SOURCE]**
+- Providers: leave on only the Orchestrator instance and the ones the worker roles use. **[SOURCE]**
 - Turn off T3 skills and T3 MCP servers you added that the work does not need. **[SOURCE]**
   that they can be set per project; **[UNVERIFIED]** where each switch sits on screen.
 
@@ -188,9 +199,11 @@ The Orchestrator publishes verified work as one pull request and reads CI. This 
 - The GitHub CLI, `gh`, installed and signed in (`gh auth login`), under the same Windows account.
   `delivery.gh` names it if it is not simply `gh`.
 
-With the defaults it asks you before publishing each batch and again before merging. `publish`
-(`batch`, `task` or `auto`) and `auto_merge` (off; routine batches only) change that. Without a
-remote or `gh`, verified work still waits safely in your project's Git.
+With the defaults it asks you before publishing each batch and again before merging. A batch is
+proposed when 5 verified tasks wait (`delivery.batch_size`), or when nothing else can go on.
+`publish` (`batch`, `task` or `auto`) and `auto_merge` (off; routine batches only) change when it
+asks. A batch for which CI reported nothing is never merged without your yes. Without a remote or
+`gh`, verified work still waits safely in your project's Git.
 
 ## Things to know
 
@@ -203,5 +216,7 @@ remote or `gh`, verified work still waits safely in your project's Git.
 - A new Orchestrator thread can take over from the record. It cannot check or cancel workers the
   old thread started; it reads their threads instead. **[SOURCE]**
 - T3's **Stop** button on the Orchestrator thread also stops its workers. **[SOURCE]**
+- When a worker's provider hits a usage limit, nothing more is started on it and other work goes
+  on. Tell the Orchestrator when it works again.
 - If Claude hits a usage limit, the Orchestrator waits for the reset; running workers carry on.
   **[SOURCE]** for the wait, **[UNVERIFIED]** for what happens to their wake messages.

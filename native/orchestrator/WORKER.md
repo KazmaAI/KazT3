@@ -1,14 +1,20 @@
 # What a delegated worker receives
 
-For people. The helper writes the real texts (`kaz.py`, and `scout.py` for SCOUT); this file only
-describes them, and changing it changes nothing. There are three roles: BUILD, CHECK and SCOUT.
-(Settings also accept an `audit` role, but nothing starts it yet.)
+For people. The helper writes the real texts (`kaz.py`, `audit.py` for AUDIT and `scout.py` for
+SCOUT); this file only describes them, and changing it changes nothing. There are four roles:
+
+| Role | Does | Gets |
+|---|---|---|
+| BUILD | writes the change | a private copy of the project |
+| CHECK | reviews it | a fresh private copy at the candidate commit |
+| AUDIT | a second, different review of some tasks, after CHECK has passed | another fresh copy at the candidate |
+| SCOUT | proposes "done when" and areas for draft tasks | a private copy, to read only |
 
 ## 1. The message
 
 The helper gives it as `worker.worker_message`, and the Orchestrator sends it word for word.
 
-BUILD and CHECK:
+BUILD, CHECK and AUDIT:
 
 ```
 You are ROLE for TASK. Change into FOLDER, read .kaz/brief.md there and follow it exactly.
@@ -30,20 +36,44 @@ Do not ask questions. Reply with one line only: Result written.
 project's own instruction files at its top level to read (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`,
 `CONTRIBUTING.md`; SCOUT also `README.md`), and the exact shape of the result file.
 
-**BUILD and CHECK:** the task (`id`, `title`, `kind`, `criteria`), the allowed areas and the owner's
-decisions.
+**BUILD:** the task (`id`, `title`, `kind`, `criteria`), the allowed areas, the owner's decisions,
+the rules (stay in the allowed areas, never weaken tests, no commits, run the tests), any earlier
+work to continue from, the project's `build_notes` and learned notes, and the open points to
+resolve.
 
-**BUILD also gets:** the rules (stay in the allowed areas, never weaken tests, no commits, add a
-regression test for a fix, run the tests), any earlier work to continue from, the project's
-`build_notes` and learned notes, and the open points to resolve.
+**The regression-test rule**, said in BUILD's brief when the task's kind needs one (by default a
+`fix`, in a project with a regression command):
 
-**CHECK also gets:** the exact candidate commit, the changed files, what the helper verified, and
-the diff (cut off when very long). It may run anything, and its changes are thrown away. BUILD's
+- Add a test that fails before the change and passes after it, in a test file that fits
+  `test_paths`, and list that file in `regression_tests`.
+- If `regression.match` is set, only those files can be run alone. At least one added or changed
+  test file must be one of them and be listed.
+- The gate proves it: the listed tests pass on the candidate and fail on the base with the new test
+  files added. A change with no such test uses a repair. A change that has a test but a wrong or
+  empty list is sent back to fix the list, without using a repair.
+
+**CHECK:** the task, the allowed areas, the owner's decisions, the exact candidate commit, the
+changed files, what the helper verified, what BUILD says it could not prove (`not_proven`), and the
+diff (cut off when very long). It judges whether the candidate meets the criteria, is correct, stays
+within the task and breaks nothing. It may run anything, and its changes are thrown away. BUILD's
 own account of the work is left out on purpose.
 
-**SCOUT gets:** the draft tasks of this run as data (with what the owner already wrote), the titles
-of the other unfinished tasks for dependencies, the protected paths, the size limit of one change,
-and why an earlier proposal was refused. It reads only: no installs, builds or file changes.
+**AUDIT:** the same facts as CHECK, and why it was called. It is told not to repeat CHECK's review
+but to look for what a review of the task alone misses:
+
+- regressions: callers, other features, stored data, settings and other platforms;
+- risks outside the criteria: security, permissions, loss of data, concurrency, speed, failure half
+  way, upgrade and rollback;
+- the tests: would they fail if the behaviour were wrong? (Break the code in the copy and run them.)
+
+Only real findings that matter for this change count; style and wishes do not. AUDIT happens when
+the owner asks for it, or, depending on the setting `audit`: `always`; `risk` (the task is marked
+risky, or the change touches sensitive files or is larger than a routine change); `never` (only when
+asked).
+
+**SCOUT:** the draft tasks of this run as data (with what the owner already wrote), the titles of the
+other unfinished tasks for dependencies, the protected paths, the size limit of one change, and why
+an earlier proposal was refused. It reads only: no installs, builds or file changes.
 
 ## 3. The result (`FOLDER/.kaz/result.json`)
 
@@ -51,20 +81,31 @@ One JSON object in UTF-8, at most 200 KB, with exactly these fields.
 
 | Role | Fields |
 |---|---|
-| BUILD | `summary` (text), `regression_tests` (list of file paths, may be empty), `blocked` (empty text, or why it could not proceed) |
-| CHECK | `commit` (the candidate), `verdict` (`PASS`, `FIX` or `HOLD`), `findings` (list of texts, at most 50) |
-| SCOUT | `tasks`: one entry per task id, each as below |
+| BUILD | `summary` (text), `regression_tests` (list of file paths, may be empty), `blocked` (empty text, or why it could not proceed), and optionally `not_proven` (list of at most 20 short sentences: what it could not test) |
+| CHECK, AUDIT | `commit` (the candidate), `verdict` (`PASS`, `FIX` or `HOLD`), `findings` (list of texts, at most 50) |
+| SCOUT | `tasks`: an object with one entry per task id, each as below |
 
-`PASS` has no findings; `FIX` and `HOLD` need at least one.
+```
+{"summary": "what you changed and why",
+ "regression_tests": ["tests/test_x.py"],
+ "not_proven": [],
+ "blocked": ""}
+
+{"commit": "<the candidate commit>", "verdict": "PASS", "findings": []}
+```
+
+`PASS` has no findings; `FIX` and `HOLD` need at least one. `FIX` goes back to BUILD; `HOLD` waits
+for the owner. What BUILD puts in `not_proven` is shown to CHECK, AUDIT and the owner.
 
 A SCOUT entry has exactly: `coding` (true/false), `reason`, `criteria` (list), `areas` (list),
 `tests` (list), `size` (`XS`, `S`, `M`, `L`, `XL`), `split` (empty, or 2 to 6 parts, each `title`,
 `criteria`, `areas`), `depends` (list of `{"id", "why"}`), `questions` (list), `confidence`
 (`low`, `medium`, `high`), `evidence` (list of files).
 
-A BUILD or CHECK file of any other shape is refused, and the role gets the reason and is asked
-again. For SCOUT a wrong outer shape does the same; one bad task entry is refused on its own and
-that task can be scouted again. Project files that SCOUT changed are ignored and reported.
+A BUILD, CHECK or AUDIT file of any other shape is refused, and the role gets the reason and is
+asked again; this uses no repair. For SCOUT a wrong outer shape does the same; one bad task entry is
+refused on its own and that task can be scouted again. Project files that SCOUT changed are ignored
+and reported.
 
 ## Why it is done this way
 
@@ -73,4 +114,4 @@ that task can be scouted again. Project files that SCOUT changed are ignored and
 - **A short message and a file.** The task and findings never pass through the Orchestrator.
 - **One-line reply.** T3 copies a child's final reply into the Orchestrator's conversation.
 - **No questions.** A question stops the worker until a person answers. SCOUT puts its questions
-  in the result, BUILD in `blocked`, CHECK in a `HOLD` verdict.
+  in the result, BUILD in `blocked`, CHECK and AUDIT in a `HOLD` verdict.
