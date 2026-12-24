@@ -1,5 +1,7 @@
 # Historical evidence
 
+- [Gemini Carbon audit of the native build](GEMINI-01.md), 24 December 2026, and [every claim checked against the code](GEMINI-01-VERIFIED.md). The confirmed findings were fixed in commit 70d7a58.
+
 - [Opus 5.6 follow-up audit](OPUS-04.md) and [repair verification](../evidence/OPUS-04-RECHECK.md) cover the offline changes after the first full sweep.
 
 - [Opus 5.6 full audit of the Phase 0B1 checkpoint](OPUS-03.md) and [Codex offline recheck](../evidence/OPUS-03-RECHECK.md) hold further live confirmation.
