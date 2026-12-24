@@ -989,5 +989,50 @@ class Entries(Case):
         self.assertEqual(answer["now_runnable"], [])
 
 
+class KeptExchanges(Case):
+    """ "keep_exchanges": what SCOUT was given and what it left, copied for the owner."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(kaz.exchanges.stop)
+
+    def names(self):
+        folder = self.home / "exchanges" / f"scout-{self.run_id}"
+        return folder, sorted(p.name for p in folder.iterdir() if p.name != "index.md")
+
+    def test_off_by_default_keeps_nothing(self):
+        self.scouted()
+        self.assertFalse((self.home / "exchanges").exists())
+
+    def test_the_brief_and_every_result_are_kept(self):
+        self.write_settings(keep_exchanges=True)
+        self.prepare()
+        expected = {"01-scout-brief.md": (self.copy / ".kaz/brief.md").read_bytes()}
+        self.assertIn("has not written", self.review()["outcome"])
+        self.result("Here is what I found.")
+        expected["03-scout-result.unusable.json"] = (self.copy / ".kaz/result.json").read_bytes()
+        self.assertIn("not valid JSON", self.review()["outcome"])
+        expected["04-scout-brief.md"] = (self.copy / ".kaz/brief.md").read_bytes()  # sent again, with the reason
+        self.result(GOOD)
+        expected["05-scout-result.json"] = (self.copy / ".kaz/result.json").read_bytes()
+        self.assertEqual(self.review()["stage"], "reviewed")
+        self.assertFalse(self.copy.parent.exists())  # the working copy goes, what was exchanged stays
+        folder, names = self.names()
+        self.assertEqual(names, sorted([*expected, "02-scout-no-result.txt"]))
+        for name, data in expected.items():
+            self.assertEqual((folder / name).read_bytes(), data, name)
+        self.assertNotEqual(expected["01-scout-brief.md"], expected["04-scout-brief.md"])
+        index = (folder / "index.md").read_text(encoding="utf-8")
+        self.assertTrue(index.startswith("# Read the project and propose details for "), index[:80])
+        self.assertIn("05-scout-result.json  the result SCOUT left: proposals for 3 task(s)", index)
+        self.assertEqual(self.kaz("clean")["kept"], [])
+        self.assertEqual(self.names()[1], names)
+
+    def test_a_folder_that_cannot_be_written_breaks_nothing(self):
+        self.write_settings(keep_exchanges=True)
+        (self.home / "exchanges").write_text("a file where the folder should be")
+        self.scouted()
+
+
 if __name__ == "__main__":
     unittest.main()

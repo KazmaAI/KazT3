@@ -95,8 +95,13 @@ def put_brief(copy, brief):
     kaz.open_desk(copy, brief, fresh=True)
 
 
-def read_worker_result(copy, problem_with):
-    return kaz.read_result(copy, problem_with)
+def read_worker_result(state, problem_with):
+    """SCOUT's result as (value, problem). What was found is copied for the owner when the settings ask for it."""
+    keeping = kaz.exchanges
+    value, problem, raw = kaz.result_file(state["copy"], problem_with, keeping.LIMIT + 1 if keeping.on() else 0)
+    keeping.result(keeping.scout_run(state["run"]), state["title"], "scout", raw, problem,
+                   f"proposals for {len(value['tasks'])} task(s)" if value else "")
+    return value, problem
 
 
 def owner_mode(record):
@@ -425,6 +430,7 @@ def copy_and_brief(settings, state, tasks, correction=""):
         make_copy(settings, copy, state["base"])
     brief = build_brief(settings, state, tasks, correction)
     put_brief(copy, brief)
+    kaz.exchanges.brief(kaz.exchanges.scout_run(state["run"]), state["title"], "scout", brief)
     return brief
 
 
@@ -945,9 +951,9 @@ def review(settings, record, args):
     if owner_mode(record) == "stopped":
         return stopped_card(state)
     copy = Path(state["copy"])
+    value, problem = read_worker_result(state, result_shape_problem)  # first: also a missing copy is a missing result
     if not (copy / ".git").is_dir():
         return send_again(settings, record, state, "the working copy was missing")
-    value, problem = read_worker_result(copy, result_shape_problem)
     if problem:
         return send_again(settings, record, state, problem)
     if not value:

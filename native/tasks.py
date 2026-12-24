@@ -72,6 +72,10 @@ class TaskError(Exception):
         super().__init__("\n".join(problems))
 
 
+class NoList(TaskError):
+    """The list's file is not there, which is how every new KazT3 folder starts."""
+
+
 def _require(ok, problem):
     if not ok:
         raise TaskError(problem)
@@ -243,6 +247,8 @@ def parse(data):
 def _read_bytes(path):
     try:
         return Path(path).read_bytes()
+    except FileNotFoundError:
+        raise NoList(f"There is no task list yet at {path}.") from None
     except OSError as exc:
         raise TaskError(f"The task list cannot be read: {exc}") from None
 

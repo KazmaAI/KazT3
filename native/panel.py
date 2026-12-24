@@ -2046,6 +2046,9 @@ class TasksTab(Tab):
                                        ("status", "Where it stands", 280, True)],
                                8, scale=self.app.scale, on_select=self.pick)
         self.table.pack(fill="both", expand=True, pady=6)
+        self.kept_folder = None
+        self.kept = ttk.Button(inner, text="Open its inputs and outputs", style="Link.TButton",
+                               command=lambda: open_file_or_folder(self.app, self.kept_folder))
         self.form = TaskForm(inner, fixed_order=True)
         self.form.pack(fill="x")
         line = row(bottom, pady=(0, 4))
@@ -2094,12 +2097,22 @@ class TasksTab(Tab):
             self.table.view.see(keep)
         else:
             self.form.load(None)
+            self.show_kept(None)
 
     def pick(self):
         task = self.rows.get(self.table.selected())
         self.form.load(task)
+        self.show_kept(task)
         if task:
             self.page.reveal(self.form)
+
+    def show_kept(self, task):
+        """The link to what the task's workers were given and left: only when a copy of its newest run was kept."""
+        self.kept_folder = logic.newest_exchange(self.cfg["home"], task["id"]) if task else None
+        if self.kept_folder:
+            self.kept.pack(anchor="w", before=self.form)
+        else:
+            self.kept.pack_forget()
 
     def chosen(self):
         key = self.table.selected()
@@ -2242,6 +2255,14 @@ class SettingsTab(Tab):
         line = row(inner)
         ttk.Button(line, text="Open the debug log", style="Link.TButton",
                    command=lambda: open_file_or_folder(self.app, log)).pack(side="left", padx=(26, 0))
+        self.keep_exchanges = tk.BooleanVar(value=self.edited.get("keep_exchanges") is True)
+        ttk.Checkbutton(inner, text="Keep every task's input and output",
+                        variable=self.keep_exchanges).pack(anchor="w", pady=(10, 0))
+        kept = logic.exchanges_folder(self.cfg["home"])
+        label(inner, f"{logic.KEEP_HELP}\n{kept}", "Muted.TLabel").pack(fill="x", padx=(26, 0))
+        line = row(inner)
+        ttk.Button(line, text="Open the folder", style="Link.TButton",
+                   command=lambda: open_file_or_folder(self.app, kept)).pack(side="left", padx=(26, 0))
 
     def build_places(self, inner):
         heading(inner, "Where KazT3 keeps things",
@@ -2261,6 +2282,7 @@ class SettingsTab(Tab):
             for section in self.sections:
                 section.collect()
             self.edited["debug"] = bool(self.debug.get())
+            self.edited["keep_exchanges"] = bool(self.keep_exchanges.get())
             rules = next(one for one in self.sections if isinstance(one, RulesSection))
             if rules.pending():  # saving for another reason must not switch this on unseen
                 found = ", ".join(rules.suggestion)

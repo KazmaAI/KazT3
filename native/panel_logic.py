@@ -542,6 +542,7 @@ def default_settings():
         "protected": [".github/"], "never_publish": [], "shared_areas": [], "max_changed_lines": 800,
         "limits": {"repairs": 3, "starts": 10}, "parallel": 2, "features_wait_for_fixes": False,
         "publish": "batch", "auto_merge": False, "delivery": default_delivery(), "build_notes": "", "debug": False,
+        "keep_exchanges": False,
     }
 
 
@@ -585,6 +586,27 @@ DEBUG_HELP = ("For finding out why something went wrong. Every helper command, e
 def debug_file(home):
     """Where the helper writes when "debug" is on. The name is the helper's own."""
     return Path(home) / "debug.log"
+
+
+KEEP_HELP = ("A copy of everything each worker is given and everything it leaves: its instructions, its result file and, "
+             "for BUILD, the change as a patch. One folder per run, numbered in the order it happened, in the folder below. "
+             "Nothing is masked, so the files can hold anything a worker read or wrote; they stay on this computer, and "
+             "cleaning up working copies never deletes them. It counts once you save.")
+
+
+def exchanges_folder(home):
+    """Where the helper keeps them when "keep_exchanges" is on. The name is the helper's own."""
+    return Path(home) / "exchanges"
+
+
+def newest_exchange(home, task_id):
+    """The folder of the task's newest run that has something kept, or None. Only names and dates are looked at."""
+    try:
+        found = [path for path in exchanges_folder(home).iterdir()
+                 if path.is_dir() and re.fullmatch(re.escape(task_id) + r"-r\d+-[0-9a-f]+", path.name)]
+        return max(found, key=lambda path: path.stat().st_mtime, default=None)
+    except OSError:
+        return None
 
 
 def note_crash(cfg, error):
@@ -1765,7 +1787,7 @@ def kept_places(env, cfg, setup):
 
 HOME_ITEMS = ("settings.json", DRAFT_SETTINGS, "setup.json", "tasks.csv", "tasks.csv.lock", "tasks.import.csv", "record.db",
               "record.db-journal", "record.db-wal", "record.db-shm", "notes.md", "orchestrator.md", "work", "scout",
-              "debug.log", "debug.1.log")
+              "debug.log", "debug.1.log", "exchanges")
 
 
 def _overlaps(one, other):

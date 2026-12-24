@@ -273,6 +273,35 @@ It is off unless you turn it on.
 - At 20 MB the file is renamed to `debug.1.log`, replacing an earlier one, and a new file is
   started. Cleaning up never deletes either. Turn the switch off again when you are done.
 
+## Keeping every task's input and output
+
+KazT3 deletes a task's working copies when they are no longer needed, and its record keeps only
+shortened forms of what the workers were told and what they answered. If you want all of it, turn
+this on. It is off unless you do.
+
+- Turn it on with **Settings → Troubleshooting → Keep every task's input and output**, then
+  **Save changes**. In the settings file this is `"keep_exchanges": true`.
+- From then on the folder `exchanges` in your KazT3 folder gets one folder for each run of a task,
+  named like `T001-r1-3f9a2c1b`, and one for each SCOUT run, named like `scout-5d0e77aa`. Inside,
+  the files are numbered in the order things happened, so the list of files reads as the story:
+  `01-build-brief.md`, `02-build-result.json`, `03-build-change.patch`, `04-check-brief.md`,
+  `05-check-result.json`, and `06-build-brief.md` if the work went back for a repair.
+  - `…-brief.md` is what the worker was told, exactly as it got it.
+  - `…-result.json` is the result file exactly as the worker left it. One that KazT3 could not
+    use is kept too, as `…-result.unusable.json` (of a file larger than 1 MB only the first 1 MB,
+    and the name says so). When a worker left no result file, a small `…-no-result.txt` says so.
+  - `…-build-change.patch` is BUILD's change. `git apply` puts it on the commit the task started
+    from.
+  - `index.md` lists the files with the time, the worker and what each one is.
+- **Open the folder** on the same page opens it. On the Tasks tab, **Open its inputs and outputs**
+  appears under the table for a selected task that has such a folder, and opens its newest run.
+- These files are for you only and are kept as they are. **Nothing is masked: they can contain
+  anything a worker read or wrote**, including what your "words never to publish" would hide
+  elsewhere. Read them before you send one to somebody.
+- KazT3 only writes these files and never reads them, so nothing in them can change what a task
+  does. Cleaning up never deletes them and nothing limits their size: delete old folders yourself.
+  `doctor` says whether this is on, where the folder is and how large it is.
+
 ## Good to know
 
 - Your KazT3 folder holds `settings.json`, `tasks.csv`, `record.db`, notes and the working copies.

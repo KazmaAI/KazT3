@@ -81,6 +81,8 @@ Command modules
     work_folder(settings, name), private_copy(project, folder, commit)     a clone with no way back
     open_desk(folder, brief, fresh=True)          writes .kaz/brief.md, removes an earlier result
     read_result(folder, problem_with) -> (value, problem)          reads .kaz/result.json safely
+    result_file(folder, problem_with, keep) -> (value, problem, bytes)     the same, with what was read
+    exchanges.brief(run, title, role, text), exchanges.result(...)         copies for the owner, if asked for
     result_section(folder, shape, correction)     how a brief asks for that file
     run_command(argv, folder, timeout, settings), expand(argv)     the owner's own commands
     lock(settings, name), owner_mode(record), short(text), remove_tree(folder)
@@ -131,6 +133,14 @@ except ImportError:  # the debug log is an extra; without its file the helper wo
         on = forced = staticmethod(lambda: False)
         configure = stop = staticmethod(lambda *a, **k: None)
 
+try:
+    import exchanges  # noqa: E402
+except ImportError:  # keeping copies of what workers get and leave is an extra too
+    class exchanges:
+        LIMIT = 0
+        on = staticmethod(lambda: False)
+        configure = brief = result = change = task_run = scout_run = staticmethod(lambda *a, **k: None)
+
 MODULES = ("cleanup", "delivery", "scout", "listing", "workers")
 OWN_FILES = ("kaz", "record", "tasks", "intake", "audit", "guidance", *MODULES)
 # Names of variables that the project's own commands do not get. Not a bare AUTH: GIT_AUTHOR_NAME and SSH_AUTH_SOCK are no secrets.
@@ -151,6 +161,7 @@ DEFAULTS = {
     "diff_in_brief": 60000,
     "shared_areas": [],
     "debug": False,
+    "keep_exchanges": False,
 }
 debug.SECRET_NAMES = SECRET_NAMES
 PROVEN_BY_TEST = "Regression test fails on the base and passes on the candidate"  # evidence that delivery looks for
@@ -172,6 +183,8 @@ MODES = {"run_until_blocked": "Keep starting tasks without asking, until nothing
 PROVIDER_LIMIT = re.compile(r"quota|(rate|usage|session|hour|hourly|daily|weekly|plan|request)[ -]limit|"
                             r"too many requests|\b429\b|out of credits?|insufficient credits?", re.I)
 AGENT_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")  # agents load these on their own, by folder
+NO_LIST_STEP = ("Make the list first: in the KazT3 window, the setup step \"Task list\" imports the list the owner has or "
+                "starts from the example. Or run: kaz import --source FILE. Then run the same command again.")
 
 
 class Hold(Exception):
@@ -243,7 +256,9 @@ def load_settings(path):
         require(isinstance(codes, list) and all(type(code) is int and code != 0 for code in codes),
                 "regression.fail_codes must be a list of exit codes that mean a test failed, such as [1], without 0")
     require(type(s["debug"]) is bool, '"debug" must be true or false')
+    require(type(s["keep_exchanges"]) is bool, '"keep_exchanges" must be true or false')
     debug.configure(s)
+    exchanges.configure(s)
     return s
 
 
@@ -266,8 +281,9 @@ def seconds(text):
 
 # ---------------------------------------------------------------- git
 
-def run_git(args, *, cwd, where=(), index=None, data=None, env_extra=None, codes=(0,), config=()):
-    """`config` are settings for this call alone, each as name=value. They win over every settings file."""
+def run_git(args, *, cwd, where=(), index=None, data=None, env_extra=None, codes=(0,), config=(), binary=False):
+    """`config` are settings for this call alone, each as name=value. They win over every settings file.
+    `binary` gives the output as the bytes Git wrote, for a patch of files that are not UTF-8 text."""
     # Nobody is there to answer, so a sign-in window must fail instead of waiting.
     # No attributes file of the user or of the computer either: one could hide a file's content from every diff
     # and check, and it is not part of the project.
@@ -292,7 +308,7 @@ def run_git(args, *, cwd, where=(), index=None, data=None, env_extra=None, codes
                    done.stderr if done.returncode else b"", data)
     if done.returncode not in codes:
         raise Hold(f"Git {args[0]} failed: " + done.stderr.decode("utf-8", "replace").strip()[-300:])
-    return done.stdout.decode("utf-8", "replace")
+    return done.stdout if binary else done.stdout.decode("utf-8", "replace")
 
 
 # For the calls that read or write files of a working copy: no attributes file of the user or of the computer.
@@ -306,11 +322,11 @@ class Repo:
         self.project = str(project)
         self.gitdir = run_git(["rev-parse", "--absolute-git-dir"], cwd=self.project).strip()
 
-    def git(self, *args, work=None, index=None, data=None, env_extra=None, raw=False, codes=(0,), config=()):
+    def git(self, *args, work=None, index=None, data=None, env_extra=None, raw=False, codes=(0,), config=(), binary=False):
         where = ["--git-dir", self.gitdir] + (["--work-tree", str(work)] if work else [])
         out = run_git(args, cwd=str(work) if work else self.gitdir, where=where, index=index, data=data,
-                      env_extra=env_extra, codes=codes, config=config)
-        return out if raw else out.strip()
+                      env_extra=env_extra, codes=codes, config=config, binary=binary)
+        return out if raw or binary else out.strip()
 
     def resolve(self, name):
         """The commit or tree a name stands for, or an empty text when it does not exist."""
@@ -553,19 +569,29 @@ def read_result(folder, problem_with):
     The file is untrusted: only a small, plain, well-formed file of the exact expected shape is
     accepted. `problem_with` checks the shape and returns the first problem found, or None.
     """
+    return result_file(folder, problem_with)[:2]
+
+
+def result_file(folder, problem_with, keep=0):
+    """read_result, and as a third value the bytes that were read, or None when no file was read. Of a file that
+    is too large to be a result, up to `keep` bytes: for the copy that the owner may have asked to keep."""
     path = Path(folder) / DESK / RESULT
     if _is_link(path.parent) or _is_link(path):
-        return None, "it must be a plain file, not a link"
+        return None, "it must be a plain file, not a link", None
     try:
         with path.open("rb") as stream:
             raw = stream.read(RESULT_LIMIT + 1)
+            if len(raw) > RESULT_LIMIT:
+                return None, f"it is larger than {RESULT_LIMIT // 1000} KB", raw + stream.read(max(0, keep - len(raw)))
     except (FileNotFoundError, NotADirectoryError):
-        return None, None
+        return None, None, None
     except OSError as exc:
-        return None, f"it could not be read ({exc.strerror})"
-    if len(raw) > RESULT_LIMIT:
-        return None, f"it is larger than {RESULT_LIMIT // 1000} KB"
+        return None, f"it could not be read ({exc.strerror})", None
+    return *_result_in(raw, problem_with), raw
 
+
+def _result_in(raw, problem_with):
+    """(value, problem) for the bytes of a result file."""
     def unique(pairs):
         if len(dict(pairs)) != len(pairs):
             raise ValueError("a field appears twice")
@@ -975,8 +1001,32 @@ class Run:
                 private_copy(self.settings["project"], folder, state["base"])
             state["copied"] = True
         open_desk(folder, worker["brief"], fresh=fresh)
+        exchanges.brief(self.kept, self.task["title"], worker["role"], worker["brief"])
         state["todo"] = ""
         self._save()
+
+    # ------------------------------------------------------------ copies for the owner, when the settings ask for them
+
+    @property
+    def kept(self):
+        return exchanges.task_run(self.task, self.state["run"])
+
+    def read_result(self, folder, problem_with, about):
+        """The result of the worker that is out, as read_result gives it. `about` says in a few words what a usable
+        one says. Whatever was found is copied for the owner, as it is, before anything is decided from it."""
+        value, problem, raw = result_file(folder, problem_with, exchanges.LIMIT + 1 if exchanges.on() else 0)
+        # No worker was asked when the owner had the same work checked again, so none left nothing.
+        if exchanges.on() and (raw is not None or problem or not self.state["recheck"]):
+            exchanges.result(self.kept, self.task["title"], self.state["stage"], raw, problem, about(value) if value else "")
+        return value, problem
+
+    def keep_change(self, candidate):
+        """The candidate as a patch on the base, made by the trusted repository and never in the worker's copy."""
+        def patch():
+            return self.repo.git("diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
+                                 "--dst-prefix=b/", self.state["base"], candidate, binary=True)
+        with contextlib.suppress(Hold, OSError):  # not having the copy must not change what the gate decides
+            exchanges.change(self.kept, self.task["title"], patch)
 
     # ------------------------------------------------------------ rules that hold at every step
 
@@ -1910,7 +1960,8 @@ def gate(run):
     run.require_current()
     run.require_independent_reviewer()
     state["cancel"] = None
-    result, problem = read_result(run.folder / "build", build_result_problem)
+    result, problem = run.read_result(run.folder / "build", build_result_problem,
+                                      lambda value: value["blocked"] or value["summary"])
     if problem:
         run.ask_again("build", problem)
         return run.commit()
@@ -1959,6 +2010,7 @@ def judge(run, result, scratch):
     state["seen"].append(tree)
     message = f"{task['title']}\n\nTask {task['id']} revision {task['rev']}. Prepared by KazT3, not yet reviewed."
     candidate = commit(repo, tree, base, message)
+    run.keep_change(candidate)
 
     change = read_change(repo, settings, base, candidate)
     # Git follows a junction and takes the files behind it for plain files, so the modes do not show it. Only
@@ -2146,7 +2198,8 @@ def verdict(run):
     run.require_candidate_in_place()
     state["cancel"] = None
     candidate, source = state["candidate"], "review" if role == "check" else role
-    result, problem = read_result(state["worker"]["folder"], lambda value: check_result_problem(value, candidate))
+    result, problem = run.read_result(state["worker"]["folder"], lambda value: check_result_problem(value, candidate),
+                                      lambda value: f"{value['verdict']}, {len(value['findings'])} finding(s)")
     if problem:
         run.ask_again(role, problem)
         return run.commit()
@@ -2562,6 +2615,7 @@ def doctor(settings_path):
     except Hold as exc:
         return answer | {"settings": f"PROBLEM: {exc}"}
     answer["debug"] = debug_state()  # the settings may have turned it on
+    answer["keep_exchanges"] = look(lambda: exchanges_state(settings))
     notes = look(lambda: module_notes(settings))
     programs = [item["argv"][0] for item in [*settings["checks"], settings["regression"]] if item]
     return answer | {
@@ -2580,6 +2634,19 @@ def debug_state():
         return f"on, writing to {debug.place()}"
     return ('off. To turn it on: "Write a debug log" in the window\'s Settings, or "debug": true in the settings file, '
             "or the environment variable KAZT3_DEBUG=1 for one command")
+
+
+def exchanges_state(settings):
+    """Whether every worker's input and output is kept, where, and how much is there. Only names and sizes are looked at."""
+    if not hasattr(exchanges, "size"):
+        return "not installed: exchanges.py is missing beside kaz.py"
+    place = exchanges.folder_in(settings["home"])
+    runs, size = exchanges.size(place)
+    holds = f"{place} holds {runs} run(s), {size / (1024 * 1024):.1f} MB"
+    if exchanges.on():
+        return f"on: every worker's input and output is kept, as it is. {holds}. kaz clean never deletes it"
+    return ('off. To turn it on: "Keep every task\'s input and output" in the window\'s Settings, or "keep_exchanges": true '
+            "in the settings file." + (f" {holds} from when it was on." if runs else ""))
 
 
 def target_branch(settings):
@@ -2945,6 +3012,8 @@ def _answer_to(args):
                 "next": "Wait, then run the same command again."}
     except Hold as exc:
         return stopped(settings, args, exc)
+    except task_list.NoList as exc:
+        return stopped(settings, args, Hold(" ".join(exc.problems), NO_LIST_STEP))
     except task_list.TaskError as exc:
         return stopped(settings, args, " ".join(exc.problems))
     except OSError as exc:

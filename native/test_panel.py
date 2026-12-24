@@ -155,6 +155,35 @@ class SettingsTests(Case):
         self.assertEqual(logic.run_helper("doctor", settings=path).data["debug"], f"on, writing to {logic.debug_file(home)}")
         self.assertIn(" start    doctor ", logic.debug_file(home).read_text(encoding="utf-8"))
 
+    def test_keeping_every_input_and_output_is_off_until_it_is_saved_on(self):
+        cfg, choices = self.filled_settings()
+        home = Path(cfg["home"])
+        self.assertIs(logic.default_settings()["keep_exchanges"], False)
+        path = logic.save_settings(cfg, choices)
+        self.assertIs(json.loads(path.read_text(encoding="utf-8"))["keep_exchanges"], False)
+        self.assertTrue(logic.run_helper("doctor", settings=path).data["keep_exchanges"].startswith("off"))
+        loaded = logic.load_settings(home)
+        loaded["keep_exchanges"] = True
+        logic.save_settings(loaded, choices)
+        self.assertIs(logic.load_settings(home)["keep_exchanges"], True)
+        # The helper keeps them where the window looks.
+        said = logic.run_helper("doctor", settings=path).data["keep_exchanges"]
+        self.assertTrue(said.startswith("on") and str(logic.exchanges_folder(home)) in said, said)
+        self.assertIn("exchanges", logic.HOME_ITEMS)  # removing KazT3 offers the folder with the rest
+
+    def test_the_newest_kept_run_of_a_task_is_found(self):
+        home = self.root / "home"
+        self.assertIsNone(logic.newest_exchange(home, "T001"))
+        kept = logic.exchanges_folder(home)
+        for age, name in enumerate(("T001-r1-aaaa1111", "T001-r2-bbbb2222", "T0010-r1-cccc3333", "T001-notes", "scout-dddd4444")):
+            (kept / name).mkdir(parents=True)
+            os.utime(kept / name, (1_700_000_000 + age, 1_700_000_000 + age))
+        (kept / "T001-r3-eeee5555").write_text("a file, not a run's folder")
+        self.assertEqual(logic.newest_exchange(home, "T001"), kept / "T001-r2-bbbb2222")
+        self.assertEqual(logic.newest_exchange(home, "T0010"), kept / "T0010-r1-cccc3333")
+        self.assertIsNone(logic.newest_exchange(home, "T002"))
+        self.assertIsNone(logic.newest_exchange(home, "T00."))  # an id is a name, not a pattern
+
     def test_an_error_of_the_window_goes_to_the_debug_log_when_it_is_on(self):
         cfg, _ = self.filled_settings()
         log = logic.debug_file(cfg["home"])
@@ -2053,6 +2082,36 @@ class WindowTests(Case):
         self.assertIs(app.view.debug.get(), True)
         self.assertEqual(self.errors, [])
 
+    def test_keeping_every_input_and_output_in_settings(self):
+        panel, root, app, cfg, _ = self.finished_app({})
+        home = Path(cfg["home"])
+        kept = logic.exchanges_folder(home)
+        app.show_tab("settings")
+        root.update()
+        tab = app.view
+        self.assertIn("Keep every task's input and output", [w.cget("text") for w in tab.page.inner.winfo_children()
+                                                             if w.winfo_class() == "TCheckbutton"])
+        self.assertIn(str(kept), all_text(tab))
+        self.assertIn("Nothing is masked", all_text(tab))
+        self.assertIs(tab.keep_exchanges.get(), False)
+        opened = []
+        with mock.patch.object(panel, "open_folder", opened.append):
+            link = next(w for w in tab.page.inner.winfo_children() for w in [w, *w.winfo_children()]
+                        if w.winfo_class() == "TButton" and (w.cget("text"), w.cget("style")) == ("Open the folder", "Link.TButton"))
+            link.invoke()
+            self.assertEqual(opened, [])
+            self.assertIn("does not exist yet", app.message.cget("text"))
+            tab.keep_exchanges.set(True)
+            tab.save()
+            self.assertIs(logic.load_settings(home)["keep_exchanges"], True)
+            self.assertIs(logic.load_settings(home)["debug"], False)
+            kept.mkdir()
+            link.invoke()
+        self.assertEqual(opened, [kept])
+        app.show_tab("settings")
+        self.assertIs(app.view.keep_exchanges.get(), True)
+        self.assertEqual(self.errors, [])
+
     def test_removing_kazt3_from_the_window_needs_each_yes(self):
         panel, root, app, cfg, _ = self.finished_app({})
         home = Path(cfg["home"])
@@ -2140,6 +2199,26 @@ class WorkshopWindowTests(Workshop):
         self.select(app, root, "K002")
         app.view.done()  # nothing open: the ordinary question
         self.assertIn("Tasks that need it may then start", self.asked[-1])
+        self.assertEqual(self.errors, [])
+
+    def test_a_task_with_kept_inputs_and_outputs_has_a_link_to_them(self):
+        kept = logic.exchanges_folder(self.cfg["home"]) / "K001-r1-abcd1234"
+        kept.mkdir(parents=True)
+        panel, root, app = self.open_app()
+        app.show_tab("tasks")
+        root.update()
+        link = app.view.kept
+        self.assertEqual(link.cget("text"), "Open its inputs and outputs")
+        self.assertFalse(link.winfo_manager())  # nothing is selected
+        self.select(app, root, "K002")
+        self.assertFalse(link.winfo_manager())  # nothing was kept of this one
+        self.select(app, root, "K001")
+        self.assertEqual(link.winfo_manager(), "pack")
+        with mock.patch.object(panel, "open_folder") as opened:
+            link.invoke()
+        opened.assert_called_once_with(kept)
+        self.select(app, root, "K002")
+        self.assertFalse(link.winfo_manager())
         self.assertEqual(self.errors, [])
 
     def test_adding_and_skipping_from_the_tasks_tab(self):

@@ -49,5 +49,6 @@
 
   "build_notes": "Describe here how to run this project's tests locally.",
 
-  "debug": false
+  "debug": false,
+  "keep_exchanges": false
 }

@@ -2960,5 +2960,253 @@ class DebugLog(Case):
         self.assertFalse(self.log.exists())
 
 
+class KeptExchanges(Case):
+    """ "keep_exchanges": every worker's input and output, copied for the owner."""
+
+    def setUp(self):
+        super().setUp()
+        self.kept = self.home / "exchanges"
+        self.addCleanup(kaz.exchanges.stop)  # the switch of one test must not reach the next
+
+    def names(self, folder=None):
+        folder = folder or self.kept / f"T001-r1-{self.run_id}"
+        return sorted(p.name for p in folder.iterdir() if p.name != "index.md")
+
+    def brief_bytes(self, answer):
+        return (Path(answer["worker"]["folder"]) / ".kaz/brief.md").read_bytes()
+
+    def left(self, folder):
+        return (Path(folder) / ".kaz/result.json").read_bytes()
+
+    def tree_of(self, patch):
+        """The tree that the patch makes of the base, worked out in an index of its own."""
+        env = dict(os.environ, GIT_INDEX_FILE=str(self.root / "apply.index"))
+        for args in (("read-tree", self.base), ("apply", "--cached", "--binary", str(patch)), ("write-tree",)):
+            done = subprocess.run(["git", *args], cwd=self.project, env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def test_off_by_default_keeps_nothing(self):
+        self.assertIs(kaz.DEFAULTS["keep_exchanges"], False)
+        answer = self.to_review()
+        self.review(answer)
+        self.assertEqual(self.verdict()["stage"], "verified")
+        self.assertFalse(kaz.exchanges.on())
+        self.assertFalse(self.kept.exists())
+        self.assertTrue(self.kaz("doctor")["keep_exchanges"].startswith("off"))
+
+    def test_a_whole_run_is_kept_in_the_order_it_happened(self):
+        self.write_settings(keep_exchanges=True)
+        expected = {"01-build-brief.md": self.brief_bytes(self.prepare())}
+        self.result(self.build, "All done.")  # not a result the helper can use
+        expected["02-build-result.unusable.json"] = self.left(self.build)
+        expected["03-build-brief.md"] = self.brief_bytes(self.gate())
+        self.assertIn("has not written", self.gate()["note"])  # asked before BUILD wrote anything
+        self.fix()
+        (self.build / "shop/logo.bin").write_bytes(bytes(range(256)) * 4)
+        (self.build / "shop/old.txt").write_bytes(b"caf\xe9 au lait\n")  # text that is not UTF-8
+        expected["05-build-result.json"] = self.left(self.build)
+        answer = self.gate()
+        self.assertEqual(answer["stage"], "check", answer)
+        expected["07-check-brief.md"], first = self.brief_bytes(answer), self.state()["candidate"]
+        self.review(answer, "FIX", ["Name the constant in the test"])
+        expected["08-check-result.json"] = self.left(answer["worker"]["folder"])
+        answer = self.verdict()
+        self.assertEqual(answer["stage"], "build", answer)
+        expected["09-build-brief.md"] = self.brief_bytes(answer)  # the repair
+        self.edit("tests/test_boundary.py", BOUNDARY.replace("5000", "5_000"))
+        self.built(summary="named it\nas asked " + "x" * 200)
+        expected["10-build-result.json"] = self.left(self.build)
+        answer = self.gate()
+        expected["12-check-brief.md"], second = self.brief_bytes(answer), self.state()["candidate"]
+        self.review(answer)
+        expected["13-check-result.json"] = self.left(answer["worker"]["folder"])
+        self.assertEqual(self.verdict()["stage"], "verified")
+
+        folder = self.kept / f"T001-r1-{self.run_id}"
+        self.assertEqual([p.name for p in self.kept.iterdir()], [folder.name])
+        self.assertEqual(self.names(), sorted([*expected, "04-build-no-result.txt", "06-build-change.patch",
+                                               "11-build-change.patch"]))
+        for name, data in expected.items():
+            self.assertEqual((folder / name).read_bytes(), data, name)
+        self.assertIn("BUILD left no result file", (folder / "04-build-no-result.txt").read_text(encoding="utf-8"))
+        for name, candidate in (("06-build-change.patch", first), ("11-build-change.patch", second)):
+            self.assertEqual(self.tree_of(folder / name), git(self.project, "rev-parse", candidate + "^{tree}"), name)
+        self.assertIn(b"caf\xe9 au lait", (folder / "06-build-change.patch").read_bytes())
+
+        index = (folder / "index.md").read_text(encoding="utf-8")
+        self.assertTrue(index.startswith(f"# {TASK['title']}\n"), index[:80])
+        lines = [line for line in index.splitlines() if line.startswith("- ")]
+        self.assertEqual([line.split()[4] for line in lines], self.names())
+        for line in lines:
+            self.assertRegex(line, r"^- \d{4}-\d\d-\d\d \d\d:\d\d:\d\d  (BUILD|CHECK)  \d\d-(build|check)-\S+  \S")
+        self.assertIn("not valid JSON", lines[1])
+        self.assertTrue(lines[4].endswith("the result BUILD left: inclusive comparison"), lines[4])
+        self.assertTrue(lines[7].endswith("FIX, 1 finding(s)"), lines[7])
+        self.assertTrue(lines[9].endswith("named it as asked " + "x" * 82), lines[9])  # 100 characters, on one line
+        self.assertTrue(lines[12].endswith("PASS, 0 finding(s)"), lines[12])
+
+    def test_an_audit_is_kept_too(self):
+        self.write_settings(keep_exchanges=True, audit="always", roles={
+            "build": {"instanceId": "maker", "model": "m"}, "check": {"instanceId": "judge", "model": "m"},
+            "audit": {"instanceId": "second", "model": "m"}})
+        answer = self.to_review()
+        self.review(answer)
+        answer = self.verdict()
+        self.assertEqual(answer["stage"], "audit", answer)
+        brief = self.brief_bytes(answer)
+        self.review(answer)
+        self.assertEqual(self.verdict()["stage"], "verified")
+        folder = self.kept / f"T001-r1-{self.run_id}"
+        self.assertEqual(self.names()[5:], ["06-audit-brief.md", "07-audit-result.json"])
+        self.assertEqual((folder / "06-audit-brief.md").read_bytes(), brief)
+
+    def test_results_that_cannot_be_used_are_kept_as_far_as_they_go(self):
+        self.write_settings(keep_exchanges=True, limits={"starts": 50})
+        self.prepare()
+        folder = self.kept / f"T001-r1-{self.run_id}"
+        self.result(self.build, json.dumps(RESULT | {"summary": "x" * 300_000}))
+        whole = self.left(self.build)
+        self.assertIn("larger than", self.gate()["outcome"])
+        self.assertEqual((folder / "02-build-result.unusable.json").read_bytes(), whole)
+        self.result(self.build, json.dumps(RESULT | {"summary": "y" * 1_500_000}))
+        large = self.left(self.build)
+        self.assertIn("larger than", self.gate()["outcome"])
+        self.assertEqual((folder / "04-build-result.unusable.first-1MB.json").read_bytes(), large[:1024 * 1024])
+        (self.build / ".kaz/result.json").mkdir()  # nothing that can be read at all
+        self.assertIn("could not be read", self.gate()["outcome"])
+        self.assertIn("could not be read", (folder / "06-build-result.unusable.txt").read_text(encoding="utf-8"))
+        self.assertEqual(len(self.names()), 7)  # each one was answered by a new brief
+
+    def test_the_same_work_checked_again_leaves_no_note_of_a_missing_result(self):
+        self.write_settings(keep_exchanges=True, max_changed_lines=1)
+        self.prepare()
+        self.fix()
+        self.assert_parked(self.gate(), "above the limit")
+        self.write_settings(keep_exchanges=True)
+        (self.build / ".kaz/result.json").unlink()
+        self.decide("--continue")
+        self.assertEqual(self.gate()["stage"], "check")
+        self.assertEqual(self.names(), ["01-build-brief.md", "02-build-result.json", "03-build-change.patch",
+                                        "04-build-change.patch", "05-check-brief.md"])
+
+    def test_clean_keeps_the_folder_and_doctor_reports_it(self):
+        self.write_settings(keep_exchanges=True)
+        self.prepare()
+        self.decide("--drop")
+        self.assertEqual(len(self.kaz("clean")["removed"]), 1)
+        self.assertFalse((self.home / "work" / f"T001-r1-{self.run_id}").exists())
+        self.assertEqual(self.names(), ["01-build-brief.md"])
+        said = self.kaz("doctor")["keep_exchanges"]
+        self.assertRegex(said, r"^on: .*exchanges holds 1 run\(s\), 0\.0 MB")
+        self.assertIn(str(self.kept), said)
+        self.write_settings()
+        said = self.kaz("doctor")["keep_exchanges"]
+        self.assertTrue(said.startswith("off"), said)
+        self.assertIn("holds 1 run(s)", said)  # what was kept earlier is still there, and still said
+
+    def test_a_folder_that_cannot_be_written_breaks_nothing(self):
+        self.write_settings(keep_exchanges=True)
+        self.kept.write_text("a file where the folder should be")
+        answer = self.to_review()
+        self.review(answer)
+        self.assertEqual(self.verdict()["stage"], "verified")
+        self.assertTrue(self.kept.is_file())
+        self.kept.unlink()
+        with mock.patch.object(Path, "open", side_effect=PermissionError(13, "read-only")):  # as on a read-only folder
+            kaz.exchanges.brief("T009-r1-abcd", "A title", "build", "text")
+            kaz.exchanges.result("T009-r1-abcd", "A title", "build", b"{}", None, "said")
+            kaz.exchanges.change("T009-r1-abcd", "A title", lambda: b"patch")
+        self.assertEqual(self.names(self.kept / "T009-r1-abcd"), [])
+        kaz.exchanges.brief("../outside", "A title", "build", "text")  # a run's name is never a path
+        self.assertFalse((self.home / "outside").exists())
+        self.assertIn("start", self.kaz("next"))
+
+    def test_a_patch_that_cannot_be_made_changes_nothing(self):
+        self.write_settings(keep_exchanges=True)
+        self.prepare()
+        self.fix()
+        real = kaz.Repo.git
+
+        def git_without_patches(repo, *args, **options):
+            kaz.require(not options.get("binary"), "Git diff failed")
+            return real(repo, *args, **options)
+
+        with mock.patch.object(kaz.Repo, "git", git_without_patches):
+            self.assertEqual(self.gate()["stage"], "check")
+        self.assertEqual(self.names(), ["01-build-brief.md", "02-build-result.json", "03-check-brief.md"])
+
+    def test_the_numbers_stay_right_when_runs_are_written_at_the_same_time(self):
+        self.write_settings(keep_exchanges=True)
+        kaz.load_settings(self.settings_path)
+        runs = ("T001-r1-aaaa", "T002-r1-bbbb")
+        with ThreadPoolExecutor(2) as pool:  # one writer for each run, as its lock makes sure
+            for run in runs:
+                pool.submit(lambda run=run: [kaz.exchanges.brief(run, "A title", "build", f"brief {n}") for n in range(40)])
+        for run in runs:
+            self.assertEqual([name[:2] for name in self.names(self.kept / run)], [f"{n:02d}" for n in range(1, 41)])
+            index = (self.kept / run / "index.md").read_text(encoding="utf-8")
+            self.assertEqual((index.count("# A title"), index.count("\n- ")), (1, 40))
+
+    def test_the_switch_must_be_true_or_false(self):
+        for wrong in ("yes", 1, None):
+            with self.subTest(wrong):
+                self.write_settings(keep_exchanges=wrong)
+                self.assert_hold(self.kaz("next"), '"keep_exchanges" must be true or false')
+        self.assertFalse(self.kept.exists())
+
+    def test_nothing_in_the_helper_reads_a_kept_file(self):
+        """They are written and never opened again: `exchanges` gives the rest of the helper nothing to read with."""
+        source = Path(kaz.exchanges.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"read_text|read_bytes|\.read\(|open\((?!\"xb\"|\"a\")")
+        used = set()
+        for file in Path(kaz.__file__).parent.glob("*.py"):
+            if not file.name.startswith(("test_", "panel")):
+                used |= set(re.findall(r"\bexchanges\.(\w+)", file.read_text(encoding="utf-8")))
+        self.assertEqual(used - {"py"}, {"on", "configure", "brief", "result", "change", "task_run", "scout_run", "LIMIT",
+                                         "size", "folder_in"})
+
+    def test_the_helper_works_without_the_file(self):
+        folder = self.root / "tool"
+        folder.mkdir()
+        for file in Path(kaz.__file__).parent.glob("*.py"):
+            if file.name != "exchanges.py" and not file.name.startswith("test_"):
+                shutil.copy(file, folder)
+        self.write_settings(keep_exchanges=True)
+
+        def run(command, *args):
+            done = subprocess.run([sys.executable, "-I", "-B", str(folder / "kaz.py"), command, "--settings",
+                                   str(self.settings_path), *args], capture_output=True, text=True, encoding="utf-8", timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        self.assertIn("not installed", run("doctor")["keep_exchanges"])
+        self.assertEqual(run("prepare", "--task", "T001")["stage"], "build")
+        self.assertFalse(self.kept.exists())
+
+
+class NoListYet(Case):
+    def test_a_list_that_does_not_exist_yet_is_said_plainly(self):
+        path = self.home / "tasks.csv"
+        path.unlink()
+        for command in (("next",), ("list",), ("add", "--title", "A task", "--kind", "fix"), ("prepare", "--task", "T001")):
+            with self.subTest(command=command[0]):
+                answer = self.kaz(*command)
+                self.assert_hold(answer, f"There is no task list yet at {path.resolve()}.")
+                self.assertNotIn("Errno", answer["outcome"])
+                self.assertIn("kaz import --source FILE", answer["next"])
+                self.assertIn("Task list", answer["next"])
+        self.assertIn("no task list yet", self.kaz("doctor")["tasks"])
+        write(self.root / "mine.md", "- Fix the fee at the threshold\n")
+        self.assertEqual(self.kaz("import", "--source", self.root / "mine.md")["added"], 1)  # the step it names works
+        self.assertNotEqual(self.kaz("list").get("stage"), "hold")
+
+    def test_another_read_error_keeps_its_wording(self):
+        path = self.home / "tasks.csv"
+        path.unlink()
+        path.mkdir()
+        self.assert_hold(self.kaz("next"), "The task list cannot be read: ")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
