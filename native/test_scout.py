@@ -1009,6 +1009,7 @@ class KeptExchanges(Case):
         self.prepare()
         expected = {"01-scout-brief.md": (self.copy / ".kaz/brief.md").read_bytes()}
         self.assertIn("has not written", self.review()["outcome"])
+        self.assertIn("has not written", self.review()["outcome"])  # asked again: the one note is enough
         self.result("Here is what I found.")
         expected["03-scout-result.unusable.json"] = (self.copy / ".kaz/result.json").read_bytes()
         self.assertIn("not valid JSON", self.review()["outcome"])

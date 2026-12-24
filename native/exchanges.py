@@ -67,7 +67,8 @@ def result(run, title, role, raw, problem=None, about=""):
         return
     who, now = role.upper(), _now()
     if raw is None and not problem:
-        return _keep(run, title, role, "no-result.txt", f"{who} left no result file. Looked for it at {now}.\n".encode(),
+        return _keep(run, title, role, "no-result.txt", (f"{who} left no result file. First looked for it at {now}.\n"
+                      "This is noted once, however often it was looked for after that.\n").encode(),
                      "no result file was there")
     if raw is None:
         return _keep(run, title, role, "result.unusable.txt",

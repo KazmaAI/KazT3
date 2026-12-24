@@ -73,7 +73,12 @@ class TaskError(Exception):
 
 
 class NoList(TaskError):
-    """The list's file is not there, which is how every new KazT3 folder starts."""
+    """The list's file is not there, which is how every new KazT3 folder starts. `path` is the file that was asked for,
+    so a caller can tell the list in use from another file it was given."""
+
+    def __init__(self, path):
+        self.path = path
+        super().__init__(f"There is no task list yet at {path}.")
 
 
 def _require(ok, problem):
@@ -248,7 +253,7 @@ def _read_bytes(path):
     try:
         return Path(path).read_bytes()
     except FileNotFoundError:
-        raise NoList(f"There is no task list yet at {path}.") from None
+        raise NoList(path) from None
     except OSError as exc:
         raise TaskError(f"The task list cannot be read: {exc}") from None
 
@@ -964,6 +969,9 @@ def main(argv=None):
     args = _arguments(argv)
     try:
         print(_run(args))
+    except NoList as exc:  # here the file was named by hand, so a wrong name is the likely reason
+        print(f"There is no file at {exc.path}.", file=sys.stderr)
+        return 2
     except TaskError as exc:
         print(exc, file=sys.stderr)
         return 2

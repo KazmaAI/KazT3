@@ -99,8 +99,9 @@ def read_worker_result(state, problem_with):
     """SCOUT's result as (value, problem). What was found is copied for the owner when the settings ask for it."""
     keeping = kaz.exchanges
     value, problem, raw = kaz.result_file(state["copy"], problem_with, keeping.LIMIT + 1 if keeping.on() else 0)
-    keeping.result(keeping.scout_run(state["run"]), state["title"], "scout", raw, problem,
-                   f"proposals for {len(value['tasks'])} task(s)" if value else "")
+    if raw is not None or problem or not state["unanswered"]:  # one note of a missing result for each time SCOUT was sent
+        keeping.result(keeping.scout_run(state["run"]), state["title"], "scout", raw, problem,
+                       f"proposals for {len(value['tasks'])} task(s)" if value else "")
     return value, problem
 
 

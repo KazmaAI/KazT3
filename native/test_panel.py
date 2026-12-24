@@ -1708,6 +1708,16 @@ class WindowTests(Case):
         (home / "work").mkdir(parents=True)
         cfg = logic.with_home(logic.default_settings(), home)
         cfg["project"] = str(self.root)
+        step = {one["id"]: one for one in logic.guide(self.env, cfg, {"confirmed": {}})}["list"]  # no list yet
+        self.assertEqual((step["state"], step["go"][1]), ("not_set_up", ("setup", "tasks")))
+        self.assertIn("There is no task list yet at", step["detail"])
+        self.assertIn('setup step "Task list"', step["detail"])
+        self.assertNotIn("cannot be read", step["detail"])
+        Path(cfg["tasks"]).mkdir()  # another problem keeps its wording
+        step = {one["id"]: one for one in logic.guide(self.env, cfg, {"confirmed": {}})}["list"]
+        self.assertEqual(step["state"], "needs_you")
+        self.assertIn("The list cannot be read: ", step["detail"])
+        Path(cfg["tasks"]).rmdir()
         logic.tasklist.write_new(cfg["tasks"], [])
         steps = {one["id"]: one for one in logic.guide(self.env, cfg, {"confirmed": {}})}
         self.assertEqual([steps[key]["state"] for key in ("list", "prepare", "confirm", "start")],
@@ -2200,6 +2210,23 @@ class WorkshopWindowTests(Workshop):
         app.view.done()  # nothing open: the ordinary question
         self.assertIn("Tasks that need it may then start", self.asked[-1])
         self.assertEqual(self.errors, [])
+
+    def test_a_list_that_is_not_there_yet_has_nothing_to_fix(self):
+        path = Path(self.cfg["tasks"])
+        saved = path.read_bytes()
+        path.unlink()
+        _, root, app = self.open_app()
+        app.show_tab("tasks")
+        root.update()
+        said = app.view.note.cget("text")
+        self.assertIn("There is no task list yet at", said)
+        self.assertIn('setup step "Task list"', said)
+        self.assertNotIn("fix tasks.csv", said)
+        path.mkdir()  # a list that is there and cannot be read is still one to fix
+        app.view.draw()
+        self.assertIn("Open the folder, fix tasks.csv, then Refresh.", app.view.note.cget("text"))
+        path.rmdir()
+        path.write_bytes(saved)
 
     def test_a_task_with_kept_inputs_and_outputs_has_a_link_to_them(self):
         kept = logic.exchanges_folder(self.cfg["home"]) / "K001-r1-abcd1234"

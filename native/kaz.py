@@ -1015,16 +1015,19 @@ class Run:
         """The result of the worker that is out, as read_result gives it. `about` says in a few words what a usable
         one says. Whatever was found is copied for the owner, as it is, before anything is decided from it."""
         value, problem, raw = result_file(folder, problem_with, exchanges.LIMIT + 1 if exchanges.on() else 0)
-        # No worker was asked when the owner had the same work checked again, so none left nothing.
-        if exchanges.on() and (raw is not None or problem or not self.state["recheck"]):
+        # No worker was asked when the owner had the same work checked again: what is there was kept the first time.
+        # And one note of a missing result is enough for one hand-off, however often the worker is asked about.
+        again = self.state["recheck"] or (raw is None and not problem and self.state["unanswered"] > 0)
+        if exchanges.on() and not again:
             exchanges.result(self.kept, self.task["title"], self.state["stage"], raw, problem, about(value) if value else "")
         return value, problem
 
-    def keep_change(self, candidate):
-        """The candidate as a patch on the base, made by the trusted repository and never in the worker's copy."""
+    def keep_change(self, work):
+        """What BUILD left, a tree or a commit, as a patch on the base. Made by the trusted repository and never in
+        the worker's copy."""
         def patch():
             return self.repo.git("diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
-                                 "--dst-prefix=b/", self.state["base"], candidate, binary=True)
+                                 "--dst-prefix=b/", self.state["base"], work, binary=True)
         with contextlib.suppress(Hold, OSError):  # not having the copy must not change what the gate decides
             exchanges.change(self.kept, self.task["title"], patch)
 
@@ -1960,6 +1963,7 @@ def gate(run):
     run.require_current()
     run.require_independent_reviewer()
     state["cancel"] = None
+    again = state["recheck"]  # the same work as the last gate saw: remembered here, because later moves clear it
     result, problem = run.read_result(run.folder / "build", build_result_problem,
                                       lambda value: value["blocked"] or value["summary"])
     if problem:
@@ -1979,18 +1983,23 @@ def gate(run):
     scratch = run.folder / f"gate-{secrets.token_hex(3)}"
     scratch.mkdir()
     try:
-        judge(run, result, scratch)
+        judge(run, result, scratch, again)
     finally:
         discard(scratch)
     return run.commit()
 
 
-def judge(run, result, scratch):
-    """Every hard rule, cheapest first. Ends in a repair, a hold, or a candidate handed to CHECK."""
+def judge(run, result, scratch, again=False):
+    """Every hard rule, cheapest first. Ends in a repair, a hold, or a candidate handed to CHECK.
+    `again` says that this work was judged before, so the owner's copy of it exists already."""
     state, settings, repo, task = run.state, run.settings, run.repo, run.task
     base, state["outside"] = state["base"], []
     tree = repo.snapshot(base, run.folder / "build", scratch / "index")
     unchanged = tree == repo.git("rev-parse", base + "^{tree}")
+    # For the owner, before any rule can stop the gate: work that BUILD left and then called blocked exists nowhere else.
+    # The candidate has this same tree. Work that was already rejected was kept when it first came.
+    if not (unchanged or again or tree in state["seen"]):
+        run.keep_change(tree)
 
     def refuse(findings, only_the_list=False):
         run.tell("gate", "helper", f"Not accepted, {len(findings)} finding(s)", findings=findings, tree=tree)
@@ -2010,7 +2019,6 @@ def judge(run, result, scratch):
     state["seen"].append(tree)
     message = f"{task['title']}\n\nTask {task['id']} revision {task['rev']}. Prepared by KazT3, not yet reviewed."
     candidate = commit(repo, tree, base, message)
-    run.keep_change(candidate)
 
     change = read_change(repo, settings, base, candidate)
     # Git follows a junction and takes the files behind it for plain files, so the modes do not show it. Only
@@ -3013,7 +3021,10 @@ def _answer_to(args):
     except Hold as exc:
         return stopped(settings, args, exc)
     except task_list.NoList as exc:
-        return stopped(settings, args, Hold(" ".join(exc.problems), NO_LIST_STEP))
+        # Only the list in use is made by the window or `kaz import`. Another file, such as a draft given to SCOUT, is not.
+        if settings and os.path.normcase(str(exc.path)) == os.path.normcase(str(settings["tasks"])):
+            return stopped(settings, args, Hold(" ".join(exc.problems), NO_LIST_STEP))
+        return stopped(settings, args, f"There is no file at {exc.path}.")
     except task_list.TaskError as exc:
         return stopped(settings, args, " ".join(exc.problems))
     except OSError as exc:

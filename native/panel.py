@@ -40,7 +40,7 @@ if __name__ == "__main__" and minimum.problem():
     sys.exit(too_old())
 
 import panel_logic as logic  # noqa: E402
-from panel_logic import SetupError, TaskError  # noqa: E402
+from panel_logic import NoList, SetupError, TaskError  # noqa: E402
 
 # The colours of kazma.ai: deep navy and one blue, by night and by day. Tags are a tint with text of the same hue.
 THEMES = {
@@ -2085,7 +2085,10 @@ class TasksTab(Tab):
             rows = logic.task_rows(self.cfg, self.answers, self.blocked)
         except TaskError as exc:
             self.rows = {}
-            self.note.configure(text="\n".join(exc.problems) + "\nOpen the folder, fix tasks.csv, then Refresh.")
+            # A list that is not there yet has nothing to fix: it is made in the setup.
+            step = (logic.NO_LIST_STEP + ' "Import a list…" opens it. Then Refresh.' if isinstance(exc, NoList) else
+                    "Open the folder, fix tasks.csv, then Refresh.")
+            self.note.configure(text="\n".join(exc.problems) + "\n" + step)
             return
         self.note.configure(text="")
         self.rows = {r["id"]: r for r in rows if self.show_done.get() or r["state"] != "done" or r["id"] == keep}

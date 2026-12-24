@@ -31,7 +31,7 @@ import intake  # noqa: E402
 import minimum  # noqa: E402
 import record as rec  # noqa: E402
 import tasks as tasklist  # noqa: E402
-from tasks import TaskError  # noqa: E402
+from tasks import NoList, TaskError  # noqa: E402
 
 MIN_PYTHON = minimum.MINIMUM_PYTHON
 PUBLISH_GIT = (2, 40)  # combining tasks into one batch needs `git merge-tree --merge-base`
@@ -592,6 +592,9 @@ KEEP_HELP = ("A copy of everything each worker is given and everything it leaves
              "for BUILD, the change as a patch. One folder per run, numbered in the order it happened, in the folder below. "
              "Nothing is masked, so the files can hold anything a worker read or wrote; they stay on this computer, and "
              "cleaning up working copies never deletes them. It counts once you save.")
+
+
+NO_LIST_STEP = 'Make it in the setup step "Task list": it imports the list you have or starts from the example.'
 
 
 def exchanges_folder(home):
@@ -2207,14 +2210,19 @@ def guide(env, cfg, setup, status=None):
     try:
         tasks = tasklist.load(cfg["tasks"])
         drafts, lacking = draft_gaps(cfg["tasks"])
-        problem = ""
+        problem, missing = "", ""
+    except NoList as exc:
+        tasks, drafts, lacking, problem, missing = {}, 0, 0, "", str(exc)
     except (TaskError, OSError) as exc:
-        tasks, drafts, lacking, problem = {}, 0, 0, str(exc)
+        tasks, drafts, lacking, problem, missing = {}, 0, 0, str(exc), ""
     open_tasks = [task for task in tasks.values() if task["state"] != "done"]
     ready = [task for task in tasks.values() if task["state"] == "ready"]
     if problem:
         steps.append(_guide("list", "Bring in your task list", "needs_you", f"The list cannot be read: {problem}",
                             ("Open the Tasks tab", ("tab", "tasks"))))
+    elif missing:  # nothing is wrong with a list that was not made yet
+        steps.append(_guide("list", "Bring in your task list", "not_set_up", f"{missing} {NO_LIST_STEP}",
+                            ("Import a list…", ("setup", "tasks"))))
     elif not tasks:
         steps.append(_guide("list", "Bring in your task list", "not_set_up",
                             "The list is empty. Import the list you already have (a Markdown table or list, or a "

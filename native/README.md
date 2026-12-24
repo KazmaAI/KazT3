@@ -289,10 +289,17 @@ this on. It is off unless you do.
   - `…-brief.md` is what the worker was told, exactly as it got it.
   - `…-result.json` is the result file exactly as the worker left it. One that KazT3 could not
     use is kept too, as `…-result.unusable.json` (of a file larger than 1 MB only the first 1 MB,
-    and the name says so). When a worker left no result file, a small `…-no-result.txt` says so.
+    and the name says so). When a worker left no result file, a small `…-no-result.txt` says so,
+    once for each time the worker was sent, however often KazT3 looked after that.
   - `…-build-change.patch` is BUILD's change. `git apply` puts it on the commit the task started
-    from.
+    from. It is kept whenever BUILD left a change, also when BUILD said it was blocked. Work that
+    is identical to an attempt already rejected is not kept a second time.
   - `index.md` lists the files with the time, the worker and what each one is.
+  - When you have the same work checked again, nothing new is kept, because no worker was asked.
+    If a command stops with an error after it read a result, the next try reads the same file
+    and keeps it once more: two equal files in a row mean one result, read twice.
+  - The numbers have two digits. A run with more than 99 files goes on with three, and a plain
+    listing then sorts those out of place; `index.md` always has the right order.
 - **Open the folder** on the same page opens it. On the Tasks tab, **Open its inputs and outputs**
   appears under the table for a selected task that has such a folder, and opens its newest run.
 - These files are for you only and are kept as they are. **Nothing is masked: they can contain

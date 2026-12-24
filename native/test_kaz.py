@@ -3078,17 +3078,67 @@ class KeptExchanges(Case):
         self.assertIn("could not be read", (folder / "06-build-result.unusable.txt").read_text(encoding="utf-8"))
         self.assertEqual(len(self.names()), 7)  # each one was answered by a new brief
 
-    def test_the_same_work_checked_again_leaves_no_note_of_a_missing_result(self):
+    def checked_again(self, still_there):
+        """The owner has the same work checked again, with or without the result file BUILD left."""
         self.write_settings(keep_exchanges=True, max_changed_lines=1)
         self.prepare()
         self.fix()
         self.assert_parked(self.gate(), "above the limit")
         self.write_settings(keep_exchanges=True)
-        (self.build / ".kaz/result.json").unlink()
+        if not still_there:
+            (self.build / ".kaz/result.json").unlink()
         self.decide("--continue")
         self.assertEqual(self.gate()["stage"], "check")
         self.assertEqual(self.names(), ["01-build-brief.md", "02-build-result.json", "03-build-change.patch",
-                                        "04-build-change.patch", "05-check-brief.md"])
+                                        "04-check-brief.md"])
+        index = (self.kept / f"T001-r1-{self.run_id}" / "index.md").read_text(encoding="utf-8")
+        self.assertEqual(index.count("the result BUILD left"), 1)
+
+    def test_the_same_work_checked_again_is_not_kept_a_second_time(self):
+        self.checked_again(still_there=True)
+
+    def test_the_same_work_checked_again_leaves_no_note_of_a_missing_result(self):
+        self.checked_again(still_there=False)
+
+    def test_work_that_build_left_and_called_blocked_is_kept(self):
+        self.write_settings(keep_exchanges=True)
+        self.prepare()
+        self.edit("shop/shipping.py", FIXED)
+        self.built(blocked="Which currency?")
+        self.assert_parked(self.gate(), "Which currency?")
+        self.assertEqual(self.names(), ["01-build-brief.md", "02-build-result.json", "03-build-change.patch"])
+        patch = self.kept / f"T001-r1-{self.run_id}" / "03-build-change.patch"
+        self.assertIn(b"shop/shipping.py", patch.read_bytes())
+        work = git(self.project, "rev-parse", self.base + "^{tree}")
+        self.assertNotEqual(self.tree_of(patch), work)  # the patch on the base gives what BUILD left, not the base
+        self.assertEqual(self.decide("--continue", reason="Euro")["stage"], "build")
+        self.assertEqual(self.names()[3:], ["04-build-brief.md"])
+
+    def test_blocked_without_a_change_and_work_that_was_rejected_before_leave_no_patch(self):
+        self.write_settings(keep_exchanges=True)
+        self.prepare()
+        self.built(blocked="Which currency?")
+        self.assert_parked(self.gate(), "Which currency?")
+        self.assertEqual(self.names(), ["01-build-brief.md", "02-build-result.json"])
+        self.decide("--continue", reason="Euro")
+        self.built()
+        self.assertEqual(self.gate()["stage"], "build")  # no change was made: back to BUILD
+        self.assertEqual(self.names()[2:], ["03-build-brief.md", "04-build-result.json", "05-build-brief.md"])
+
+    def test_a_worker_asked_about_many_times_leaves_one_note(self):
+        self.write_settings(keep_exchanges=True)
+        self.prepare()
+        for _ in range(4):
+            self.assertIn("has not written", self.gate()["note"])
+        self.assertEqual(self.names(), ["01-build-brief.md", "02-build-no-result.txt"])
+        self.assertIn("noted once", (self.kept / f"T001-r1-{self.run_id}" / "02-build-no-result.txt").read_text())
+        answer = self.failed("ended without a result")  # sent again: a new hand-off, so a new note if it is silent again
+        self.assertEqual(answer["stage"], "build", answer)
+        self.gate(), self.gate()
+        self.fix()
+        self.assertEqual(self.gate()["stage"], "check")
+        self.assertEqual(self.names()[2:], ["03-build-brief.md", "04-build-no-result.txt", "05-build-result.json",
+                                            "06-build-change.patch", "07-check-brief.md"])
 
     def test_clean_keeps_the_folder_and_doctor_reports_it(self):
         self.write_settings(keep_exchanges=True)
@@ -3200,6 +3250,15 @@ class NoListYet(Case):
         write(self.root / "mine.md", "- Fix the fee at the threshold\n")
         self.assertEqual(self.kaz("import", "--source", self.root / "mine.md")["added"], 1)  # the step it names works
         self.assertNotEqual(self.kaz("list").get("stage"), "hold")
+
+    def test_another_file_that_is_missing_gets_no_advice_about_the_list(self):
+        """`kaz import` makes the list in use, never a draft given to SCOUT: its advice would lead nowhere."""
+        missing = self.root / "draft.csv"
+        answer = self.kaz("scout-prepare", "--draft", missing)
+        self.assert_hold(answer, f"There is no file at {missing.resolve()}.")
+        self.assertNotIn("no task list yet", answer["outcome"])
+        self.assertNotIn("kaz import", answer["next"])
+        self.assertNotIn("Task list", answer["next"])
 
     def test_another_read_error_keeps_its_wording(self):
         path = self.home / "tasks.csv"
