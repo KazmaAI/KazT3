@@ -249,6 +249,66 @@ that folder stay. Your project and T3's settings are never deleted.
 Then, by hand: remove the KazT3 project and the KazT3 Orchestrator provider in T3, and delete the
 program folder. The window names the provider to remove.
 
+## When something goes wrong: the debug log
+
+KazT3 can write down every step it takes, so that the cause of a problem can be found afterwards.
+It is off unless you turn it on.
+
+- Turn it on with **Settings → Troubleshooting → Write a debug log**, then **Save changes**. In
+  the settings file this is `"debug": true`.
+- From then on the file `debug.log` in your KazT3 folder gets one line for every helper command
+  (when it started, how long it took, how it ended), for every Git and GitHub call (with what Git
+  or GitHub said when it failed), and the full output of your project's test commands. An
+  unexpected error is written with all its details, also one of the window.
+- **Open the debug log** on the same page opens the file.
+- For one command only, without changing the settings, set the environment variable
+  `KAZT3_DEBUG=1` before you run it. This also works when the settings file itself is the problem.
+  If that file cannot be read at all, the log is written beside it and the command is noted by
+  its name only, because your words never to publish are then not known. The log is never written
+  inside your project.
+- No passwords or tokens are written: no environment variables, nothing that was piped into a
+  program (the text of a pull request appears only as its length), and anything that looks like a
+  token, as well as your "words never to publish", is replaced by `***`. Still read the file
+  before you send it to somebody, because the output of your own tests is in it.
+- At 20 MB the file is renamed to `debug.1.log`, replacing an earlier one, and a new file is
+  started. Cleaning up never deletes either. Turn the switch off again when you are done.
+
+## Keeping every task's input and output
+
+KazT3 deletes a task's working copies when they are no longer needed, and its record keeps only
+shortened forms of what the workers were told and what they answered. If you want all of it, turn
+this on. It is off unless you do.
+
+- Turn it on with **Settings → Troubleshooting → Keep every task's input and output**, then
+  **Save changes**. In the settings file this is `"keep_exchanges": true`.
+- From then on the folder `exchanges` in your KazT3 folder gets one folder for each run of a task,
+  named like `T001-r1-3f9a2c1b`, and one for each SCOUT run, named like `scout-5d0e77aa`. Inside,
+  the files are numbered in the order things happened, so the list of files reads as the story:
+  `01-build-brief.md`, `02-build-result.json`, `03-build-change.patch`, `04-check-brief.md`,
+  `05-check-result.json`, and `06-build-brief.md` if the work went back for a repair.
+  - `…-brief.md` is what the worker was told, exactly as it got it.
+  - `…-result.json` is the result file exactly as the worker left it. One that KazT3 could not
+    use is kept too, as `…-result.unusable.json` (of a file larger than 1 MB only the first 1 MB,
+    and the name says so). When a worker left no result file, a small `…-no-result.txt` says so,
+    once for each time the worker was sent, however often KazT3 looked after that.
+  - `…-build-change.patch` is BUILD's change. `git apply` puts it on the commit the task started
+    from. It is kept whenever BUILD left a change, also when BUILD said it was blocked. Work that
+    is identical to an attempt already rejected is not kept a second time.
+  - `index.md` lists the files with the time, the worker and what each one is.
+  - When you have the same work checked again, nothing new is kept, because no worker was asked.
+    If a command stops with an error after it read a result, the next try reads the same file
+    and keeps it once more: two equal files in a row mean one result, read twice.
+  - The numbers have two digits. A run with more than 99 files goes on with three, and a plain
+    listing then sorts those out of place; `index.md` always has the right order.
+- **Open the folder** on the same page opens it. On the Tasks tab, **Open its inputs and outputs**
+  appears under the table for a selected task that has such a folder, and opens its newest run.
+- These files are for you only and are kept as they are. **Nothing is masked: they can contain
+  anything a worker read or wrote**, including what your "words never to publish" would hide
+  elsewhere. Read them before you send one to somebody.
+- KazT3 only writes these files and never reads them, so nothing in them can change what a task
+  does. Cleaning up never deletes them and nothing limits their size: delete old folders yourself.
+  `doctor` says whether this is on, where the folder is and how large it is.
+
 ## Good to know
 
 - Your KazT3 folder holds `settings.json`, `tasks.csv`, `record.db`, notes and the working copies.

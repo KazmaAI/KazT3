@@ -598,7 +598,7 @@ class CommandLine(FileCase):
     def test_errors_are_one_plain_message(self):
         done = self.run_tool("check", "missing.csv")
         self.assertEqual(done.returncode, 2)
-        self.assertIn("cannot be read", done.stderr)
+        self.assertIn("There is no file at missing.csv.", done.stderr)  # named by hand: no advice about making a list
         self.assertNotIn("Traceback", done.stderr)
 
     def test_example_list_is_valid(self):

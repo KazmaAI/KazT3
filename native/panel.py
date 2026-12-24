@@ -40,7 +40,7 @@ if __name__ == "__main__" and minimum.problem():
     sys.exit(too_old())
 
 import panel_logic as logic  # noqa: E402
-from panel_logic import SetupError, TaskError  # noqa: E402
+from panel_logic import NoList, SetupError, TaskError  # noqa: E402
 
 # The colours of kazma.ai: deep navy and one blue, by night and by day. Tags are a tint with text of the same hue.
 THEMES = {
@@ -2046,6 +2046,9 @@ class TasksTab(Tab):
                                        ("status", "Where it stands", 280, True)],
                                8, scale=self.app.scale, on_select=self.pick)
         self.table.pack(fill="both", expand=True, pady=6)
+        self.kept_folder = None
+        self.kept = ttk.Button(inner, text="Open its inputs and outputs", style="Link.TButton",
+                               command=lambda: open_file_or_folder(self.app, self.kept_folder))
         self.form = TaskForm(inner, fixed_order=True)
         self.form.pack(fill="x")
         line = row(bottom, pady=(0, 4))
@@ -2082,7 +2085,10 @@ class TasksTab(Tab):
             rows = logic.task_rows(self.cfg, self.answers, self.blocked)
         except TaskError as exc:
             self.rows = {}
-            self.note.configure(text="\n".join(exc.problems) + "\nOpen the folder, fix tasks.csv, then Refresh.")
+            # A list that is not there yet has nothing to fix: it is made in the setup.
+            step = (logic.NO_LIST_STEP + ' "Import a list…" opens it. Then Refresh.' if isinstance(exc, NoList) else
+                    "Open the folder, fix tasks.csv, then Refresh.")
+            self.note.configure(text="\n".join(exc.problems) + "\n" + step)
             return
         self.note.configure(text="")
         self.rows = {r["id"]: r for r in rows if self.show_done.get() or r["state"] != "done" or r["id"] == keep}
@@ -2094,12 +2100,22 @@ class TasksTab(Tab):
             self.table.view.see(keep)
         else:
             self.form.load(None)
+            self.show_kept(None)
 
     def pick(self):
         task = self.rows.get(self.table.selected())
         self.form.load(task)
+        self.show_kept(task)
         if task:
             self.page.reveal(self.form)
+
+    def show_kept(self, task):
+        """The link to what the task's workers were given and left: only when a copy of its newest run was kept."""
+        self.kept_folder = logic.newest_exchange(self.cfg["home"], task["id"]) if task else None
+        if self.kept_folder:
+            self.kept.pack(anchor="w", before=self.form)
+        else:
+            self.kept.pack_forget()
 
     def chosen(self):
         key = self.table.selected()
@@ -2212,6 +2228,8 @@ class SettingsTab(Tab):
                             ("Rules", RulesSection), ("Delivery", DeliverySection)):
             self.anchor(inner, title)
             self.sections.append(kind(self.app, inner, self.edited))
+        self.anchor(inner, "Troubleshooting")
+        self.build_debug(inner)
         self.anchor(inner, "Files and removal")
         self.build_places(inner)
         for title in self.anchors:
@@ -2231,6 +2249,24 @@ class SettingsTab(Tab):
         height = max(self.page.inner.winfo_reqheight(), 1)
         self.page.canvas.yview_moveto(self.anchors[title].winfo_y() / height)
 
+    def build_debug(self, inner):
+        heading(inner, "Troubleshooting", "Leave this off unless you are looking for the cause of a problem.")
+        self.debug = tk.BooleanVar(value=self.edited.get("debug") is True)
+        ttk.Checkbutton(inner, text="Write a debug log", variable=self.debug).pack(anchor="w")
+        log = logic.debug_file(self.cfg["home"])
+        label(inner, f"{logic.DEBUG_HELP}\n{log}", "Muted.TLabel").pack(fill="x", padx=(26, 0))
+        line = row(inner)
+        ttk.Button(line, text="Open the debug log", style="Link.TButton",
+                   command=lambda: open_file_or_folder(self.app, log)).pack(side="left", padx=(26, 0))
+        self.keep_exchanges = tk.BooleanVar(value=self.edited.get("keep_exchanges") is True)
+        ttk.Checkbutton(inner, text="Keep every task's input and output",
+                        variable=self.keep_exchanges).pack(anchor="w", pady=(10, 0))
+        kept = logic.exchanges_folder(self.cfg["home"])
+        label(inner, f"{logic.KEEP_HELP}\n{kept}", "Muted.TLabel").pack(fill="x", padx=(26, 0))
+        line = row(inner)
+        ttk.Button(line, text="Open the folder", style="Link.TButton",
+                   command=lambda: open_file_or_folder(self.app, kept)).pack(side="left", padx=(26, 0))
+
     def build_places(self, inner):
         heading(inner, "Where KazT3 keeps things",
                 "Besides the KazT3 folder above, KazT3 keeps these outside your project.")
@@ -2248,6 +2284,8 @@ class SettingsTab(Tab):
         def act():
             for section in self.sections:
                 section.collect()
+            self.edited["debug"] = bool(self.debug.get())
+            self.edited["keep_exchanges"] = bool(self.keep_exchanges.get())
             rules = next(one for one in self.sections if isinstance(one, RulesSection))
             if rules.pending():  # saving for another reason must not switch this on unseen
                 found = ", ".join(rules.suggestion)
@@ -2885,6 +2923,7 @@ class App:
 
     def crash(self, kind, value, trace):
         sys.__excepthook__(kind, value, trace)
+        logic.note_crash(self.cfg, (kind, value, trace))
         self.say(f"Something unexpected went wrong: {value}. Try again; if it happens again, restart KazT3 and "
                  "run the health check in Settings.", "error")
 

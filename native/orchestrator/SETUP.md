@@ -75,12 +75,14 @@ The roles, under `roles` in the settings (the setup window writes them):
 | `audit` | optional, on another provider than `build` (unless `audit` is `never`) | a second review after CHECK for some tasks. Without it, another worker with CHECK's provider and model does it | 20 minutes |
 | `scout` | optional | proposes "done when" and areas for draft tasks. Without it, SCOUT uses CHECK's provider and model | 45 minutes |
 
-Two settings go with them:
+Two settings go with them, and one is for finding the cause of a problem:
 
 | Setting | Values | What it does |
 |---|---|---|
 | `audit` | `risk` (default), `always`, `never` | when AUDIT looks: for risky work (a task marked risky, sensitive files, a large change), for every task, or only when you ask for one |
 | `delivery.ci.none_after_minutes` | a whole number, default 10 | how long CI may report nothing before the project counts as having no CI; merging then needs your yes |
+| `debug` | `true` or `false` (default) | when on, the helper appends every command, every Git and GitHub call and the full output of the project's test commands to `<home>/debug.log`, without secrets. At 20 MB the file becomes `debug.1.log`. The environment variable `KAZT3_DEBUG=1` turns it on for one command, also when the settings cannot be loaded. `kaz doctor` says whether it is on and where the file is |
+| `keep_exchanges` | `true` or `false` (default) | when on, the helper keeps a copy of everything every worker is given and leaves, under `<home>/exchanges/`, one folder per run (`<task id>-r<rev>-<run id>`, `scout-<run id>`), numbered in the order it happened: each brief, each result file as the worker left it (also an unusable one, and a note when there was none), BUILD's change as a patch, and an `index.md`. Nothing is masked, so the files can contain anything a worker read or wrote. The helper never reads them and `kaz clean` never deletes them. `kaz doctor` says whether it is on, where the folder is and how large it is |
 
 These have no field in the window, which keeps them once you add them to `<home>/settings.json`:
 

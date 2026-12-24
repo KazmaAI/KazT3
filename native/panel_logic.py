@@ -31,7 +31,7 @@ import intake  # noqa: E402
 import minimum  # noqa: E402
 import record as rec  # noqa: E402
 import tasks as tasklist  # noqa: E402
-from tasks import TaskError  # noqa: E402
+from tasks import NoList, TaskError  # noqa: E402
 
 MIN_PYTHON = minimum.MINIMUM_PYTHON
 PUBLISH_GIT = (2, 40)  # combining tasks into one batch needs `git merge-tree --merge-base`
@@ -541,7 +541,8 @@ def default_settings():
         "checks": [], "regression": None, "test_paths": [], "require_regression_for": ["fix"],
         "protected": [".github/"], "never_publish": [], "shared_areas": [], "max_changed_lines": 800,
         "limits": {"repairs": 3, "starts": 10}, "parallel": 2, "features_wait_for_fixes": False,
-        "publish": "batch", "auto_merge": False, "delivery": default_delivery(), "build_notes": "",
+        "publish": "batch", "auto_merge": False, "delivery": default_delivery(), "build_notes": "", "debug": False,
+        "keep_exchanges": False,
     }
 
 
@@ -575,6 +576,52 @@ def with_home(cfg, home):
 
 def settings_path(home):
     return Path(home) / "settings.json"
+
+
+DEBUG_HELP = ("For finding out why something went wrong. Every helper command, every Git and GitHub call and the full "
+              "output of your test commands is then written to the file below. Passwords, tokens and your words never "
+              "to publish are left out. It counts once you save.")
+
+
+def debug_file(home):
+    """Where the helper writes when "debug" is on. The name is the helper's own."""
+    return Path(home) / "debug.log"
+
+
+KEEP_HELP = ("A copy of everything each worker is given and everything it leaves: its instructions, its result file and, "
+             "for BUILD, the change as a patch. One folder per run, numbered in the order it happened, in the folder below. "
+             "Nothing is masked, so the files can hold anything a worker read or wrote; they stay on this computer, and "
+             "cleaning up working copies never deletes them. It counts once you save.")
+
+
+NO_LIST_STEP = 'Make it in the setup step "Task list": it imports the list you have or starts from the example.'
+
+
+def exchanges_folder(home):
+    """Where the helper keeps them when "keep_exchanges" is on. The name is the helper's own."""
+    return Path(home) / "exchanges"
+
+
+def newest_exchange(home, task_id):
+    """The folder of the task's newest run that has something kept, or None. Only names and dates are looked at."""
+    try:
+        found = [path for path in exchanges_folder(home).iterdir()
+                 if path.is_dir() and re.fullmatch(re.escape(task_id) + r"-r\d+-[0-9a-f]+", path.name)]
+        return max(found, key=lambda path: path.stat().st_mtime, default=None)
+    except OSError:
+        return None
+
+
+def note_crash(cfg, error):
+    """An unexpected error of the window, in the same debug log as the helper's steps, if that is switched on."""
+    try:
+        import debug
+        if cfg.get("home") and (cfg.get("debug") is True or debug.forced()):
+            debug.start(cfg["home"], cfg.get("never_publish") or ())
+            debug.failure("window", error=error)
+            debug.stop()
+    except Exception:  # noqa: BLE001  the user is told about the error itself; this is only a note of it
+        pass
 
 
 def load_settings(home):
@@ -1742,7 +1789,8 @@ def kept_places(env, cfg, setup):
 
 
 HOME_ITEMS = ("settings.json", DRAFT_SETTINGS, "setup.json", "tasks.csv", "tasks.csv.lock", "tasks.import.csv", "record.db",
-              "record.db-journal", "record.db-wal", "record.db-shm", "notes.md", "orchestrator.md", "work", "scout")
+              "record.db-journal", "record.db-wal", "record.db-shm", "notes.md", "orchestrator.md", "work", "scout",
+              "debug.log", "debug.1.log", "exchanges")
 
 
 def _overlaps(one, other):
@@ -2162,14 +2210,19 @@ def guide(env, cfg, setup, status=None):
     try:
         tasks = tasklist.load(cfg["tasks"])
         drafts, lacking = draft_gaps(cfg["tasks"])
-        problem = ""
+        problem, missing = "", ""
+    except NoList as exc:
+        tasks, drafts, lacking, problem, missing = {}, 0, 0, "", str(exc)
     except (TaskError, OSError) as exc:
-        tasks, drafts, lacking, problem = {}, 0, 0, str(exc)
+        tasks, drafts, lacking, problem, missing = {}, 0, 0, str(exc), ""
     open_tasks = [task for task in tasks.values() if task["state"] != "done"]
     ready = [task for task in tasks.values() if task["state"] == "ready"]
     if problem:
         steps.append(_guide("list", "Bring in your task list", "needs_you", f"The list cannot be read: {problem}",
                             ("Open the Tasks tab", ("tab", "tasks"))))
+    elif missing:  # nothing is wrong with a list that was not made yet
+        steps.append(_guide("list", "Bring in your task list", "not_set_up", f"{missing} {NO_LIST_STEP}",
+                            ("Import a list…", ("setup", "tasks"))))
     elif not tasks:
         steps.append(_guide("list", "Bring in your task list", "not_set_up",
                             "The list is empty. Import the list you already have (a Markdown table or list, or a "
