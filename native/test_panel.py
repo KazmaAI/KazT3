@@ -1485,6 +1485,19 @@ class WindowTests(Case):
         root.update()
         return app.view.section
 
+    def test_changing_the_look_redraws_the_window_where_it_was(self):
+        panel, root, app = self.open_app()
+        root.update()
+        try:
+            for look in ("light", "dark"):
+                app.set_theme(look)
+                root.update()
+                self.assertEqual((panel.THEME, app.view.key), (look, "parts"))
+                self.assertEqual(logic.read_theme(self.env), look)
+        finally:
+            panel.use_theme("dark")
+        self.assertEqual(self.errors, [])
+
     def test_window_opens_and_closes(self):
         _, root, app = self.open_app()
         root.update()

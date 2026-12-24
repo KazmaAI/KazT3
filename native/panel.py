@@ -2613,8 +2613,8 @@ class App:
         font.nametofont("TkDefaultFont", self.root).configure(family=family, size=10)
         font.nametofont("TkTextFont", self.root).configure(family=family, size=10)
         mono = "Consolas" if "Consolas" in font.families(self.root) else "Courier"
-        made = set(font.names(self.root))  # the style is set again when the theme changes
-        self.fonts = [font.Font(self.root, name=name, exists=name in made) for name in ("KazTitle", "KazHead", "KazMono")]
+        if not getattr(self, "fonts", None):  # made once and kept: the style is set again when the look changes
+            self.fonts = [font.Font(self.root, name=name, exists=False) for name in ("KazTitle", "KazHead", "KazMono")]
         self.fonts[0].configure(family=family, size=16, weight="bold")
         self.fonts[1].configure(family=family, size=10, weight="bold")
         self.fonts[2].configure(family=mono, size=10)
