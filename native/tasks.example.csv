@@ -1,0 +1,5 @@
+id,title,kind,order,rev,state,areas,criteria,depends,risk,value,impact,effort,until,note
+T001,Free shipping must apply at exactly the threshold,fix,10,1,draft,shop/,Orders at exactly the free shipping threshold ship free. Orders below it still pay the fee.,,normal,High,Stops incorrect shipping fees,XS,,
+T002,Finish the order history page,finish,20,1,draft,web/orders/,A signed-in buyer sees past orders with date and total. An empty history says so.,,normal,Medium,Buyers can check old orders,S,,
+T003,Let buyers save a cart for later,new,10,1,draft,shop/cart.py web/cart/,A saved cart is still there after signing out and in again.,T001,normal,Medium,Fewer abandoned carts,S,,
+T004,Choose the currency shown to new visitors,new,20,1,decision,shop/,,,normal,Low,Clearer prices abroad,S,,Owner to pick the default currency

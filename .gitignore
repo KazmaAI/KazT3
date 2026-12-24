@@ -7,3 +7,6 @@ __pycache__/
 runs/
 logs/
 *.log
+
+# Each user keeps their own settings and task drafts here.
+native/local/

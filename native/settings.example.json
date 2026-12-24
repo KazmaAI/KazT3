@@ -1,0 +1,51 @@
+{
+  "home": "C:/path/to/a/folder/for/this/tool",
+  "project": "C:/path/to/your/project",
+  "target": "main",
+  "tasks": "C:/path/to/a/folder/for/this/tool/tasks.csv",
+
+  "roles": {
+    "build": {"instanceId": "codex", "driver": "codex", "model": "gpt-6-luna",
+              "options": [{"id": "reasoningEffort", "value": "medium"}],
+              "runtimeMode": "full-access", "timeout": "45 minutes"},
+    "check": {"instanceId": "claudeAgent", "driver": "claudeAgent", "model": "claude-sonnet-5-6",
+              "runtimeMode": "full-access", "timeout": "20 minutes"},
+    "audit": {"instanceId": "claudeAgent", "driver": "claudeAgent", "model": "claude-sonnet-5-6",
+              "runtimeMode": "full-access", "timeout": "20 minutes"},
+    "scout": {"instanceId": "claudeAgent", "driver": "claudeAgent", "model": "claude-sonnet-5-6",
+              "runtimeMode": "full-access", "timeout": "45 minutes"}
+  },
+
+  "checks": [
+    {"name": "tests", "argv": ["{python}", "-m", "pytest", "-q"], "timeout": 1800}
+  ],
+  "regression": {"argv": ["{python}", "-m", "pytest", "-q", "{tests}"], "match": ["*.py"], "timeout": 600},
+  "test_paths": ["tests/", "**/test_*.py"],
+  "require_regression_for": ["fix"],
+
+  "protected": [".github/"],
+  "never_publish": [],
+  "shared_areas": [],
+  "max_changed_lines": 800,
+  "limits": {"repairs": 3, "starts": 10},
+
+  "audit": "risk",
+
+  "parallel": 2,
+  "features_wait_for_fixes": false,
+
+  "publish": "batch",
+  "auto_merge": false,
+  "delivery": {
+    "remote": "origin",
+    "branch_prefix": "kazt3/",
+    "batch_size": 5,
+    "pre_publish": {"argv": ["{python}", "-m", "pytest", "-q"], "timeout": 1800},
+    "merge_method": "merge",
+    "routine": {"max_changed_lines": 200, "kinds": ["fix", "finish"]},
+    "ci": {"rerun_failed": 1, "required_checks": [], "none_after_minutes": 10},
+    "gh": ["gh"]
+  },
+
+  "build_notes": "Describe here how to run this project's tests locally."
+}
