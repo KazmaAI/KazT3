@@ -48,8 +48,8 @@ end your turn (its completion wakes you); `owner` = tell them what is in `open`,
 ## 3. Session start, takeover, lost context
 
 Run `kaz doctor`, `kaz check`, `kaz status`. Report any `PROBLEM`, `publishing_problem`, `notes`,
-`instruction_files`, `programs_not_found`, `changed_since_start` or failed check; on a `PROBLEM` or
-failed check, stop. Never ask for the mode: `status` has `mode` and `run_mode`.
+`instruction_files`, `programs_not_found`, `changed_since_start`, `project_touched` or failed
+check; on a `PROBLEM` or failed check, stop. Never ask for the mode: `status` has `mode` and `run_mode`.
 
 Cancel what `status` lists in `cancel` first (section 4). Then, unless `stopped`, take over the
 rest of what it lists. **Never resend work just because you do not remember sending it.**
@@ -59,7 +59,8 @@ rest of what it lists. **Never resend work just because you do not remember send
   `kaz gate --run RUN` (stage `build`), `kaz verdict --run RUN` (`check`, `audit`) or
   `kaz scout-review --run RUN` (SCOUT). Moved on: follow the answer. A `note` (no result yet): look
   with `t3_thread_list` (`titleContains` the run id). Running: `t3_thread_wait`, then that command
-  once more. Ended or no such thread: delegate the `worker` in that answer. Cannot tell: ask.
+  once more. Ended or no such thread: `kaz failed --run RUN --role ROLE --reason 'ended without a
+  result'`, then delegate the `worker` of that answer. Cannot tell: ask.
 - `held`: cancel its worker if one runs (section 4), then follow `kaz status --task ID`.
 - `waiting_for_owner`, `scout.proposals_not_accepted`, `batches`: `next` names each in `open`.
 
@@ -198,7 +199,7 @@ Without `--owner-said`, `scout-accept` still writes into the list, but nothing b
 | Status; List; History | `kaz status [--task ID]`; `kaz list`; `kaz history --task ID` |
 | What was achieved, cost, time | `kaz report [--since YYYY-MM-DD]` (`worker_times`); `kaz flaky` |
 | Skip ID; Postpone ID | `kaz skip ID` (`--cascade` only if agreed); `kaz postpone ID [--until YYYY-MM-DD]` |
-| Resume ID | `kaz resume ID`; delegate the `worker` it returns |
+| Resume ID | `kaz resume ID`; handle the answer as in section 4 (it may name a worker to cancel, a worker to delegate, or only a `next`) |
 | Move X before Y; bring X to the top | `kaz move ID --before ID`. Top: before the first under "Can start now" in `kaz list`. |
 | Pause | `kaz pause`. Running tasks still go through gate, review and repairs. |
 | Stop | `kaz pause --stop`, then `cancel` (section 4) |

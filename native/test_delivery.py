@@ -341,6 +341,62 @@ class Combining(Delivery):
         answer = self.batch()
         self.assert_hold(answer, "on main itself")
 
+    def own_checks(self, script):
+        """The project's own checks, as the gate runs them, and no check before publishing."""
+        self.write_settings(checks=[{"name": "whole", "argv": ["{python}", "-c", script], "timeout": 60}])
+
+    def test_work_built_on_unpushed_commits_is_checked_where_it_is_published(self):
+        write(self.project / "shop/helper.py", "LIMIT = 5000\n")
+        git(self.project, "add", "-A")
+        git(self.project, "-c", "user.name=O", "-c", "user.email=o@example.invalid", "commit", "-qm", "mine, never pushed")
+        self.untouched, self.base = self.owner_side(), git(self.project, "rev-parse", "HEAD")
+        self.verified("T001", {"shop/shipping.py": "from shop.helper import LIMIT\n" + FIXED})
+        self.verified("T003", {"web/list.js": "show()\n"})
+        self.own_checks("import shop.shipping")
+        answer = self.batch()
+        self.assertEqual((self.ids(answer["tasks"]), self.ids(answer["left_out"])), (["T003"], ["T001"]), answer)
+        self.assertIn("fails with it", answer["left_out"][0]["why"])
+        self.assertIn("Check \"whole\": exit 1", self.brief(self.kaz("rework", "--task", "T001")))
+        self.assertIs(self.batch_state()["checked"], True)
+        self.assertIn("passed on the combination", answer["outcome"])
+        self.assertFalse(list((self.home / "work").glob("batch-*")))
+
+    def test_tasks_that_only_fail_together_are_not_combined_unchecked(self):
+        self.three()
+        self.own_checks("import pathlib, sys; "
+                        "sys.exit(pathlib.Path('docs/guide.md').exists() and pathlib.Path('web/list.js').exists())")
+        answer = self.batch()
+        self.assertEqual((self.ids(answer["tasks"]), self.ids(answer["left_out"])), (["T001", "T002"], ["T003"]), answer)
+        self.assertIn("fails with it", answer["left_out"][0]["why"])
+        self.assertIs(self.batch_state()["checked"], True)
+        self.publish("--owner-said", "Yes")
+        self.assertIn("passed the project's own check before publishing", self.seen()["prs"][0]["body"])
+
+    def test_one_task_on_the_commit_it_was_tested_on_is_not_checked_again(self):
+        self.verified("T001", {"shop/shipping.py": FIXED})
+        self.own_checks("raise SystemExit(3)")  # would fail, so it did not run
+        answer = self.batch()
+        self.assertEqual((answer["stage"], self.ids(answer["tasks"])), ("proposed", ["T001"]), answer)
+        self.assertIs(self.batch_state()["checked"], False)
+        self.assertNotIn("passed on the combination", answer["outcome"])
+        self.publish("--owner-said", "Yes")
+        self.assertIn("was not tested before publishing", self.seen()["prs"][0]["body"])
+
+    def test_own_checks_that_fail_on_the_target_itself_name_their_setting(self):
+        self.three()
+        self.own_checks("raise SystemExit(3)")
+        answer = self.batch()
+        self.assert_hold(answer, "on main itself")
+        self.assertIn("(checks)", answer["next"])
+        self.own_checks("pass")
+        self.assertIn("kaz batch", self.kaz("next")["next"])  # the check changed, so it is worth asking again
+
+    def test_a_check_for_other_paths_is_not_run_on_the_combination(self):
+        self.three()
+        self.write_settings(checks=[{"name": "ci", "argv": ["{python}", "-c", "raise SystemExit(3)"], "paths": ["ci/"]}])
+        self.assertEqual(self.batch()["stage"], "proposed")
+        self.assertIs(self.batch_state()["checked"], False)
+
     def test_only_current_and_wanted_work_is_combined(self):
         self.three()
         self.kaz("postpone", "T002")
@@ -413,6 +469,36 @@ class Combining(Delivery):
         answer = self.kaz("prepare", "--task", "T001")
         self.assertEqual(answer["stage"], "build")
         self.assertIn("may be behind", answer["note"])
+        self.assertIn("project folder's own main", answer["note"])
+
+    def read_once(self):
+        """This computer has seen a newer commit on the remote. Returns (settings, repo, that commit)."""
+        newer = self.push_to_origin("main", {"docs/elsewhere.md": "merged on the host\n"})
+        settings, repo = kaz.load_settings(self.settings_path), kaz.Repo(self.project)
+        self.assertEqual(kaz.newest_tip(settings, repo), (newer, ""))
+        return settings, repo, newer
+
+    def test_a_removed_remote_leaves_no_old_start_behind(self):
+        settings, repo, _ = self.read_once()
+        git(self.project, "remote", "remove", "origin")
+        self.assertEqual(kaz.newest_tip(settings, repo), (self.base, ""))
+        self.assertFalse(repo.resolve("refs/kazt3/target/main"))
+
+    def test_a_remote_without_the_target_branch_leaves_no_old_start_behind(self):
+        settings, repo, _ = self.read_once()
+        git(self.origin, "branch", "-m", "main", "trunk")
+        self.assertEqual(kaz.newest_tip(settings, repo), (self.base, ""))
+        self.assertFalse(repo.resolve("refs/kazt3/target/main"))
+
+    def test_an_unreadable_remote_says_where_the_task_really_starts(self):
+        _, _, newer = self.read_once()
+        git(self.project, "remote", "set-url", "origin", str(self.root / "gone.git"))
+        answer = self.kaz("prepare", "--task", "T001")
+        note = answer["note"]
+        self.assertIn("what the remote had when it was last read, which may be behind", note)
+        self.assertNotIn("project folder's own", note)
+        with record.Record(self.home / "record.db") as book:
+            self.assertEqual(book.run(answer["run"])["base"], newer)
 
     def test_unpushed_commits_of_the_owner_are_said(self):
         self.push_to_origin("main", {"docs/elsewhere.md": "merged on the host\n"})
@@ -994,8 +1080,23 @@ class Ejecting(Delivery):
         self.assertEqual(self.at_origin(branch), theirs)
         self.assertEqual(self.run_state("T002")["stage"], "verified")
 
-    def test_an_interrupted_eject_is_completed_by_the_next_command(self):
+    def long_published(self):
+        """A pull request that is two hours old, so only a new push gives CI time again."""
         self.published()
+        state = self.batch_state()
+        state["published"] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        with record.Record(self.home / "record.db") as book:
+            book.write([], batch=state)
+
+    def assert_ci_has_time(self):
+        """The push of the eject counts, so nobody is asked yet to merge without CI."""
+        self.assertTrue(self.batch_state()["pushed"])
+        answer = self.ci()
+        self.assertEqual((answer["ci"], answer["who_next"]), ("none", "orchestrator"), answer)
+        self.assert_hold(self.merge("--owner-said", "x"), "CI is not green")
+
+    def test_an_interrupted_eject_is_completed_by_the_next_command(self):
+        self.long_published()
         original = delivery.send_back
         delivery.send_back = lambda *a: (_ for _ in ()).throw(KeyboardInterrupt())
         try:
@@ -1004,9 +1105,63 @@ class Ejecting(Delivery):
         finally:
             delivery.send_back = original
         self.assertEqual(self.run_state("T002")["stage"], "verified")
+        pushed = self.batch_state()["pushed"]
+        self.assert_ci_has_time()
+        self.assertEqual(self.batch_state()["pushed"], pushed)  # the time is that of the push, not of the retry
         self.checks(tests="pass")
         self.assertEqual(self.ids(self.ci()["tasks"]), ["T001", "T003"])
         self.assertEqual(self.run_state("T002")["stage"], "build")
+
+    def test_an_eject_held_up_by_a_busy_task_keeps_the_time_of_its_push(self):
+        self.long_published()
+        with kaz.lock(kaz.load_settings(self.settings_path), "T002"):
+            self.assertEqual(self.eject("T002")["stage"], "busy")
+        self.assert_ci_has_time()
+        self.assertEqual(self.run_state("T002")["stage"], "build")
+
+    FAILS_WITHOUT_GUIDE = ("import pathlib, sys; "
+                           "sys.exit(pathlib.Path('web/list.js').exists() and not pathlib.Path('docs/guide.md').exists())")
+
+    def passes_check(self, commit):
+        settings = kaz.load_settings(self.settings_path)
+        return not delivery.run_on_clean_copy(settings, kaz.Repo(self.project), commit, settings["delivery"]["pre_publish"])
+
+    def test_what_is_left_after_an_eject_is_checked_again(self):
+        self.write_settings({"pre_publish": {"argv": ["{python}", "-c", self.FAILS_WITHOUT_GUIDE], "timeout": 60}})
+        self.published()
+        self.assertIn("passed the project's own check", self.seen()["prs"][0]["body"])
+        answer = self.eject("T002")
+        self.assertEqual((self.ids(answer["tasks"]), self.ids(answer["left_out"])), (["T001"], ["T003"]), answer)
+        self.assertIn("fails with it", answer["left_out"][0]["why"])
+        pushed = self.at_origin(f"kazt3/batch-{self.batch_id}")
+        self.assertEqual(pushed, self.batch_state()["commit"])
+        self.assertTrue(self.passes_check(pushed))
+        self.assertIs(self.batch_state()["checked"], True)
+        self.assertEqual(self.run_state("T003")["stage"], "verified")
+        self.assertFalse(list((self.home / "work").glob("batch-*")))
+
+    def test_a_proposal_is_checked_again_after_an_eject(self):
+        self.write_settings({"pre_publish": {"argv": ["{python}", "-c", self.FAILS_WITHOUT_GUIDE], "timeout": 60}})
+        self.three()
+        self.batch()
+        self.assertEqual(self.ids(self.eject("T002")["tasks"]), ["T001"])
+        self.assertEqual(self.publish("--owner-said", "Yes")["stage"], "published")
+        self.assertTrue(self.passes_check(self.at_origin(f"kazt3/batch-{self.batch_id}")))
+
+    def test_an_eject_does_not_claim_a_check_that_did_not_run(self):
+        self.write_settings({"pre_publish": {"argv": ["{python}", "-c", "pass"]}})
+        self.published()
+        self.assertIs(self.batch_state()["checked"], True)
+        self.write_settings()  # the owner took the check out, and the project has none of its own
+        self.assertEqual(self.ids(self.eject("T002")["tasks"]), ["T001", "T003"])
+        self.assertIs(self.batch_state()["checked"], False)
+        self.assertIn("was not tested before publishing", self.seen()["prs"][0]["body"])
+
+    def test_a_check_that_fails_on_the_target_stops_no_eject(self):
+        self.published()
+        self.write_settings({"pre_publish": {"argv": ["{python}", "-c", "raise SystemExit(3)"]}})
+        self.assertEqual(self.ids(self.eject("T002")["tasks"]), ["T001", "T003"])
+        self.assertIs(self.batch_state()["checked"], False)
 
     def test_used_up_repairs_park_the_task(self):
         self.verified("T001", {"shop/a.py": "x\n"}, repairs=3)

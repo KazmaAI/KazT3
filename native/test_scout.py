@@ -395,6 +395,20 @@ class BadResult(Case):
         answer = self.review()
         self.assertEqual((answer["stage"], answer["who_next"]), ("scout", "scout"))
         self.assertIn("has not written", answer["outcome"])
+        self.assertIn("has not written", answer["note"])  # the wording the Orchestrator's instructions go by
+        self.assertIn(f"kaz failed --run {self.run_id} --role scout", answer["note"])
+        self.assertNotIn("start it again", answer["note"])
+        answer = self.kaz("failed", "--run", self.run_id, "--role", "scout", "--reason", "ended without a result")
+        self.assertEqual((answer["stage"], answer["worker"]["ref"]), ("scout", ""))
+
+    def test_a_second_worker_for_the_same_instructions_counts_as_a_start(self):
+        self.write_settings(limits={"starts": 2})
+        self.prepare()
+        for ref in ("w1", "w2"):
+            self.kaz("sent", "--run", self.run_id, "--role", "scout", "--ref", ref)
+        answer = self.kaz("failed", "--run", self.run_id, "--role", "scout", "--reason", "crashed")
+        self.assertEqual(answer["stage"], "failed", answer)
+        self.assertIn("started 2 times", answer["outcome"])
 
     def test_malformed_results_are_sent_back(self):
         self.prepare()
@@ -450,6 +464,68 @@ class Untouched(Case):
 
     def test_an_untouched_copy_raises_no_warning(self):
         self.assertNotIn("warning", self.scouted())
+        self.assertEqual([e for e in self.events("hold") if e["data"].get("project_touched")], [])
+
+    def touched(self):
+        return [e["summary"] for e in self.events("hold") if e["data"].get("project_touched")]
+
+    def test_scout_touching_the_owners_folder_is_reported(self):
+        answer = self.prepare()
+        self.assertNotIn("project_state", answer["worker"])  # marks for the helper, not for the reader
+        write(self.project / "left-behind.txt", "a worker wrote into the owner's folder\n")
+        self.result(GOOD)
+        answer = self.review()
+        self.assertEqual(answer["stage"], "reviewed")  # a warning, not a stop
+        self.assertIn("The project folder itself changed while SCOUT was at work: files in it changed", answer["warning"])
+        self.assertIn("tell them now", answer["warning"])
+        self.assertEqual(self.review()["warning"], answer["warning"])
+        self.assertEqual(len(self.touched()), 1)
+        self.assertIn("while SCOUT was at work", self.touched()[0])
+
+    def test_both_warnings_are_given_together(self):
+        self.prepare()
+        write(self.copy / "app" / "extra.py", "new\n")
+        (self.project / ".git" / "hooks").mkdir(exist_ok=True)
+        write(self.project / ".git" / "hooks" / "pre-commit", "#!/bin/sh\n")
+        self.result(GOOD)
+        warning = self.review()["warning"]
+        self.assertIn("app/extra.py", warning)
+        self.assertIn("its Git settings, hooks or private rules changed", warning)
+
+    def test_scout_failed_reports_a_touched_folder(self):
+        self.prepare()
+        write(self.project / "left-behind.txt", "a worker wrote into the owner's folder\n")
+        answer = self.kaz("failed", "--run", self.run_id, "--role", "scout", "--reason", "crashed")
+        self.assertEqual(answer["stage"], "scout", answer)
+        self.assertIn("The project folder itself changed while SCOUT was at work", answer["warning"])
+        self.assertEqual(len(self.touched()), 1)
+        # The next worker starts from the folder as it is now, so the same thing is not reported twice.
+        self.result(GOOD)
+        self.assertNotIn("warning", self.review())
+        self.assertEqual(len(self.touched()), 1)
+
+    def test_a_touched_folder_is_reported_when_the_run_is_closed_or_sent_again(self):
+        self.prepare()
+        write(self.project / "left-behind.txt", "one\n")
+        self.result("bad")
+        answer = self.review()
+        self.assertEqual(answer["stage"], "scout", answer)
+        self.assertIn("The project folder itself changed while SCOUT was at work", answer["warning"])
+        write(self.project / "left-behind.txt", "one, and more\n")
+        answer = self.kaz("failed", "--run", self.run_id, "--role", "scout", "--reason", "quota exceeded", "--provider-limit")
+        self.assertEqual(answer["stage"], "failed", answer)
+        self.assertIn("The project folder itself changed while SCOUT was at work", answer["warning"])
+        self.assertEqual(len(self.touched()), 2)
+
+    def test_a_touched_folder_is_reported_when_the_limit_closes_the_run(self):
+        self.write_settings(limits={"repairs": 3, "starts": 1})
+        self.prepare()
+        write(self.project / "left-behind.txt", "one\n")
+        self.result("bad")
+        answer = self.review()
+        self.assertEqual(answer["stage"], "failed", answer)
+        self.assertIn("The project folder itself changed while SCOUT was at work", answer["warning"])
+        self.assertEqual(len(self.touched()), 1)
 
 
 class Accept(Case):

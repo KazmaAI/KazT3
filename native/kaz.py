@@ -126,7 +126,8 @@ import workers  # noqa: E402
 
 MODULES = ("cleanup", "delivery", "scout", "listing", "workers")
 OWN_FILES = ("kaz", "record", "tasks", "intake", "audit", "guidance", *MODULES)
-SECRET_NAMES = r"(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL)"
+# Names of variables that the project's own commands do not get. Not a bare AUTH: GIT_AUTHOR_NAME and SSH_AUTH_SOCK are no secrets.
+SECRET_NAMES = r"(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|COOKIE|DATABASE_URL|_DSN$)"
 DEFAULTS = {
     "target": "main",
     "checks": [],
@@ -220,9 +221,18 @@ def load_settings(path):
     for item in s["checks"]:
         require(isinstance(item, dict) and item.get("name") and isinstance(item.get("argv"), list) and item["argv"],
                 "Each check needs a name and an argv list")
+    require(isinstance(s["env_drop"], str),
+            '"env_drop" must be a text: a regular expression for the names of variables to hide, or "" for none')
+    try:
+        re.compile(s["env_drop"])
+    except re.error as exc:
+        raise Hold(f'"env_drop" is not a valid regular expression: {exc}') from None
     if s["regression"]:
-        require(isinstance(s["regression"].get("argv"), list) and "{tests}" in s["regression"]["argv"],
-                "regression.argv must be a list containing \"{tests}\"")
+        require(isinstance(s["regression"], dict) and isinstance(s["regression"].get("argv"), list)
+                and "{tests}" in s["regression"]["argv"], "regression.argv must be a list containing \"{tests}\"")
+        codes = s["regression"].get("fail_codes", [])
+        require(isinstance(codes, list) and all(type(code) is int and code != 0 for code in codes),
+                "regression.fail_codes must be a list of exit codes that mean a test failed, such as [1], without 0")
     return s
 
 
@@ -245,15 +255,20 @@ def seconds(text):
 
 # ---------------------------------------------------------------- git
 
-def run_git(args, *, cwd, where=(), index=None, data=None, env_extra=None, codes=(0,)):
+def run_git(args, *, cwd, where=(), index=None, data=None, env_extra=None, codes=(0,), config=()):
+    """`config` are settings for this call alone, each as name=value. They win over every settings file."""
     # Nobody is there to answer, so a sign-in window must fail instead of waiting.
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+    # No attributes file of the user or of the computer either: one could hide a file's content from every diff
+    # and check, and it is not part of the project.
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GIT_ATTR_NOSYSTEM="1")
     if index:
         env["GIT_INDEX_FILE"] = str(index)
     if env_extra:
         env.update(env_extra)
+    # core.longpaths: a working copy lies deeper than the project, so its paths can pass 260 characters on Windows.
     cmd = ["git", "--no-replace-objects", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
-           "-c", "core.quotePath=false", *where, *args]
+           "-c", "core.quotePath=false", "-c", "core.longpaths=true", "-c", "core.attributesFile=" + os.devnull, *(part for item in config for part in ("-c", item)),
+           *where, *args]
     try:
         done = subprocess.run(cmd, cwd=cwd, env=env, input=data, capture_output=True, timeout=600)
     except subprocess.TimeoutExpired:
@@ -263,6 +278,10 @@ def run_git(args, *, cwd, where=(), index=None, data=None, env_extra=None, codes
     return done.stdout.decode("utf-8", "replace")
 
 
+# For the calls that read or write files of a working copy: no attributes file of the user or of the computer.
+OWN_RULES_ONLY = {"config": ("core.attributesFile=" + os.devnull,), "env_extra": {"GIT_ATTR_NOSYSTEM": "1"}}
+
+
 class Repo:
     """The trusted project repository. The worker's own .git folder is never read."""
 
@@ -270,10 +289,10 @@ class Repo:
         self.project = str(project)
         self.gitdir = run_git(["rev-parse", "--absolute-git-dir"], cwd=self.project).strip()
 
-    def git(self, *args, work=None, index=None, data=None, env_extra=None, raw=False, codes=(0,)):
+    def git(self, *args, work=None, index=None, data=None, env_extra=None, raw=False, codes=(0,), config=()):
         where = ["--git-dir", self.gitdir] + (["--work-tree", str(work)] if work else [])
         out = run_git(args, cwd=str(work) if work else self.gitdir, where=where, index=index, data=data,
-                      env_extra=env_extra, codes=codes)
+                      env_extra=env_extra, codes=codes, config=config)
         return out if raw else out.strip()
 
     def resolve(self, name):
@@ -291,16 +310,48 @@ class Repo:
         from the add fails in projects that already ignore it.
         """
         Path(index).unlink(missing_ok=True)
+        self.require_own_rules_only()
         self.git("read-tree", base, index=index)
-        self.git("add", "-A", work=folder, index=index)
+        self.git("add", "-A", work=folder, index=index, **OWN_RULES_ONLY)
         self.git("reset", "--quiet", base, "--", f":(top,icase){DESK}", work=folder, index=index)
         return self.git("write-tree", index=index)
 
     def export(self, tree, dest, index):
+        """The files of a tree in a folder: the clean copy that the project's checks run on."""
         Path(index).unlink(missing_ok=True)
         Path(dest).mkdir(parents=True, exist_ok=True)
+        self.require_own_rules_only()
         self.git("read-tree", tree, index=index)
-        self.git("checkout-index", "-a", "-f", work=dest, index=index)
+        self.git("checkout-index", "-a", "-f", work=dest, index=index, **OWN_RULES_ONLY)
+
+    def shared_dir(self):
+        """Where the repository keeps its settings, hooks and private rules. Only for a project folder that is
+        one of several working trees of a repository this is not its own Git folder."""
+        try:
+            return Path(self.gitdir, (Path(self.gitdir) / "commondir").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return Path(self.gitdir)
+
+    def require_own_rules_only(self):
+        """No attributes from outside the project's tree may shape a snapshot or a clean copy.
+
+        Attributes can name a filter that rewrites a file on its way in or out, so a clean copy would no longer
+        hold what the commit holds, and a check could pass on a test that was emptied. The settings of the
+        user and of the computer are switched off for the call (OWN_RULES_ONLY). The repository's private file
+        cannot be switched off, so its rules stop the command. What remains are .gitattributes files, which
+        are part of the base or of the change that is reviewed.
+        """
+        private = self.shared_dir() / "info" / "attributes"
+        try:
+            lines = private.read_text(encoding="utf-8", errors="replace").splitlines()
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError as exc:
+            raise Hold(f"The project's .git/info/attributes could not be read ({exc.strerror}), so a clean copy cannot "
+                       "be trusted.") from None
+        require(not any(line.strip() and not line.strip().startswith("#") for line in lines),
+                "The project's .git/info/attributes sets rules that are not part of the project, so a clean copy cannot be "
+                "trusted. Remove it.", "Tell the owner. When the file is gone, run the same command again.")
 
 
 def commit(repo, tree, base, message):
@@ -355,6 +406,7 @@ def private_copy(project, folder, commit_id, ref=None, base=None):
     if base:
         run_git(["reset", "--quiet", base], cwd=str(folder))
     run_git(["remote", "remove", "origin"], cwd=str(folder))
+    run_git(["config", "core.longpaths", "true"], cwd=str(folder))  # for the Git that workers and checks run in the copy
     # Keeps the exchange folder out of the worker's own `git status`. Candidates do not depend on this.
     info = folder / ".git" / "info"
     info.mkdir(exist_ok=True)
@@ -368,8 +420,11 @@ def fits(path, pattern):
 
 
 def matches(path, patterns):
+    """Whether a path fits one of the patterns or lies in one of the folders. Upper and lower case are the same,
+    as they are for files on Windows: .ENV must not get past a rule for .env."""
+    path = path.casefold()
     for pattern in patterns:
-        pattern = pattern.replace("\\", "/")
+        pattern = pattern.replace("\\", "/").casefold()
         if any(ch in pattern for ch in "*?"):
             if fits(path, pattern):
                 return True
@@ -383,30 +438,41 @@ def matches(path, patterns):
 # ---------------------------------------------------------------- running project commands
 
 def run_command(argv, cwd, timeout, settings):
-    """Run a command from the owner's settings. Returns (exit code or None on timeout, output tail)."""
-    drop = re.compile(settings["env_drop"], re.I)
-    env = {k: v for k, v in os.environ.items() if not drop.search(k)}
+    """Run a command from the owner's settings. Returns (exit code or None on timeout, output tail).
+
+    The output goes to a file and not through a pipe: a pipe stays open as long as any process the command
+    left behind holds it, and waiting for it would hang the gate.
+    """
+    drop = re.compile(settings["env_drop"], re.I) if settings["env_drop"] else None  # an empty text hides nothing
+    env = {k: v for k, v in os.environ.items() if not (drop and drop.search(k))}
     env.update(GIT_TERMINAL_PROMPT="0", CI="true")
-    kwargs = dict(cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-    if os.name == "nt":
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-    else:
-        kwargs["start_new_session"] = True
     argv = [shutil.which(argv[0]) or argv[0], *argv[1:]]
-    try:
-        child = subprocess.Popen(argv, **kwargs)
-    except OSError as exc:
-        return 127, f"Could not start {argv[0]}: {exc}"
-    try:
-        out, _ = child.communicate(timeout=timeout)
-        code = child.returncode
-    except subprocess.TimeoutExpired:
+    with tempfile.TemporaryFile() as sink:
+        kwargs = dict(cwd=cwd, env=env, stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(child.pid)], capture_output=True)
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         else:
-            os.killpg(child.pid, signal.SIGKILL)
-        out, _ = child.communicate()
-        code = None
+            kwargs["start_new_session"] = True
+        try:
+            child = subprocess.Popen(argv, **kwargs)
+        except OSError as exc:
+            return 127, f"Could not start {argv[0]}: {exc}"
+        try:
+            code = child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(child.pid)], capture_output=True)
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+            try:
+                child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                child.kill()
+            code = None
+        size = sink.seek(0, os.SEEK_END)
+        sink.seek(max(0, size - 10000))
+        out = sink.read()
     return code, out.decode("utf-8", "replace")[-2500:].strip()
 
 
@@ -414,7 +480,8 @@ def expand(argv, tests=()):
     result = []
     for arg in argv:
         if arg == "{tests}":
-            result.extend(tests)
+            # A folder may be called -v. As ./-v no program takes the name for an option.
+            result.extend("./" + test if test.startswith("-") else test for test in tests)
         else:
             result.append(arg.replace("{python}", sys.executable))
     return result
@@ -424,6 +491,13 @@ def expand(argv, tests=()):
 
 def _is_link(path):
     return path.is_symlink() or path.is_junction()
+
+
+def through_link(folder, path):
+    """Whether a file in a folder is reached through a linked folder. Git follows a junction and takes the
+    files behind it for the folder's own."""
+    parts = Path(path).parts
+    return any(_is_link(Path(folder, *parts[:n])) for n in range(1, len(parts)))
 
 
 def write_file(path, text):
@@ -663,6 +737,10 @@ def check_brief(settings, repo, state, folder, correction=""):
         "Decide whether the candidate meets the acceptance criteria, is correct, stays within the task, and "
         "introduces no regression. Judge the code and the evidence yourself. Passing tests alone are not proof.",
         "When you find a gap, look for every other place with the same gap and name them all in one finding.",
+        # The host only saw exit codes. A test that cannot even load on the old code fails there too.
+        "The host lists a regression test as proof. Read it: it must exercise the changed behaviour. A test that fails on the "
+        "old code only because it cannot be loaded there, or because a new name is missing, proves nothing and is a finding."
+        if any(line.startswith(PROVEN_BY_TEST) for line in state["evidence"]) else "",
         "Task, in the owner's words (JSON):\n" + task_view(state),
         *review_facts(settings, repo, state),
         review_result_section(state, folder, correction),
@@ -729,14 +807,38 @@ def fingerprints(settings):
 
 
 PROJECT_PARTS = {"head": "the commit or branch it stands on changed", "branches": "a branch or tag moved, appeared or went",
-                 "files": "files in it changed, appeared or went"}
+                 "files": "files in it changed, appeared or went", "git": "its Git settings, hooks or private rules changed"}
+PRIVATE_RULES = ("config", "info/attributes", "info/exclude", "info/sparse-checkout")  # in the project's Git folder
+
+
+def git_marks(repo):
+    """What steers Git in the project without being one of its files: settings, hooks and private rules.
+
+    The settings are read as they take effect, so those of the user and of the computer count too: a filter
+    can be planted there as well. The helper writes none of these. Its own references are left out, it moves them.
+    """
+    text = repo.git("config", "--null", "--get-regexp", r"^(filter|diff|merge|core|remote|url|include|includeif)\.",
+                    codes=(0, 1), raw=True)
+    shared = repo.shared_dir()
+    hooks = sorted(path for path in (shared / "hooks").glob("*") if path.is_file() and not path.name.endswith(".sample"))
+    for path in (*(shared / name for name in PRIVATE_RULES), *hooks):
+        try:
+            mark = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            mark = ""  # not there
+        text += f"\0{path.relative_to(shared).as_posix()} {mark}"
+    return text
 
 
 def project_state(repo):
-    """Marks of the owner's own project folder: where it stands, its branches and tags, and its unsaved work.
+    """Marks of the owner's own project folder: where it stands, its branches and tags, its unsaved work, and
+    what steers its Git.
 
     Workers get private copies and have no business there. They are not locked in, so this makes a
     visit visible. Each part has its own mark, so that a warning can say which one changed.
+
+    Ignored files are not watched: the owner's own builds and test runs rewrite them all the time, so a
+    warning about them would mean nothing.
     """
     quiet = {"GIT_OPTIONAL_LOCKS": "0"}  # only look: the owner may be using Git there at this moment
     try:
@@ -746,7 +848,7 @@ def project_state(repo):
         parts = {"head": repo.git("rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1)) + " "
                          + repo.git("symbolic-ref", "--quiet", "HEAD", codes=(0, 1)),
                  "branches": repo.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"),
-                 "files": status}
+                 "files": status, "git": git_marks(repo)}
     except Hold:
         return {}  # it cannot be read now: nothing to compare
     # The list alone would miss a second change to a file that was already changed, so each listed file adds its
@@ -772,6 +874,23 @@ def project_changes(repo, worker):
         return ""
     return (f"The project folder itself changed while {worker['role'].upper()} was at work: {'; '.join(changed)}. "
             "Workers may only touch their own copy, so if the owner did not do this themselves, it was a worker.")
+
+
+def note_project_changes(run):
+    """The warning of project_changes about the run's current worker. It also goes into the record, once: the
+    answer that carries it is read by an AI agent, and the owner must be able to find it later.
+
+    The record has no kind of its own for a warning, so it is a "hold" event marked project_touched.
+    """
+    worker = run.state.get("worker")
+    text = project_changes(run.repo, worker)
+    if text and worker.get("project_warned") != text:
+        worker["project_warned"] = text  # a repeated command with the same worker says it again, and writes nothing
+        run.tell("hold", "helper", text, role=worker["role"], ref=worker.get("ref", ""), project_touched=True)
+    return text
+
+
+TELL_THE_OWNER = " If the owner did not do this, tell them now."
 
 
 def tool_changes(settings, state):
@@ -903,7 +1022,7 @@ class Run:
             self.park(f"{role.upper()} left no result file, asked {state['unanswered']} times.", resume=role, why="silent")
         self.commit()
         note = (f"{role.upper()} has not written {DESK}/{RESULT}. If it is still working, wait. If it has ended, "
-                "start it again with the same message.")
+                f"run: kaz failed --run {state['run']} --role {role} --reason 'ended without a result'")
         return card(state) | ({"note": note} if state["stage"] == role else {})
 
     def set_findings(self, findings, source):
@@ -1066,7 +1185,7 @@ def next_step(state, mode, has_findings):
                 "next": f"Run: kaz gate --run {run_id}. It checks the work that is already there; start no worker."}
     return {"who_next": stage,
             "next": f"Send worker_message to {stage.upper()}. When it has ended, run: kaz {AFTER[stage]} --run {run_id}",
-            "worker": {k: v for k, v in worker.items() if k not in ("brief", "sent_at", "cancelled")}}
+            "worker": {k: v for k, v in worker.items() if k not in ("brief", "sent_at", "cancelled", "project_warned")}}
 
 
 def brief_list(cards):
@@ -1590,6 +1709,13 @@ def remember_worker(run, role, ref):
         state["cancel"] = None
         run.tell("worker", "orchestrator", f"{role.upper()} {'restarted' if restart else 'started'}: {ref}", role=role,
                  ref=ref, providerInstanceId=worker["providerInstanceId"], restart=restart)
+        limit = run.settings["limits"]["starts"]
+        if restart and state["starts"] > limit:  # hand_off lets the count reach the limit, so only more is too many
+            # It is out already, so the start stays counted, and the answer asks to cancel it.
+            run.forget_worker(to_cancel=True)
+            run.park(f"The limit of {limit} worker starts for one task was reached.", resume=role, why="starts")
+            run.commit()
+            return run_card(run.settings, run.record, state)
         run.commit()
     here = run_card(run.settings, run.record, state)
     if here["stage"] == "held":  # the gate would refuse this work, so the worker is to be cancelled
@@ -1640,6 +1766,7 @@ def worker_failed(run, role, reason, provider_limit=False):
             f"Run: kaz {AFTER[role]} --run {state['run']}", "orchestrator")
     provider = worker["providerInstanceId"]
     limited = is_limit(reason, provider_limit)
+    touched = note_project_changes(run)  # now: the next worker starts from the folder as it is, and nothing would show
     run.tell("failed", "orchestrator", f"{role.upper()} on {provider} failed: {short(reason)}", reason=reason,
              ref=worker["ref"], provider_limit=limited, **workers.report_of(role, worker))
     if limited:
@@ -1650,7 +1777,7 @@ def worker_failed(run, role, reason, provider_limit=False):
             state["outcome"] += f" The last one failed: {short(reason)}"
     state["cancel"] = None
     run.commit()
-    return run_card(run.settings, run.record, state)
+    return run_card(run.settings, run.record, state) | ({"warning": touched + TELL_THE_OWNER} if touched else {})
 
 
 def module_runs(record):
@@ -1690,6 +1817,7 @@ def remember_module_worker(settings, record, role, run_id, ref):
         worker = state["worker"]
         if worker.get("ref") != ref:
             restart = bool(worker.get("ref")) or worker.pop("cancelled", False)
+            state["starts"] = state.get("starts", 1) + restart  # as for any worker: a second one costs a start
             worker.update(ref=ref, sent_at=rec.now())
             tell_module_worker(record, event, state, role, run_id, f"{role.upper()} {'restarted' if restart else 'started'}: {ref}",
                                ref=ref, restart=restart)
@@ -1738,12 +1866,14 @@ def moves_run(step):
     """Around the two steps that move a run: respect a stop by the owner, warn if the tool itself changed."""
     def guarded(run):
         mode = owner_mode(run.record)
-        touched = project_changes(run.repo, run.state.get("worker"))  # before the step, which may send the next worker
+        touched = note_project_changes(run)  # before the step, which may send the next worker
+        if run.events:
+            run._save()  # the step may end without saving: already decided, or stopped by the owner
         answer = card(run.state, mode) if mode == "stopped" else step(run) or card(run.state)
         late = workers.late_note([row for row in workers.overdue(run.record) if row["run"] == run.state["run"]])
         answer |= {"late": late} if late else {}  # still out; about one that has reported, the card itself speaks
         warning = " ".join(filter(None, (tool_changes(run.settings, run.state), touched)))
-        return answer | ({"warning": f"{warning} If the owner did not do this, tell them now."} if warning else {})
+        return answer | ({"warning": warning + TELL_THE_OWNER} if warning else {})
     return guarded
 
 
@@ -1807,6 +1937,9 @@ def judge(run, result, scratch):
     candidate = commit(repo, tree, base, message)
 
     change = read_change(repo, settings, base, candidate)
+    # Git follows a junction and takes the files behind it for plain files, so the modes do not show it. Only
+    # changed paths are looked at: ignored folders such as node_modules may be full of links.
+    change["links"] += [p for p in change["paths"] if p not in change["links"] and through_link(run.folder / "build", p)]
     if change["lines"] > settings["max_changed_lines"]:
         reason = (f"The change is {change['lines']} lines, above the limit of {settings['max_changed_lines']}. "
                   "Raise max_changed_lines in the settings and continue, or drop this and split the task.")
@@ -1874,7 +2007,7 @@ def shared_finding(settings, others):
 
 def scope_findings(repo, settings, base, candidate, change, outside, others, message):
     guarded = [p for p in change["paths"] if matches(p, settings["protected"])]
-    public = (repo.git("diff", "--no-ext-diff", "--no-textconv", base, candidate, raw=True) + message
+    public = (repo.git("diff", "--no-ext-diff", "--no-textconv", "--text", base, candidate, raw=True) + message
               + "\n".join(change["paths"])).casefold()
     leaked = [w for w in settings["never_publish"] if w and w.casefold() in public]
     return [text + ", ".join(items[:20]) for text, items in (
@@ -1959,14 +2092,20 @@ def prove_regression(run, candidate, tests, named, clean_copy, scratch, evidence
         mode, _, blob = repo.git("ls-tree", candidate, "--", path).split("\t")[0].split()
         repo.git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", index=index)
     repo.export(repo.git("write-tree", index=index), before, scratch / "index")
-    code, _ = run_command(command, before, timeout, settings)
-    if code in (0, None) and not demanded:
+    code, out = run_command(command, before, timeout, settings)
+    # Where the settings say which exit codes mean a failed test, any other one means the test did not run at
+    # all, for example because it imports what only the change brings. That is no proof.
+    not_run = code not in (0, None) and bool(spec.get("fail_codes")) and code not in spec["fail_codes"]
+    if (code in (0, None) or not_run) and not demanded:
         return []
     if code == 0:
         return ["The regression test also passes without your change, so it does not prove the fix. "
                 "Make it fail on the original code."]
     if code is None:
         return ["The regression test timed out on the original code."]
+    if not_run:
+        return [f"The regression test could not run on the original code (exit {code}), so it proves nothing. It must run "
+                f"there and fail on an assertion; import what is new inside the test.\n{out}"]
     evidence.append(f"{PROVEN_BY_TEST}: " + ", ".join(named))
     return []
 
@@ -2347,11 +2486,12 @@ def note(settings, record, text):
     text = " ".join(text.split())
     require(text, "The note is empty")
     path = Path(settings["home"]) / "notes.md"
-    existing = path.read_text(encoding="utf-8-sig", errors="replace") if path.exists() else "# Project notes\n"
-    if f"- {text}" in existing.splitlines():
-        return {"outcome": "This note was already there.", "file": str(path)}
-    write_file(path, existing.rstrip("\n") + f"\n- {text}\n")
-    record.write([rec.event("note", "owner", text)])
+    with lock(settings, "_notes"):  # two notes at once would each write the file back without the other's line
+        existing = path.read_text(encoding="utf-8-sig", errors="replace") if path.exists() else "# Project notes\n"
+        if f"- {text}" in existing.splitlines():
+            return {"outcome": "This note was already there.", "file": str(path)}
+        write_file(path, existing.rstrip("\n") + f"\n- {text}\n")
+        record.write([rec.event("note", "owner", text)])
     return {"outcome": "Noted. Every later BUILD brief includes it.", "file": str(path)}
 
 
@@ -2404,7 +2544,8 @@ def doctor(settings_path):
         "tasks": look(lambda: f"{len(task_list.load(settings['tasks']))} in {settings['tasks']}"),
         "home": look(lambda: writable_home(settings)),
         "programs_not_found": sorted({p for p in programs if not shutil.which(expand([p])[0])}),
-        "changed_since_start": look(lambda: changes_in_open_runs(settings)), **({"notes": notes} if notes else {})}
+        "changed_since_start": look(lambda: changes_in_open_runs(settings)),
+        "project_touched": look(lambda: touches_in_open_runs(settings)), **({"notes": notes} if notes else {})}
 
 
 def target_branch(settings):
@@ -2429,6 +2570,18 @@ def changes_in_open_runs(settings):
     return [text for text in found if text]
 
 
+def touches_in_open_runs(settings):
+    """Every time a run found the project folder changed while a worker was out, for work that is neither merged
+    nor given up. A verified candidate counts: it is what would be published next."""
+    if not record_path(settings).exists():
+        return []
+    with rec.Record(record_path(settings)) as record:
+        merged = {run for run, (stage, _) in delivery_stages(record).items() if stage == "merged"}
+        watched = {r["run"] for r in record.runs() if r["stage"] not in ("dropped", "superseded")} - merged
+        return [f"{e['task']}, run {e['run']}, {rec.local_time(e['time'])}: {e['summary']}"
+                for e in record.events(kinds=("hold",)) if e["data"].get("project_touched") and e["run"] in watched]
+
+
 def detect(project):
     """Propose test commands by reading the project. Run at setup on the trusted branch;
     the owner confirms the result in settings. Never run on a worker's copy."""
@@ -2448,7 +2601,8 @@ def detect(project):
             "pytest" in text(n) for n in py_files)
         if uses_pytest:
             checks.append({"name": "pytest", "argv": ["{python}", "-m", "pytest", "-q"], "timeout": 1800})
-            regression = {"argv": ["{python}", "-m", "pytest", "-q", "{tests}"], "timeout": 600}
+            # pytest ends with 1 when tests failed; 2 and above mean it could not collect or run them.
+            regression = {"argv": ["{python}", "-m", "pytest", "-q", "{tests}"], "timeout": 600, "fail_codes": [1]}
         else:
             checks.append({"name": "unittest", "argv": ["{python}", "-m", "unittest", "discover"], "timeout": 1800})
             regression = {"argv": ["{python}", "-m", "unittest", "{tests}"], "timeout": 600}

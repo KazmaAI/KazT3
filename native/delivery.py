@@ -1,7 +1,9 @@
 """KazT3 delivery: verified tasks, together, into the project's main line.
 
 Several verified candidates become one batch: a chain of commits, one per task, on top of the
-target branch, published as one pull request, so CI runs once for all of them. A check that fails
+target branch, published as one pull request, so CI runs once for all of them. A combination that
+no gate tested is checked before it is offered and again after a task leaves it: with the owner's
+check before publishing (delivery.pre_publish), else with the project's own checks. A CI check that fails
 is run again before anybody tries to fix it, and a task that really fails is taken out without
 holding up the others. Commands of kaz.py; see "Command modules" there.
 
@@ -289,39 +291,63 @@ def tier_of(members):
     return "owner" if any(one["tier"] == "owner" for one in members) else "routine"
 
 
+def checks_for(settings, chosen, repo, base, chain):
+    """(the commands to run on the combined result, the setting they come from).
+
+    The owner's check before publishing, if there is one. Without it the project's own checks, but only when
+    something is published that the gate did not test: a task on another commit than it was built on.
+    """
+    if chosen["pre_publish"]:
+        return [chosen["pre_publish"]], "delivery.pre_publish"
+    if not any(one["before"] != one["base"] for one in chain):
+        return [], ""
+    paths = kaz.read_change(repo, settings, base, chain[-1]["commit"])["paths"]
+    return [item for item in settings["checks"]
+            if not item.get("paths") or any(kaz.matches(path, item["paths"]) for path in paths)], "checks"
+
+
 def check_together(settings, chosen, repo, base, chain):
-    """Run the owner's check on the combined result. Returns (chain that passes, members left out)."""
-    spec, results, left = chosen["pre_publish"], {}, []
-    if not spec:
-        return chain, left
+    """Run the check on the combined result. Returns (chain that passes, members left out, whether a check ran)."""
+    (specs, setting), results, left = checks_for(settings, chosen, repo, base, chain), {}, []
+    if not specs:
+        return chain, left, False
 
     def failure(commit):
         if commit not in results:
-            results[commit] = run_on_clean_copy(settings, repo, commit, spec)
+            results[commit] = run_on_clean_copy(settings, repo, commit, specs)
         return results[commit]
 
     while chain and failure(chain[-1]["commit"]):
         require(not failure(base), f"The check before publishing fails on {settings['target']} itself, without any of these "
                                    f"tasks: {short(failure(base), 400)}",
-                f"No task is at fault. The owner repairs {settings['target']} or the check in the settings (delivery.pre_publish).")
+                f"No task is at fault. The owner repairs {settings['target']} or the check in the settings ({setting}).")
         # The first commit after which it fails brought the problem in.
         culprit = next(one for one in chain if failure(one["commit"]))
         left.append(leave_out(culprit, "The check before publishing passes without it and fails with it: "
                               + short(failure(culprit["commit"]), 300), rework_step(culprit), failure(culprit["commit"])))
         chain, clashing = build_chain(repo, base, settings["target"], [one for one in chain if one is not culprit])
         left += clashing
-    return chain, left
+    return chain, left, bool(chain)
 
 
-def run_on_clean_copy(settings, repo, commit, spec):
-    """What went wrong, or an empty text."""
+def run_on_clean_copy(settings, repo, commit, specs):
+    """Run commands on a clean copy of a commit. What went wrong with the first that fails, or an empty text.
+
+    One command, or a list of them. One of the project's own checks has a name and is given 900 seconds
+    unless it says otherwise, as at the gate; the check before publishing is given 1800.
+    """
     scratch = kaz.work_folder(settings, f"batch-{secrets.token_hex(3)}")
     try:
         repo.export(commit, scratch / "copy", scratch / "index")
-        code, out = kaz.run_command(kaz.expand(spec["argv"]), scratch / "copy", spec.get("timeout", 1800), settings)
+        for spec in [specs] if isinstance(specs, dict) else specs:
+            code, out = kaz.run_command(kaz.expand(spec["argv"]), scratch / "copy",
+                                        spec.get("timeout", 900 if spec.get("name") else 1800), settings)
+            if code != 0:
+                named = f"Check \"{spec['name']}\": " if spec.get("name") else ""
+                return f"{named}{'timed out' if code is None else f'exit {code}'}\n{out}"
     finally:
         kaz.discard(scratch)
-    return "" if code == 0 else f"{'timed out' if code is None else f'exit {code}'}\n{out}"
+    return ""
 
 
 # ---------------------------------------------------------------- one batch
@@ -409,8 +435,9 @@ class Batch:
             self.update_remote(plan, now)
         with kaz.open_run(self.settings, self.record, plan["out"]["run"]) as run:
             send_back(run, plan["finding"], plan["onto"])
+        # A plan of an earlier version does not say whether the check ran on what is left, so it is not claimed.
         state.update(tasks=plan["tasks"], commit=plan["commit"] or state["commit"], tier=tier_of(plan["tasks"]), ci=new_ci(),
-                     pending=None)
+                     checked=plan.get("checked", False), pending=None)
         if state["pr"]:
             look_later(state, LOOK_AGAIN["pending"])
         if plan["tasks"]:
@@ -430,13 +457,17 @@ class Batch:
                 self.host.close(self.state["pr"]["number"])
             return
         there = self.remote.tip(branch)
-        if there == new:
+        if there != new:
+            require(there == old, f"Branch {branch} on {self.remote.name} is at {there[:10] or 'no commit'}, not at the batch's "
+                                  f"{old[:10]}. Something else changed it, so it was left alone.",
+                    "The owner looks at the pull request and closes it. Then run: kaz sync")
+            self.remote.replace(branch, old, new)
+        elif plan.get("pushed"):
             return
-        require(there == old, f"Branch {branch} on {self.remote.name} is at {there[:10] or 'no commit'}, not at the batch's {old[:10]}. "
-                              "Something else changed it, so it was left alone.",
-                "The owner looks at the pull request and closes it. Then run: kaz sync")
-        self.remote.replace(branch, old, new)
-        self.state["pushed"] = rec.now()
+        # Kept with the plan and saved at once: the wait for CI counts from this push, also when the rest of the
+        # eject is interrupted. A retry that finds the push done without its time takes now, which waits longer.
+        plan["pushed"] = self.state["pushed"] = rec.now()
+        self.save()
 
 
 def new_ci():
@@ -461,7 +492,7 @@ def new_batch_state(record, chosen, target, base, chain):
         name = f"{commit[:8]}-{number}"
     return {"batch": name, "stage": "proposed", "target": target, "base": base, "commit": commit, "tasks": chain,
             "ref": f"refs/kazt3/batch/{name}", "branch": f"{chosen['branch_prefix']}batch-{name}", "tier": tier_of(chain),
-            "pushing": False, "ask": "", "checked": bool(chosen["pre_publish"]), "approved": "", "published": "", "pr": None, "ci": new_ci(),
+            "pushing": False, "ask": "", "checked": False, "approved": "", "published": "", "pr": None, "ci": new_ci(),
             "merge_approved": None, "pending": None, "out": []}
 
 
@@ -470,20 +501,24 @@ def refresh_target(settings, repo):
 
     Nothing of the owner's moves. Without a remote, or without a connection, work starts from the owner's own branch.
     """
-    target = settings["target"]
+    target, kept = settings["target"], kaz.target_ref(settings)
     try:
         chosen = options(settings)
     except Hold as exc:
         return f"The remote was not asked for what is new, because the publishing settings are wrong: {short(str(exc), 200)}"
+    own = repo.resolve(f"refs/heads/{target}^{{commit}}")
     try:
         remote = Remote(settings, chosen["remote"], repo)
         if not remote.exists() or not remote.tip(target):
+            # What was kept of a remote or branch that is gone must not stay the start of new work.
+            if repo.resolve(kept):
+                repo.git("update-ref", "-d", kept)
             return ""
         shared = remote.fetch_target()
     except Hold as exc:
-        return (f"The remote could not be read, so this starts from the project folder's own {target}, "
-                f"which may be behind: {short(str(exc), 200)}")
-    own = repo.resolve(f"refs/heads/{target}^{{commit}}")
+        start = ("what the remote had when it was last read" if own and kaz.target_tip(settings, repo) != own else
+                 f"the project folder's own {target}")
+        return f"The remote could not be read, so this starts from {start}, which may be behind: {short(str(exc), 200)}"
     if own and kaz.target_tip(settings, repo) != shared and repo.git("rev-list", "--count", f"{own}..{shared}") != "0":
         return (f"The project folder's {target} has commits that were never pushed, and the remote has newer ones. This starts "
                 f"from the folder's own {target}, without the remote's. The owner brings the two together.")
@@ -548,7 +583,7 @@ def propose(settings, record):
     chain, more = fill(settings, chosen, repo, base, ready)
     left += more
     try:
-        chain, more = check_together(settings, chosen, repo, base, chain)
+        chain, more, checked = check_together(settings, chosen, repo, base, chain)
     except Hold as exc:  # nobody can publish these now, so next must not ask for this batch again
         refused = [leave_out(one, short(str(exc), 400), f"{exc.next} Then run: kaz batch", who=exc.who) for one in chain]
         note_left_out(record, refused, standstill(settings, chosen, repo, refused))
@@ -564,7 +599,7 @@ def propose(settings, record):
     same = next((old for old in proposals if old["commit"] == chain[-1]["commit"]), None)
     batch = Batch(settings, record, same or new_batch_state(record, chosen, settings["target"], base, chain))
     batch.state["left_out"] = {one["run"]: one["candidate"] for one in left}  # asking again would give the same
-    batch.state.update(tasks=chain, tier=tier_of(chain), checked=bool(chosen["pre_publish"]), ask=closed_before(record, chain))
+    batch.state.update(tasks=chain, tier=tier_of(chain), checked=checked, ask=closed_before(record, chain))
     # A task that was refused before and fits now gets the event too, which ends that memory.
     if not same or any(standing_refusal(record, one["task"], one["run"]).get("seen") for one in chain):
         batch.tell("batch", "helper", f"Combined in batch {batch.state['batch']} with {len(chain) - 1} other task(s)",
@@ -654,7 +689,7 @@ def circumstances(settings, chosen, repo, tasks, key, ref):
     target = settings["target"]
     names = (f"refs/heads/{target}", f"refs/remotes/{chosen['remote']}/{target}", kaz.target_ref(settings), ref)
     task = tasks.get(key)
-    return {"refs": [repo.resolve(name) for name in names], "check": chosen["pre_publish"],
+    return {"refs": [repo.resolve(name) for name in names], "check": chosen["pre_publish"] or settings["checks"] or None,
             "list": [task_list.signature(task), task_list.effective_state(task)] if task else []}
 
 
@@ -1099,11 +1134,16 @@ def eject(batch, args):
                                           f"the batch's {state['commit'][:10]}. Something else changed it, so it was left alone.",
                 "The owner looks at the pull request and closes it. Then run: kaz sync")
     chain, freed = build_chain(batch.repo, state["base"], state["target"], [other for other in state["tasks"] if other is not one])
+    try:  # what is left is another combination than the one the check passed on
+        chain, failed, checked = check_together(batch.settings, batch.chosen, batch.repo, state["base"], chain)
+        freed += failed
+    except Hold:  # the check fails on the target itself: no reason to keep a task in, but nothing is claimed
+        checked = False
     classify(batch.settings, batch.chosen, batch.repo, chain)
     printed = state["ci"]["excerpt"]
     state["out"].append(args.task)
     state["pending"] = {
-        "out": one, "tasks": chain, "commit": chain[-1]["commit"] if chain else "",
+        "out": one, "tasks": chain, "commit": chain[-1]["commit"] if chain else "", "checked": checked,
         "onto": forward(batch.settings, batch.chosen, batch.repo),
         "finding": f"Taken out of the pull request: {reason}" + (f"\nWhat CI printed:\n{printed}" if printed else "")}
     batch.tell("ejected", "helper", f"Taken out of batch {state['batch']}: {short(reason)}", [one], reason=reason)

@@ -60,6 +60,14 @@ allowed areas name that very file.
 - For a kind that needs no such test but could merge without the owner (by default `finish`), the
   gate still tries the listed tests the same way. A test that proves nothing is no finding there;
   the work then simply waits for the owner's merge.
+- With `regression.fail_codes` set (`[1]` for pytest), a test that cannot even run on the base, for
+  example because it imports at the top what only the change brings, proves nothing: it must fail
+  there on an assertion. Without that setting the gate cannot tell the two apart, so CHECK's brief
+  asks the reviewer to read the test that is listed as proof.
+- Upper and lower case are the same in every path rule (`protected`, areas, `test_paths`): `.ENV`
+  is protected by `.env`.
+- A changed file that is reached through a linked folder (a junction or symbolic link in the
+  working copy) is refused like a link.
 
 **CHECK:** the task, the allowed areas, the owner's decisions, the exact candidate commit, the
 changed files, what the helper verified, what BUILD says it could not prove (`not_proven`), and the

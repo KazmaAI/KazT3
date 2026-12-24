@@ -45,7 +45,6 @@ import re
 import shutil
 import sys
 import tempfile
-import time
 from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -63,7 +62,6 @@ MAX_BYTES = 2_000_000
 MAX_TASKS = 2000
 MAX_CELL = 4000
 BACKUPS_KEPT = 10
-STALE_LOCK_SECONDS = 60
 
 
 class TaskError(Exception):
@@ -653,21 +651,38 @@ def write_new(path, tasks):
 
 @contextlib.contextmanager
 def _lock(path):
-    """Stops two helpers from saving over each other."""
+    """Stops two helpers from saving over each other.
+
+    The operating system holds the lock and frees it when the process ends, however it ends. So a
+    lock is never taken from a saver that is only slow, and a crash leaves nothing that blocks.
+    """
     lock = path.with_name(path.name + ".lock")
-    for attempt in (1, 2):
-        try:
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
-        except (FileExistsError, PermissionError):  # Windows refuses a lock that is being removed
-            with contextlib.suppress(OSError):
-                if time.time() - lock.stat().st_mtime > STALE_LOCK_SECONDS:
-                    lock.unlink()
-            _require(attempt == 1, "Another change to the task list is being saved. Try again in a moment.")
+    busy = "Another change to the task list is being saved. Try again in a moment."
     try:
+        stream = lock.open("a+b")
+    except PermissionError:  # Windows refuses a lock file that another saver is removing right now
+        raise TaskError(busy) from None
+    except OSError as exc:
+        raise TaskError(f"The task list could not be saved: {exc}") from None
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise TaskError(busy) from None
         yield
     finally:
-        lock.unlink(missing_ok=True)
+        stream.close()  # closing the file releases the lock
+        # Windows refuses to remove a file another saver has open, so tidying up is safe there.
+        # Elsewhere the empty file stays: removing it would let two savers lock two different files.
+        if os.name == "nt":
+            with contextlib.suppress(OSError):
+                lock.unlink()
 
 
 def _backup(path, data):

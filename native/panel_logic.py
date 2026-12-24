@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -349,7 +350,7 @@ def role_from_form(name, form, choices, previous=None):
 
 def default_roles(choices):
     """A starting suggestion: BUILD and CHECK on two providers, the Orchestrator on a clean profile."""
-    real = [(key, driver) for key, driver in choices.items() if key != CLEAN_INSTANCE]
+    real = [(key, driver) for key, driver in choices.items() if not is_clean_instance(key)]
 
     def pick(preferred, avoid=""):
         usable = [(key, driver) for key, driver in real if driver != avoid]
@@ -399,7 +400,7 @@ def role_problems(roles, choices, audit="risk"):
                         "own. Change AUDIT's provider, clear it (CHECK's is then used), or set AUDIT to "
                         "“Never by itself”.")
     for name in TIMEOUTS:
-        if (roles.get(name) or {}).get("instanceId") == CLEAN_INSTANCE:
+        if is_clean_instance((roles.get(name) or {}).get("instanceId")):
             problems.append(f"{name.upper()} cannot use {CLEAN_NAME}: that profile is not allowed to edit. "
                             "Choose another provider.")
     return problems
@@ -620,10 +621,15 @@ def delivery_problems(cfg):
     problems += _whole(ci.get("rerun_failed"), 0, 10, "The number of CI re-runs")
     problems += _whole(ci.get("none_after_minutes"), 0, 1440, "The minutes to wait for a check to appear")
     if before is not None and not (isinstance(before, dict) and before.get("argv")):
-        problems.append("The check before publishing needs a command. Clear the field to have no check.")
+        problems.append("The check before publishing needs a command. Clear the field to use the project's own test commands instead.")
     if not block["gh"]:
         problems.append("Give the GitHub CLI command, normally gh.")
     return problems
+
+
+REGRESSION_HELP = ("Used to prove a fix: its new test must fail before the change and pass after. {tests} stands "
+                   "for the test files. Without this command no new test is demanded, whatever is ticked below, "
+                   "and nothing merges by itself.")
 
 
 def test_problems(cfg):
@@ -1647,6 +1653,19 @@ def remote_list(project):
         return []
 
 
+def chosen_remote(remotes, saved):
+    """The remote to show as chosen. A name the project does not have can never be right, so the first
+    real one takes its place; with no remote at all the saved name stays, and publishing is off."""
+    names = [name for name, _ in remotes]
+    return saved if saved in names or not names else names[0]
+
+
+def remote_problems(remotes, chosen):
+    """What stops publishing to the chosen remote. No remote at all is allowed: publishing is then off."""
+    tone, text = remote_state(remotes, chosen)
+    return [text] if remotes and tone == "needs_you" else []
+
+
 def remote_state(remotes, chosen):
     """(tone, one sentence) about where finished work would go."""
     if not remotes:
@@ -1722,8 +1741,8 @@ def kept_places(env, cfg, setup):
     ]
 
 
-HOME_ITEMS = ("settings.json", DRAFT_SETTINGS, "setup.json", "tasks.csv", "tasks.import.csv", "record.db", "record.db-journal",
-              "record.db-wal", "record.db-shm", "notes.md", "orchestrator.md", "work", "scout")
+HOME_ITEMS = ("settings.json", DRAFT_SETTINGS, "setup.json", "tasks.csv", "tasks.csv.lock", "tasks.import.csv", "record.db",
+              "record.db-journal", "record.db-wal", "record.db-shm", "notes.md", "orchestrator.md", "work", "scout")
 
 
 def _overlaps(one, other):
@@ -1794,8 +1813,9 @@ def uninstall_plan(env, cfg, setup, *, profile=False, home=False):
     copies = len(t3_backups(env))
     plan["keep"].append((str(env.t3_settings), "T3's settings are never touched here"
                          + (f", nor the {copies} copy(ies) beside them." if copies else ".")))
+    name = clean_name(clean_instance(env, cfg["home"]), cfg["home"]) if cfg.get("home") else CLEAN_NAME
     plan["manual"] = [f"In T3, remove the project called KazT3 and, under Settings, Providers, the instance "
-                      f"“{CLEAN_NAME}”.", f"Delete the program folder: {HERE.parent}"]
+                      f"“{name}”.", f"Delete the program folder: {HERE.parent}"]
     return plan
 
 
@@ -1849,8 +1869,60 @@ def uninstall(plan, *, confirmed=False, confirmed_home=False):
 
 # ---------------------------------------------------------------- the Orchestrator
 
+def is_clean_instance(instance_id):
+    """Whether this is a clean Orchestrator instance of KazT3: the plain id, or one made for another folder."""
+    return str(instance_id or "").startswith(CLEAN_INSTANCE)
+
+
 def uses_clean_profile(cfg):
-    return (cfg.get("roles", {}).get("orchestrator") or {}).get("instanceId") == CLEAN_INSTANCE
+    return is_clean_instance((cfg.get("roles", {}).get("orchestrator") or {}).get("instanceId"))
+
+
+def _clean_instances(env):
+    """{id: launch arguments} of the clean Orchestrator instances in T3. Nothing else of T3's settings is read out."""
+    try:
+        instances = json.loads(env.t3_settings.read_text(encoding="utf-8-sig"))["providerInstances"]
+        found = {}
+        for key, value in instances.items():
+            if is_clean_instance(key):
+                config = value.get("config") if isinstance(value, dict) else None
+                found[str(key)] = str(config.get("launchArgs", "")) if isinstance(config, dict) else ""
+        return found
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _names_home(arguments, home):
+    """Whether launch arguments attach this KazT3 folder's instructions, not those of a path that only ends the same."""
+    wanted = os.path.normcase(slashed(Path(home) / "orchestrator.md"))
+    given = os.path.normcase(arguments.replace("\\", "/"))
+    return re.search(r"(?:^|[\s\"'=])" + re.escape(wanted), given) is not None
+
+
+def clean_instance(env, home):
+    """The id of the clean Orchestrator instance that belongs to this KazT3 folder.
+
+    Every folder has its own, because the instance attaches that folder's instructions. An instance that
+    already serves this folder keeps its id, so a setup made when there was only one id goes on as it is.
+    Otherwise the plain id is used while T3 has none, and a folder that comes later gets the id with a short
+    mark of its path, so adding it never touches the first one.
+    """
+    found = _clean_instances(env)
+    mine = sorted(key for key, arguments in found.items() if _names_home(arguments, home))
+    if CLEAN_INSTANCE in mine or not mine and CLEAN_INSTANCE not in found:
+        return CLEAN_INSTANCE
+    if mine:
+        return mine[0]
+    mark = hashlib.sha1(os.path.normcase(os.path.normpath(str(home))).encode()).hexdigest()[:6]
+    return f"{CLEAN_INSTANCE}-{mark}"
+
+
+def clean_name(instance, home):
+    """What T3 shows for the instance. A later folder's name says which setup it is for."""
+    if instance == CLEAN_INSTANCE:
+        return CLEAN_NAME
+    folder = Path(home).name  # two folders can share a name, so the mark of the path is shown too
+    return f"{CLEAN_NAME} ({folder.removesuffix('-kazt3') or folder} {instance.rsplit('-', 1)[-1]})"
 
 
 def default_profile(env):
@@ -1922,12 +1994,12 @@ def signin_command(profile):
     return f"CLAUDE_CONFIG_DIR={shlex.quote(str(profile))} claude auth login"
 
 
-def provider_entry(home, profile):
-    """The T3 provider instance that runs the Orchestrator."""
+def provider_entry(home, profile, instance=CLEAN_INSTANCE):
+    """The T3 provider instance that runs the Orchestrator of this KazT3 folder."""
     variables = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
                  "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS": "1",
                  "BASH_DEFAULT_TIMEOUT_MS": "7200000", "BASH_MAX_TIMEOUT_MS": "7200000"}
-    return {"driver": "claudeAgent", "displayName": CLEAN_NAME, "enabled": True,
+    return {"driver": "claudeAgent", "displayName": clean_name(instance, home), "enabled": True,
             "environment": [{"name": k, "value": v, "sensitive": False} for k, v in variables.items()],
             "config": {"homePath": str(profile),
                        "launchArgs": f'--append-system-prompt-file "{slashed(Path(home) / "orchestrator.md")}" '
@@ -1935,7 +2007,7 @@ def provider_entry(home, profile):
 
 
 def add_provider_instance(env, home, profile, *, apply=False):
-    """Add the Orchestrator instance to T3. Without `apply`, only say what would change."""
+    """Add this folder's Orchestrator instance to T3. Without `apply`, only say what would change."""
     _refuse_own_profile(profile, env)
     path = env.t3_settings
     manual = "Or add it yourself in T3: Settings, then Providers (use “Copy the values”)."
@@ -1949,16 +2021,19 @@ def add_provider_instance(env, home, profile, *, apply=False):
         raise SetupError(f"T3 has no settings file yet. Open T3 once, then try again. {manual}") from None
     except (OSError, ValueError, AttributeError):
         raise SetupError(f"T3's settings could not be understood, so nothing was changed. {manual}") from None
-    if CLEAN_INSTANCE in instances:
-        raise SetupError(f"T3 already has an instance called {CLEAN_INSTANCE}. Nothing was changed.")
-    entry = provider_entry(home, profile)
-    change = (f"Add one provider instance, “{CLEAN_NAME}” ({CLEAN_INSTANCE}), to {path}.\n"
-              "Nothing else in T3 changes, and a copy of the file is kept beside it.\n\n"
-              + json.dumps({CLEAN_INSTANCE: entry}, indent=2))
+    instance = clean_instance(env, home)  # this folder's own: another setup's instance is never touched
+    if instance in instances:
+        raise SetupError(f"T3 already has an instance called {instance}. Nothing was changed.")
+    entry = provider_entry(home, profile, instance)
+    change = (f"Add one provider instance, “{entry['displayName']}” ({instance}), to {path}.\n"
+              "Nothing else in T3 changes, and a copy of the file is kept beside it.\n"
+              "Close T3 before you confirm, and start it again afterwards: an open T3 may not see the change, "
+              "or may write its own settings back over it.\n\n"
+              + json.dumps({instance: entry}, indent=2))
     if apply:
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         _save_text(path.with_name(f"{path.name}.kazt3-{stamp}.bak"), original, "The copy of T3's settings")
-        data["providerInstances"] = {**instances, CLEAN_INSTANCE: entry}
+        data["providerInstances"] = {**instances, instance: entry}
         _save_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", "T3's settings")
     return change
 
@@ -2177,18 +2252,18 @@ def _same_path(one, other):
 
 
 def provider_state(env, home, profile):
-    """"absent", "ready", or "other" when the instance in T3 points at another profile or KazT3 folder."""
-    if not any(one["id"] == CLEAN_INSTANCE for one in read_t3_instances(env.t3_settings)):
+    """Of this folder's own instance in T3: "absent", "ready", or "other" when it does not use this profile
+    or cannot be understood. An instance that serves another KazT3 folder is not this folder's."""
+    instance = clean_instance(env, home)
+    if not any(one["id"] == instance for one in read_t3_instances(env.t3_settings)):
         return "absent"
     try:  # only the two values that say where it points; nothing else of T3's settings is read out
-        config = json.loads(env.t3_settings.read_text(encoding="utf-8-sig"))["providerInstances"][CLEAN_INSTANCE]
+        config = json.loads(env.t3_settings.read_text(encoding="utf-8-sig"))["providerInstances"][instance]
         config = config["config"]
         where, arguments = str(config["homePath"]), str(config["launchArgs"])
     except (OSError, ValueError, KeyError, TypeError):
         return "other"
-    wanted = slashed(Path(home) / "orchestrator.md")
-    normal = os.path.normcase(arguments.replace("\\", "/"))
-    return "ready" if _same_path(where, profile) and os.path.normcase(wanted) in normal else "other"
+    return "ready" if _same_path(where, profile) and _names_home(arguments, home) else "other"
 
 
 def orchestrator_ready(steps):
@@ -2249,14 +2324,16 @@ def orchestrator_steps(env, cfg, setup):
                            "that window.", [] if signed else [("copy_signin", "Copy the sign-in command"),
                                                               ("confirm:signed_in", "I have signed in")]))
         present = provider_state(env, home, profile)
+        shown = clean_name(clean_instance(env, home), home)
         steps.append(_step("provider", "Orchestrator provider in T3",
                            {"ready": "ready", "other": "needs_you", "absent": "not_set_up"}[present],
-                           {"ready": f"T3 has the “{CLEAN_NAME}” instance, pointing at this setup.",
-                            "other": f"T3 has a “{CLEAN_NAME}” instance, but it points at another profile or KazT3 "
-                                     "folder. In T3 (Settings, then Providers) correct it with the copied values, "
-                                     "or remove it there and add it again here.",
-                            "absent": "T3 needs one extra Claude instance that uses the clean profile. You see the "
-                                      "exact change before anything is written."}[present],
+                           {"ready": f"T3 has the “{shown}” instance, pointing at this setup.",
+                            "other": f"T3 has a “{shown}” instance for this KazT3 folder, but it does not use "
+                                     "this profile folder. In T3 (Settings, then Providers) correct it with the "
+                                     "copied values, or remove it there and add it again here.",
+                            "absent": "T3 needs one extra Claude instance that uses the clean profile. Every KazT3 "
+                                      "folder has its own, so another setup's instance stays as it is. You see "
+                                      "the exact change before anything is written."}[present],
                            {"ready": [], "other": [("copy_provider", "Copy the values")],
                             "absent": [("add_provider", "Add it to T3…"), ("copy_provider", "Copy the values")]}
                            [present]))
@@ -2276,7 +2353,7 @@ def orchestrator_steps(env, cfg, setup):
                        "In T3, open this project's settings. Leave on only the providers you chose here, turn off "
                        "skills and MCP servers the work does not need, and keep “Continue threads after restarts” "
                        "on (Settings, then Maintenance).", [("confirm:project_settings", "Done")]))
-    model = CLEAN_NAME if clean else chosen
+    model = clean_name(clean_instance(env, home), home) if clean else chosen
     steps.append(_step("session", "Start the Orchestrator session (only you can)",
                        "ready" if confirmed.get("session") else "needs_you",
                        f"New thread in the KazT3 project (not a new worktree). Model: {model}. Permissions: Full "

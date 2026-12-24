@@ -42,9 +42,16 @@ memory outside its copy. That is an instruction, not a lock. For a lock, give th
 own profiles the same way; that costs one more folder and sign-in each.
 
 Workers are not locked into their copies either. The helper notes the state of your project folder
-when it sends a worker and compares it when the worker reports. If files, branches or the commit
-it stands on changed in between, you are told at once, with which of the three it was. Your own
-work in that folder raises the same notice, and files that Git ignores are not watched.
+when it sends a worker (SCOUT too) and compares it when the worker reports or is reported as
+failed. If files, branches, the commit it stands on, or what steers its Git (settings, hooks,
+`.git/info`) changed in between, you are told at once, with which of the four it was. The notice is
+also kept in the record, and for a task `kaz doctor` lists it under `project_touched` until the work
+is merged or dropped (one from SCOUT is in the record only, as an "On hold" row). Your own work in that folder raises the same notice, a change of your own Git settings
+included. Files that Git ignores are not watched.
+
+A clean copy that the checks run on holds exactly what the commit holds: attribute files of your
+user account or of the computer are not applied to it. Rules in the project's own
+`.git/info/attributes` cannot be switched off, so while that file has any, `gate` stops and says so.
 
 The window also lets you pick an instance you already have for the Orchestrator. There is then no
 clean profile (steps 4 to 6 do not apply), your personal files and tools reach it, and the first
@@ -75,15 +82,20 @@ Two settings go with them:
 | `audit` | `risk` (default), `always`, `never` | when AUDIT looks: for risky work (a task marked risky, sensitive files, a large change), for every task, or only when you ask for one |
 | `delivery.ci.none_after_minutes` | a whole number, default 10 | how long CI may report nothing before the project counts as having no CI; merging then needs your yes |
 
-One more has no field in the window, which keeps it once you add it to `<home>/settings.json`:
+These have no field in the window, which keeps them once you add them to `<home>/settings.json`:
 
 | Setting | Values | What it does |
 |---|---|---|
+| `env_drop` | a regular expression, upper and lower case alike; `""` hides nothing | environment variables whose names fit are not given to the project's check commands. Default: names with `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `CREDENTIAL`, `COOKIE`, `DATABASE_URL`, or ending in `_DSN`. Workers themselves still see every variable |
+| `regression.fail_codes` | a list of exit codes, such as `[1]`; default none | which exit codes of the regression command mean "a test failed". Any other code on the original code then means the test could not run there, which proves nothing. `kaz detect` proposes `[1]` for pytest. Without it, every code but 0 counts as a failed test |
 | `shared_areas` | a list of folders or patterns, default none, such as `["changelog.d/"]` | places where each change adds its own new file. Tasks that meet only there may run at the same time, and a worker may only add its own file there, not change or delete one that was there (unless the task's areas name that very file) |
 
 ### 2. Make `<home>`
 - Not inside any Git repository. **[SOURCE]** (Codex reads instruction files from the
   repository root down.)
+- A short path, such as `D:\kazt3`. A working copy lies about 40 characters deeper than `<home>`.
+  The helper's own Git calls and the copies' Git accept paths over 260 characters, but the project's
+  tools and Python need Windows long paths switched on for that (`LongPathsEnabled`).
 - Preferably not under your user folder. **[UNVERIFIED]** Claude looks for instruction files in
   every folder above the one it works in, so a `<home>` under your user folder might pick up
   your personal `~/.claude/CLAUDE.md`. This matters mostly for Claude workers.
@@ -127,7 +139,7 @@ skills, agents, commands, plugins, hooks or MCP servers.
 
 | Field | Value |
 |---|---|
-| Name | `KazT3 Orchestrator` |
+| Name | `KazT3 Orchestrator` (a second KazT3 folder gets its own instance: id `kazOrchestrator-` plus six characters, name `KazT3 Orchestrator (<folder> <those characters>)`; "Copy the values" in the window gives both) |
 | CLAUDE_CONFIG_DIR path | `<profile>` |
 | Launch arguments | `--append-system-prompt-file "<home>/orchestrator.md" --no-chrome` |
 
@@ -218,6 +230,11 @@ proposed when 5 verified tasks wait (`delivery.batch_size`), or when nothing els
 asks. Routine means small, of a routine kind, touching nothing sensitive, and proven by a test of
 its own that fails without the change and passes with it. A change to dependencies or lock files
 is always yours to merge.
+
+Before a batch is proposed, and again when a task is taken out of one, the combination is tested on
+a clean copy: with `delivery.pre_publish` if you set it, otherwise with the project's own `checks`
+whenever tasks are combined or the target has moved since they were tested. A task that breaks the
+combination is left out and named.
 
 Every new task starts from the target branch as the remote has it at that moment, so a project
 folder you did not update is no reason to build on old code. Your own branch is never moved. Two

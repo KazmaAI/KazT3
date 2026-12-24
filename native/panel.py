@@ -651,9 +651,7 @@ class TestsSection(Section):
         line = row(parent)
         button(line, "Add a command", lambda: self.add_row("", "", "1800"))
         button(line, "Detect again", self.detect_again)
-        subheading(parent, "Command for single tests",
-                   "Used to prove a fix: its new test must fail before the change and pass after. {tests} stands "
-                   "for the test files. Without this command, fixes cannot pass.")
+        subheading(parent, "Command for single tests", logic.REGRESSION_HELP)
         self.regression = ttk.Entry(parent, font="KazMono")
         self.regression.pack(fill="x", pady=2)
         line = row(parent)
@@ -824,7 +822,8 @@ class WorkersSection(Section):
         self.message.pack(fill="x", pady=(16, 4))
         label(parent, "With any access other than Full access, a worker nobody is watching can stop at a permission "
                       f"question.\n“{logic.CLEAN_INSTANCE}” is a separate, clean Claude profile for the "
-                      "Orchestrator; the Orchestrator step sets it up.", "Muted.TLabel").pack(fill="x")
+                      "Orchestrator; the Orchestrator step sets it up, with an instance of its own in T3 for "
+                      "each KazT3 folder.", "Muted.TLabel").pack(fill="x")
         self.collect()
         self.validate()
 
@@ -1021,7 +1020,8 @@ class DeliverySection(Section):
                   style="Muted.TLabel").pack(side="left")
 
         subheading(parent, "Check before publishing (optional)",
-                   "Run once on the combined tasks before anything leaves your computer. Leave it empty for none.")
+                   "Run once on the combined tasks before anything leaves your computer. Leave it empty to use the "
+                   "project's own test commands, whenever tasks are combined or the target has moved since they were tested.")
         self.before = dict(block["pre_publish"] or {})
         self.check = ttk.Combobox(parent, font="KazMono",
                                   values=logic.check_suggestions(self.cfg, self.app.hints.get("ci_hints", [])))
@@ -1085,8 +1085,7 @@ class DeliverySection(Section):
     def look(self):
         self.remotes = logic.remote_list(self.cfg.get("project"))
         self.remote.configure(values=[name for name, _ in self.remotes])
-        if self.remotes and self.remote.get() == "":
-            self.remote.set(self.remotes[0][0])
+        self.remote.set(logic.chosen_remote(self.remotes, self.remote.get()))
         self.show_remote()
 
     def show_remote(self):
@@ -1119,7 +1118,8 @@ class DeliverySection(Section):
         self.cfg.update(delivery=block, publish=self.publish.get(), auto_merge=bool(self.merge.get()))
 
     def problems(self):
-        return logic.delivery_problems(self.cfg)
+        chosen = logic.merge(self.cfg)["delivery"]["remote"]
+        return logic.delivery_problems(self.cfg) + logic.remote_problems(self.remotes, chosen)
 
 
 class ScoutBox(ttk.Frame):
@@ -1468,14 +1468,18 @@ class OrchestratorSection(Section):
             self.app.clipboard(logic.signin_command(profile))
             self.app.say("Sign-in command copied. Paste it into a new PowerShell window.", "ok")
         elif key == "copy_provider":
-            entry = logic.provider_entry(home, profile)
-            self.app.clipboard(json.dumps({logic.CLEAN_INSTANCE: entry}, indent=2))
+            instance = logic.clean_instance(env, home)
+            self.app.clipboard(json.dumps({instance: logic.provider_entry(home, profile, instance)}, indent=2))
             self.app.say("Copied the values: driver, name, profile folder, launch arguments and variables.", "ok")
         elif key == "add_provider":
             change = logic.add_provider_instance(env, home, profile)
             if self.app.confirm_change("Change T3's settings", change, "Add it to T3"):
+                instance = logic.clean_instance(env, home)
                 logic.add_provider_instance(env, home, profile, apply=True)
-                self.app.say("Added. It appears in T3 under Settings, then Providers.", "ok")
+                # The settings name the instance this folder really has, which is not always the plain id.
+                self.cfg["roles"]["orchestrator"]["instanceId"] = instance
+                self.app.save_progress()
+                self.app.say("Added. Start T3 again; it then appears under Settings, then Providers.", "ok")
         elif key == "add_project":
             change = logic.register_project(env, home)
             if self.app.confirm_change("Add a project to T3", change, "Add the project"):

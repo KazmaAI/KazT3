@@ -443,6 +443,21 @@ class DeliveryTests(Case):
         self.assertIn("no remote called “gone”", logic.remote_state(remotes, "gone")[1])
         self.assertEqual(logic.remote_list(""), [])
 
+    def test_a_remote_the_project_does_not_have_is_never_left_chosen(self):
+        url = "https://example.invalid/kite/bakery.git"
+        self.assertEqual(logic.chosen_remote([("upstream", url)], "origin"), "upstream")
+        self.assertEqual(logic.chosen_remote([("origin", url), ("fork", url)], "fork"), "fork")
+        self.assertEqual(logic.chosen_remote([("backup", url), ("fork", url)], ""), "backup")
+        self.assertEqual(logic.chosen_remote([], "origin"), "origin")  # no remote: publishing is off, which is allowed
+        self.assertEqual(logic.remote_problems([], "origin"), [])
+        self.assertEqual(logic.remote_problems([("upstream", url)], "upstream"), [])
+        self.assertIn("no remote called “origin”", logic.remote_problems([("upstream", url)], "origin")[0])
+
+    def test_the_text_about_single_tests_says_what_the_helper_does(self):
+        self.assertNotIn("cannot pass", logic.REGRESSION_HELP)
+        self.assertIn("no new test is demanded", logic.REGRESSION_HELP)
+        self.assertIn("nothing merges by itself", logic.REGRESSION_HELP)
+
     def test_the_github_cli_state_never_shows_the_account(self):
         fake = self.root / "fake_gh.py"
         fake.write_text(FAKE_GH, encoding="utf-8")
@@ -779,6 +794,7 @@ class OrchestratorTests(Case):
         before = self.env.t3_settings.read_bytes()
         change = logic.add_provider_instance(self.env, self.home, self.profile)
         self.assertIn(logic.CLEAN_INSTANCE, change)
+        self.assertIn("Close T3 before you confirm", change)
         self.assertNotIn(SECRET, change)
         self.assertEqual(self.env.t3_settings.read_bytes(), before)
         self.assertEqual(len(list(self.env.t3_settings.parent.iterdir())), 1)
@@ -792,6 +808,84 @@ class OrchestratorTests(Case):
         self.assertEqual([p.read_bytes() for p in self.env.t3_settings.parent.glob("*.bak")], [before])
         with self.assertRaises(SetupError):
             logic.add_provider_instance(self.env, self.home, self.profile, apply=True)
+
+    def add_by_hand(self, instance, home, profile):
+        """As an earlier KazT3, or the owner in T3, wrote it."""
+        data = json.loads(self.env.t3_settings.read_text(encoding="utf-8"))
+        data["providerInstances"][instance] = {
+            "driver": "claudeAgent", "displayName": "KazT3 Orchestrator",
+            "config": {"homePath": str(profile),
+                       "launchArgs": f'--append-system-prompt-file "{logic.slashed(Path(home) / "orchestrator.md")}"'}}
+        self.env.t3_settings.write_text(json.dumps(data), encoding="utf-8")
+
+    def instances(self):
+        return json.loads(self.env.t3_settings.read_text(encoding="utf-8"))["providerInstances"]
+
+    def test_every_home_folder_gets_its_own_instance(self):
+        first, second = self.home, self.root / "shop-kazt3"
+        logic.add_provider_instance(self.env, first, self.profile, apply=True)
+        before = self.instances()[logic.CLEAN_INSTANCE]
+        own = logic.clean_instance(self.env, second)
+        self.assertNotEqual(own, logic.CLEAN_INSTANCE)
+        self.assertTrue(logic.is_clean_instance(own))
+        self.assertEqual(logic.provider_state(self.env, second, self.profile), "absent")
+        change = logic.add_provider_instance(self.env, second, self.profile)
+        self.assertIn(own, change)
+        self.assertIn("KazT3 Orchestrator (shop ", change)
+        logic.add_provider_instance(self.env, second, self.profile, apply=True)
+        found = self.instances()
+        self.assertEqual(found[logic.CLEAN_INSTANCE], before)  # the first setup's instance was not touched
+        self.assertEqual(logic.clean_instance(self.env, first), logic.CLEAN_INSTANCE)
+        self.assertEqual(logic.clean_instance(self.env, second), own)
+        for home, instance in ((first, logic.CLEAN_INSTANCE), (second, own)):
+            self.assertEqual(logic.provider_state(self.env, home, self.profile), "ready")
+            self.assertIn(logic.slashed(home / "orchestrator.md"), found[instance]["config"]["launchArgs"])
+        self.assertNotEqual(found[own]["displayName"], found[logic.CLEAN_INSTANCE]["displayName"])
+        with self.assertRaisesRegex(SetupError, own):  # adding twice changes nothing
+            logic.add_provider_instance(self.env, second, self.profile, apply=True)
+        self.assertEqual(self.instances(), found)
+
+    def test_a_setup_made_with_the_one_plain_id_keeps_working(self):
+        self.add_by_hand(logic.CLEAN_INSTANCE, self.home, self.profile)
+        self.assertEqual(logic.clean_instance(self.env, self.home), logic.CLEAN_INSTANCE)
+        self.assertEqual(logic.provider_state(self.env, self.home, self.profile), "ready")
+        self.assertEqual(logic.provider_entry(self.home, self.profile)["displayName"], logic.CLEAN_NAME)
+        cfg = logic.with_home(logic.default_settings(), self.home)
+        cfg["roles"] = {"orchestrator": {"instanceId": "kazOrchestrator", "model": "m", "driver": "claudeAgent"}}
+        setup = {"draft": {}, "profile": str(self.profile), "confirmed": {}}
+        steps = {s["id"]: s for s in logic.orchestrator_steps(self.env, cfg, setup)}
+        self.assertEqual(steps["provider"]["state"], "ready")
+        self.assertIn("Model: KazT3 Orchestrator.", steps["session"]["detail"])
+        with self.assertRaisesRegex(SetupError, "already has an instance called kazOrchestrator"):
+            logic.add_provider_instance(self.env, self.home, self.profile, apply=True)
+        # The same folder with another profile is still this folder's instance, to be corrected, not doubled.
+        self.assertEqual(logic.provider_state(self.env, self.home, self.root / "another-profile"), "other")
+        self.assertEqual(logic.clean_instance(self.env, self.home), logic.CLEAN_INSTANCE)
+
+    def test_the_instance_of_a_folder_is_found_whatever_its_id(self):
+        self.assertEqual(logic.clean_instance(self.env, self.home), logic.CLEAN_INSTANCE)  # T3 has none yet
+        self.add_by_hand(logic.CLEAN_INSTANCE, self.root / "deep" / "home", self.profile)  # a path that ends the same
+        marked = logic.clean_instance(self.env, self.home)
+        self.assertRegex(marked, r"^kazOrchestrator-[0-9a-f]{6}$")
+        self.assertEqual(marked, logic.clean_instance(self.env, str(self.home) + os.sep))
+        self.add_by_hand("kazOrchestrator2", self.home, self.profile)
+        self.assertEqual(logic.clean_instance(self.env, self.home), "kazOrchestrator2")
+        self.assertEqual(logic.provider_state(self.env, self.home, self.profile), "ready")
+        self.env.t3_settings.write_text('{"providerInstances": {"kazOrchestrator": 5}}', encoding="utf-8")
+        self.assertEqual(logic.clean_instance(self.env, self.home), marked)  # not understood: left alone
+        self.assertEqual(logic.provider_state(self.env, self.home, self.profile), "absent")
+
+    def test_any_clean_instance_counts_as_the_clean_profile(self):
+        choices = {**logic.instance_choices(self.env), "kazOrchestrator-0a1b2c": "claudeAgent"}
+        roles = logic.default_roles(choices)
+        self.assertEqual(roles["orchestrator"]["instanceId"], logic.CLEAN_INSTANCE)
+        self.assertEqual((roles["build"]["instanceId"], roles["check"]["instanceId"]), ("codex", "claudeAgent"))
+        roles["orchestrator"]["instanceId"] = "kazOrchestrator-0a1b2c"
+        self.assertTrue(logic.uses_clean_profile({"roles": roles}))
+        self.assertEqual(logic.role_problems(roles, choices), [])
+        roles["build"]["instanceId"] = "kazOrchestrator-0a1b2c"
+        self.assertIn("not allowed to edit", " ".join(logic.role_problems(roles, choices)))
+        self.assertFalse(logic.uses_clean_profile({"roles": {"orchestrator": {"instanceId": "claudeAgent"}}}))
 
     def test_provider_is_never_added_to_settings_that_are_not_understood(self):
         self.env.t3_settings.write_bytes(b"{broken")
@@ -880,8 +974,12 @@ class OrchestratorTests(Case):
         setup["confirmed"]["signed_in"] = str(self.profile)
         self.assertEqual(steps()["signin"]["state"], "ready")
         logic.add_provider_instance(self.env, self.root / "another-home", self.profile, apply=True)
+        self.assertEqual(steps()["provider"]["state"], "not_set_up")  # that one serves the other folder
+        self.assertIn("Add it to T3…", [text for _, text in steps()["provider"]["actions"]])
+        logic.add_provider_instance(self.env, self.home, self.root / "another-profile", apply=True)
         self.assertEqual(steps()["provider"]["state"], "needs_you")
-        self.assertIn("points at another", steps()["provider"]["detail"])
+        self.assertIn("does not use this profile folder", steps()["provider"]["detail"])
+        self.assertEqual(steps()["provider"]["actions"], [("copy_provider", "Copy the values")])
         cfg["roles"]["orchestrator"]["instanceId"] = "claudeAgent"
         self.assertTrue(steps()["profile"]["skipped"])
         logic.install_instructions(self.home)
@@ -1660,6 +1758,21 @@ class WindowTests(Case):
         app.view.advance()
         section = self.step(app, root, "delivery")
         self.assertIn("Publishing is off", section.remote_note.cget("text"))
+        self.assertEqual(section.remote.get(), "origin")
+        url = "https://example.invalid/kite/bakery.git"
+        subprocess.run(["git", "remote", "add", "upstream", url], cwd=project, check=True, capture_output=True)
+        section.look()  # the only remote is not called origin: it is chosen, not left to fail at the first push
+        self.assertEqual(section.remote.get(), "upstream")
+        self.assertIn("published to upstream", section.remote_note.cget("text"))
+        section.collect()
+        self.assertEqual(section.problems(), [])
+        section.remotes = [("fork", url)]  # the remotes changed since the section looked
+        self.assertIn("no remote called “upstream”", " ".join(section.problems()))
+        subprocess.run(["git", "remote", "remove", "upstream"], cwd=project, check=True, capture_output=True)
+        section.look()
+        section.remote.set("origin")
+        section.collect()
+        self.assertEqual(section.problems(), [])
         self.assertIn("Not found", section.gh_note.cget("text"))
         self.assertEqual(section.check.get(), "")
         self.assertTrue(section.check.cget("values"))
@@ -1682,10 +1795,24 @@ class WindowTests(Case):
             self.assertNotEqual(str(app.message.cget("foreground")), panel.TONES["error"],
                                 f"{key}: {app.message.cget('text')}")
         self.assertEqual(json.loads(self.env.t3_settings.read_text(encoding="utf-8")), FAKE_T3)
+        # Another setup already has the plain id. Once the owner agrees, this folder gets an instance of its own.
+        older = logic.provider_entry(self.root / "older-home", logic.default_profile(self.env))
+        taken = {**FAKE_T3, "providerInstances": {**FAKE_T3["providerInstances"], logic.CLEAN_INSTANCE: older}}
+        self.env.t3_settings.write_text(json.dumps(taken), encoding="utf-8")
+        own = logic.clean_instance(self.env, home)
+        app.confirm_change = lambda *_: True
+        section.act("add_provider")
+        app.confirm_change = lambda *_: False
+        self.assertIn("Start T3 again", app.message.cget("text"))
+        instances = json.loads(self.env.t3_settings.read_text(encoding="utf-8"))["providerInstances"]
+        self.assertEqual(instances[logic.CLEAN_INSTANCE], older)
+        self.assertIn(logic.slashed(home / "orchestrator.md"), instances[own]["config"]["launchArgs"])
+        self.assertNotEqual(own, logic.CLEAN_INSTANCE)
         app.view.advance()
         root.update()
         self.assertIn("Setup is complete", app.message.cget("text"))
         saved = logic.load_settings(home)
+        self.assertEqual(saved["roles"]["orchestrator"]["instanceId"], own)
         self.assertEqual(saved["project"], str(project))
         self.assertEqual(logic.read_pointer(self.env), home)
 

@@ -58,7 +58,8 @@ The window walks you through nine steps:
 8. **Task list.** Import the list you have, or start from the example. See what blocks each task
    and fix it in place. Your original list is only read.
 9. **Orchestrator.** Buttons do what they safely can. Anything that changes T3 is shown to you
-   first. Signing in, and starting the session with Full access, only you can do.
+   first; close T3 before you agree to a change of its settings, and start it again afterwards.
+   Signing in, and starting the session with Full access, only you can do.
 
 You can close the window at any point after step 3; it carries on where you left off.
 
@@ -181,7 +182,8 @@ Verified tasks are combined into a **batch** and published as one pull request, 
 all of them. On the Delivery step (also in Settings) you choose:
 
 - which Git remote to publish to, and how branch names start (the remote must already have your
-  target branch);
+  target branch). If the project has no remote with the saved name, the first one it has is
+  chosen;
 - when you are asked before publishing: once for each batch, for every task, or never;
 - how many tasks a batch holds, and an optional check to run before anything leaves your computer;
 - whether routine fixes are merged automatically (off unless you turn it on), and how to merge.
@@ -245,13 +247,16 @@ record and settings go only if you tick them and confirm a second time; other fi
 that folder stay. Your project and T3's settings are never deleted.
 
 Then, by hand: remove the KazT3 project and the KazT3 Orchestrator provider in T3, and delete the
-program folder.
+program folder. The window names the provider to remove.
 
 ## Good to know
 
 - Your KazT3 folder holds `settings.json`, `tasks.csv`, `record.db`, notes and the working copies.
 - You can open `tasks.csv` in a spreadsheet. Save it as "CSV UTF-8". Dated copies of earlier
   versions are kept beside it.
+- Every KazT3 folder has its own Orchestrator provider in T3. The first is called
+  "KazT3 Orchestrator" (`kazOrchestrator`); a setup for another project gets one that carries
+  its folder's name, and the first stays as it is.
 - Helper commands work from a terminal too, for example
   `kazt3.cmd status --settings "<KazT3 folder>\settings.json"`.
 - After updating KazT3, open **Setup → Orchestrator** and copy the instructions again if it says

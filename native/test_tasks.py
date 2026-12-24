@@ -520,17 +520,47 @@ class Editing(FileCase):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.backups(), [])
 
-    def test_two_saves_cannot_collide_and_an_abandoned_lock_expires(self):
+    def test_two_saves_cannot_collide_and_a_leftover_lock_file_does_not_block(self):
         book = self.book(task("A"))
         lock = self.folder / "tasks.csv.lock"
-        lock.write_bytes(b"")
-        with self.assertRaisesRegex(tasks.TaskError, "being saved"):
-            book.mark_done("A")
-        old = time.time() - 2 * tasks.STALE_LOCK_SECONDS
+        before = self.path.read_bytes()
+        with tasks._lock(self.path):
+            with self.assertRaisesRegex(tasks.TaskError, "being saved"):
+                book.mark_done("A")
+        self.assertEqual(self.path.read_bytes(), before)
+        lock.write_bytes(b"")  # left by a helper that crashed: nobody holds it
+        old = time.time() - 120
         os.utime(lock, (old, old))
         book.mark_done("A")
-        self.assertFalse(lock.exists())
+        self.assertEqual(tasks.load(self.path)["A"]["state"], "done")
         self.assertEqual(list(self.folder.glob("*.tmp")), [])
+
+    def test_a_slow_save_keeps_its_lock_however_old_it_is(self):
+        first = self.book(task("A"), task("B"))
+        second = tasks.TaskFile(self.path)
+        lock = self.folder / "tasks.csv.lock"
+        backup, refused = tasks._backup, []
+
+        def stalled(path, data):
+            """The first saver stands still inside the save while the second one tries."""
+            old = time.time() - 120
+            os.utime(lock, (old, old))
+            with self.assertRaisesRegex(tasks.TaskError, "being saved"):
+                second.edit("B", {"note": "from the second"})
+            refused.append(self.path.read_bytes())
+            backup(path, data)
+
+        tasks._backup = stalled
+        try:
+            first.edit("A", {"note": "from the first"})
+        finally:
+            tasks._backup = backup
+        self.assertEqual(refused, [second._data])  # nothing was written while the first one held the lock
+        saved = tasks.load(self.path)
+        self.assertEqual((saved["A"]["note"], saved["B"]["note"]), ("from the first", ""))
+        self.assertEqual(len(self.backups()), 1)
+        with self.assertRaisesRegex(tasks.TaskError, "changed after it was read"):  # and afterwards it is told to read again
+            second.edit("B", {"note": "from the second"})
 
     def test_cells_that_look_like_formulas_are_made_plain_text(self):
         self.write(task("A", title="=HYPERLINK(1)", note="@cmd", value="+1", impact="-2"))

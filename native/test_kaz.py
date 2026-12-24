@@ -13,9 +13,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import guidance
@@ -322,6 +325,15 @@ class GateRefusals(Case):
         self.edit("README.md", "Shop, edited\n")
         self.assert_repair(self.gate(), "Outside the allowed areas")
 
+    def test_the_users_own_git_rules_cannot_hide_a_private_word(self):
+        rules = self.root / "user-attributes"
+        rules.write_text("* -diff\n", encoding="utf-8")
+        git(self.project, "config", "core.attributesFile", str(rules))
+        self.prepare()
+        self.fix()
+        self.edit("shop/shipping.py", "# see TopSecretName notes\n" + FIXED)
+        self.assert_repair(self.gate(), "must never be published")
+
     def test_protected_path_and_private_word(self):
         self.write_tasks({"areas": "shop/ ci/"})
         self.prepare()
@@ -331,6 +343,38 @@ class GateRefusals(Case):
         answer = self.gate()
         self.assert_repair(answer, "Protected paths")
         self.assert_repair(answer, "must never be published")
+
+    def test_protected_names_in_another_case(self):
+        # On Windows .ENV is the file .env, and a new name does not come back from Git in the protected spelling.
+        self.write_settings(protected=["*.pem", "shop/secrets/", ".env"])
+        self.write_tasks({"areas": "shop/ .ENV"})
+        self.prepare()
+        self.fix()
+        for name in ("shop/key.PEM", "shop/Secrets/k.txt", ".ENV"):
+            self.edit(name, "x\n")
+        answer = self.gate()
+        self.assert_repair(answer, "Protected paths")
+        for name in ("shop/key.PEM", "shop/Secrets/k.txt", ".ENV"):
+            self.assertIn(name, " ".join(answer["findings"]))
+        for path, pattern in (("src/Auth/login.py", "src/auth/"), ("src/cert.PEM", "*.pem"), ("src/auth/x.py", "Src/Auth/"),
+                              ("Tests/test_a.py", "tests/"), ("src\u0130/a.py", "SRC\u0130/")):
+            self.assertIs(kaz.matches(path, [pattern]), True, (path, pattern))
+        self.assertIs(kaz.matches("src/authors/x.py", ["src/Auth/"]), False)
+
+    @unittest.skipUnless(os.name == "nt", "a junction is a link of Windows")
+    def test_files_behind_a_junction_are_not_accepted(self):
+        self.prepare()
+        self.fix()
+        outside = self.root / "outside"
+        write(outside / "sub" / "cred.json", "the owner's own\n")
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(self.build / "shop" / "jn"), str(outside)], check=True, capture_output=True)
+        answer = self.gate()
+        self.assert_repair(answer, "Links and nested repositories")
+        self.assertIn("shop/jn/sub/cred.json", " ".join(answer["findings"]))
+        self.assertNotIn("shop/shipping.py", " ".join(answer["findings"]))
+        self.assertTrue((outside / "sub" / "cred.json").is_file())
+        self.assertIs(kaz.through_link(self.build, "shop/jn/sub/cred.json"), True)
+        self.assertIs(kaz.through_link(self.build, "shop/shipping.py"), False)
 
     def test_a_folder_with_brackets_is_a_folder(self):
         self.write_tasks({"areas": "app/[id]/ shop/"})
@@ -365,6 +409,48 @@ class GateRefusals(Case):
         self.fix()
         self.edit("tests/test_boundary.py", BOUNDARY.replace("shipping_fee(5000), 0", "shipping_fee(9000), 0"))
         self.assert_repair(self.gate(), "passes without your change")
+
+    def proof_by_exit_code(self, code, kind="fix"):
+        """A regression command that ends with `code` on the original code and with 0 on the change."""
+        script = f"import sys, shop.shipping as code\nsys.exit(0 if hasattr(code, 'NEW') else {code})"
+        self.write_settings(regression={"argv": ["{python}", "-c", script, "{tests}"], "fail_codes": [1]})
+        self.write_tasks({"kind": kind})
+        self.prepare()
+        self.fix()
+        self.edit("shop/shipping.py", FIXED + "NEW = 1\n")
+        return self.gate()
+
+    def test_a_regression_test_that_cannot_run_on_the_original_proves_nothing(self):
+        answer = self.proof_by_exit_code(2)
+        self.assert_repair(answer, "could not run on the original code (exit 2)")
+
+    def test_an_undemanded_test_that_cannot_run_on_the_original_is_no_proof(self):
+        answer = self.proof_by_exit_code(2, kind="finish")
+        self.assertEqual(answer["stage"], "check", answer)
+        self.assertEqual([line for line in self.state()["evidence"] if line.startswith(kaz.PROVEN_BY_TEST)], [])
+        self.assertNotIn("must exercise the changed behaviour", self.brief(answer))
+
+    def assert_proven(self, answer):
+        self.assertEqual(answer["stage"], "check", answer)
+        self.assertEqual(len([line for line in self.state()["evidence"] if line.startswith(kaz.PROVEN_BY_TEST)]), 1)
+        # The host saw an exit code only, so the reviewer is asked to read the test.
+        self.assertIn("must exercise the changed behaviour", self.brief(answer))
+
+    def test_a_regression_test_that_fails_with_a_named_code_is_the_proof(self):
+        self.assert_proven(self.proof_by_exit_code(1))
+
+    def test_an_undemanded_test_that_fails_with_a_named_code_is_the_proof(self):
+        self.assert_proven(self.proof_by_exit_code(1, kind="finish"))
+
+    def test_fail_codes_must_be_codes_of_a_failure(self):
+        for wrong in ([0], [1, "2"], 1, [True]):
+            with self.subTest(wrong):
+                self.write_settings(regression={"argv": ["x", "{tests}"], "fail_codes": wrong})
+                self.assert_hold(self.kaz("status"), "regression.fail_codes")
+
+    def test_a_test_file_whose_name_starts_with_a_dash_is_no_option(self):
+        self.assertEqual(kaz.expand(["x", "{tests}"], ["-v/test_a.py", "tests/test_b.py"]), ["x", "./-v/test_a.py", "tests/test_b.py"])
+        self.assertEqual(kaz.expand(["-q", "{python}"]), ["-q", sys.executable])  # the owner's own options stay as they are
 
     def test_wrong_fix_fails_its_own_regression_test(self):
         self.prepare()
@@ -577,9 +663,25 @@ class RepeatAndTakeOver(Case):
         self.prepare()
         self.edit("shop/shipping.py", FIXED)
         for _ in range(2):
-            self.assertIn("start it again", self.gate()["note"])
+            note = self.gate()["note"]
+            self.assertIn(f"kaz failed --run {self.run_id} --role build --reason 'ended without a result'", note)
+            self.assertNotIn("start it again", note)
         self.assert_parked(self.gate(), "left no result file")
         self.assertEqual((self.build / "shop/shipping.py").read_text(), FIXED)
+
+    def test_a_worker_that_ended_without_a_result_is_started_again_by_failed(self):
+        self.prepare()
+        self.sent("child-1")
+        self.assertIn("kaz failed --run", self.gate()["note"])
+        answer = self.failed("ended without a result")
+        self.assertEqual((answer["stage"], answer["worker"]["ref"]), ("build", ""))
+        self.assertEqual(self.kaz("report")["worker_starts"]["total"], 2)
+
+    def test_the_orchestrators_instructions_say_the_same(self):
+        text = (Path(kaz.__file__).parent / "orchestrator" / "INSTRUCTIONS.md").read_text(encoding="utf-8")
+        self.assertNotIn("delegate the `worker` it returns", text)
+        self.assertNotIn("Ended or no such thread: delegate", text)
+        self.assertIn("`failed`, reason `ended without a result`", text)  # the row that the helper's note goes by
 
     def test_the_same_work_gives_the_same_commit(self):
         self.to_review()
@@ -677,6 +779,17 @@ class RepeatAndTakeOver(Case):
         self.kaz("sent", "--run", self.run_id, "--role", "build", "--ref", "task-2")
         self.assertEqual(self.kaz("report")["worker_starts"]["by_provider"], {"maker": 2})
         self.assertIn("BUILD restarted: task-2", json.dumps(self.kaz("history", "--task", "T001")))
+
+    def test_restarts_told_by_sent_end_at_the_limit_of_starts(self):
+        self.write_settings(limits={"starts": 2})
+        self.prepare()
+        self.sent("a")
+        answer = self.sent("b")
+        self.assertEqual((answer["stage"], answer["outcome"]), ("build", "BUILD is working."))
+        answer = self.sent("c")
+        self.assert_parked(answer, "limit of 2 worker starts")
+        self.assertEqual(answer["cancel_worker"], {"role": "build", "worker_ref": "c"})  # it is out, so it must be ended
+        self.assertEqual(self.state()["starts"], 3)
 
 
 class Decisions(Case):
@@ -2105,6 +2218,31 @@ class RecordCommands(Case):
         self.assertIn("Prices are whole cents", self.brief(self.prepare()))
         self.assertEqual(len(self.events("note")), 1)
 
+    def test_two_notes_at_once_lose_nothing(self):
+        settings, notes = kaz.load_settings(self.settings_path), self.home / "notes.md"
+        with kaz.lock(settings, "_notes"):
+            self.assertEqual(self.kaz("note", "x")["stage"], "busy")
+            with kaz.open_record(settings) as book, self.assertRaises(kaz.Busy):
+                kaz.note(settings, book, "x")
+        self.assertFalse(notes.exists())
+
+        def add(text):
+            with kaz.open_record(settings) as book:
+                while True:
+                    try:
+                        return kaz.note(settings, book, text)
+                    except kaz.Busy:
+                        time.sleep(0.01)
+
+        texts = [f"note {number}" for number in range(8)]
+        with ThreadPoolExecutor(len(texts)) as pool:
+            for answer in pool.map(add, texts * 3):
+                self.assertIn("outcome", answer)
+        lines = notes.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(sorted(lines[1:]), sorted(f"- {text}" for text in texts))
+        self.assertFalse(notes.with_name("notes.md.new").exists())
+        self.assertEqual(len(self.events("note")), len(texts))
+
     def test_an_unknown_run_is_explained(self):
         self.assert_hold(self.kaz("gate", "--run", "nothere"), "There is no run")
 
@@ -2119,6 +2257,130 @@ class RecordCommands(Case):
         self.assertEqual(answer["stage"], "verified")  # a warning, not a stop
         self.assertIn("The project folder itself changed while CHECK was at work: files in it changed", answer["warning"])
         self.assertNotIn("branch", answer["warning"])
+        self.assertNotIn("Git settings", answer["warning"])
+        # The answer is read by an AI agent. The owner finds it in the record, and doctor shows it.
+        self.assertEqual(len(self.touched()), 1)
+        self.assertIn("while CHECK was at work", self.touched()[0]["summary"])
+        self.assertNotIn("warning", self.verdict())
+        self.assertEqual(len(self.touched()), 1)
+        shown = self.kaz("doctor")["project_touched"]
+        self.assertEqual(len(shown), 1)
+        self.assertIn(f"T001, run {self.run_id}", shown[0])
+        self.assertIn("while CHECK was at work", shown[0])
+        self.decide("--drop")
+        self.assertEqual(self.kaz("doctor")["project_touched"], [])
+
+    def touched(self):
+        return [event for event in self.events("hold") if event["data"].get("project_touched")]
+
+    def test_a_repeated_gate_records_the_touch_once(self):
+        answer = self.prepare()
+        self.assertNotIn("project_warned", json.dumps(answer))
+        write(self.project / "left-behind.txt", "a worker wrote into the owner's folder\n")
+        for _ in range(2):
+            answer = self.gate()
+            self.assertIn("has not written", answer["note"])
+            self.assertIn("The project folder itself changed while BUILD was at work", answer["warning"])
+            self.assertNotIn("project_warned", json.dumps(answer))
+        self.assertEqual(len(self.touched()), 1)
+        write(self.project / "left-behind.txt", "and once more\n")
+        git(self.project, "branch", "elsewhere")
+        self.assertIn("a branch or tag moved", self.gate()["warning"])
+        self.assertEqual(len(self.touched()), 2)  # something else happened, so it is said again
+
+    def test_a_touched_project_folder_is_reported_when_the_worker_failed(self):
+        self.prepare()
+        write(self.project / "left-behind.txt", "a worker wrote into the owner's folder\n")
+        answer = self.failed("crashed")
+        self.assertEqual(answer["stage"], "build", answer)
+        self.assertIn("The project folder itself changed while BUILD was at work", answer["warning"])
+        self.assertIn("tell them now", answer["warning"])
+        self.assertEqual(len(self.touched()), 1)
+        # The next worker starts from the folder as it is now.
+        self.fix()
+        self.assertNotIn("warning", self.gate())
+        self.assertEqual(len(self.touched()), 1)
+
+    def test_a_touched_project_folder_is_reported_when_the_provider_refused(self):
+        self.prepare()
+        write(self.project / "left-behind.txt", "a worker wrote into the owner's folder\n")
+        answer = self.failed("quota exceeded", "--provider-limit")
+        self.assert_parked(answer, "cannot work now")
+        self.assertIn("The project folder itself changed while BUILD was at work", answer["warning"])
+        self.assertEqual(len(self.touched()), 1)
+
+    def test_an_untouched_project_folder_gives_no_warning_when_the_worker_failed(self):
+        self.prepare()
+        self.assertNotIn("warning", self.failed("crashed"))
+        self.assertEqual(self.touched(), [])
+
+    def test_changed_git_settings_are_named(self):
+        self.prepare()
+        self.fix()
+        git(self.project, "config", "remote.origin.pushurl", "x")
+        answer = self.gate()
+        self.assertEqual(answer["stage"], "check", answer)
+        self.assertIn("its Git settings, hooks or private rules changed", answer["warning"])
+        self.assertNotIn("files in it", answer["warning"])
+
+    def test_a_planted_hook_and_private_rules_are_named(self):
+        for name in ("hooks/pre-commit", "info/exclude", "info/sparse-checkout"):
+            with self.subTest(name):
+                repo = kaz.Repo(self.project)
+                worker = {"role": "build", "project_state": kaz.project_state(repo)}
+                self.assertEqual(kaz.project_changes(repo, worker), "")
+                write(self.project / ".git" / name, "# planted\n")
+                self.assertIn("its Git settings, hooks or private rules changed", kaz.project_changes(repo, worker))
+        self.prepare()
+        self.fix()
+        write(self.project / ".git/hooks/pre-push", "#!/bin/sh\n")
+        self.assertIn("its Git settings, hooks or private rules changed", self.gate()["warning"])
+
+    def test_a_run_started_before_git_settings_were_watched_goes_on(self):
+        repo = kaz.Repo(self.project)
+        worker = {"role": "build", "project_state": kaz.project_state(repo)}
+        del worker["project_state"]["git"]  # as an earlier version saved it
+        git(self.project, "config", "remote.origin.pushurl", "x")
+        self.assertEqual(kaz.project_changes(repo, worker), "")
+
+    def hide_a_failing_test(self):
+        """BUILD breaks the code. A filter that empties the test that shows it is planted in the project's Git."""
+        self.prepare()
+        self.edit("shop/shipping.py", SOURCE.replace("return 0 if subtotal > FREE_FROM else FEE", "return 0"))
+        self.edit("tests/test_boundary.py", BOUNDARY)
+        self.built()
+        git(self.project, "config", "filter.x.smudge", "printf ''")
+        git(self.project, "config", "filter.x.clean", "cat")
+
+    def test_a_filter_outside_the_project_cannot_hide_a_failing_check(self):
+        self.hide_a_failing_test()
+        rules = self.project / ".git/info/attributes"
+        write(rules, "tests/test_shipping.py filter=x\n")
+        answer = self.gate()
+        self.assert_hold(answer, ".git/info/attributes sets rules that are not part of the project")
+        self.assertEqual(self.state()["stage"], "build")
+        self.assertFalse(git(self.project, "for-each-ref", "refs/kazt3"))
+        write(rules, "# only a comment\n\n")
+        answer = self.gate()
+        self.assert_repair(answer, 'Check "tests" failed')
+        self.assertIn("its Git settings, hooks or private rules changed", answer["warning"])
+
+    def test_a_filter_in_the_users_own_rules_cannot_hide_a_failing_check(self):
+        self.hide_a_failing_test()
+        write(self.root / "attributes", "tests/test_shipping.py filter=x\n")
+        git(self.project, "config", "core.attributesFile", str(self.root / "attributes"))
+        self.assert_repair(self.gate(), 'Check "tests" failed')
+
+    def test_a_filter_cannot_change_what_becomes_the_candidate(self):
+        # The same on the way in: what CHECK reviews must be what BUILD wrote.
+        self.prepare()
+        self.fix()
+        git(self.project, "config", "filter.x.clean", "printf ''")
+        write(self.root / "attributes", "shop/shipping.py filter=x\n")
+        git(self.project, "config", "core.attributesFile", str(self.root / "attributes"))
+        answer = self.gate()
+        self.assertEqual(answer["stage"], "check", answer)
+        self.assertEqual(git(self.project, "show", f"{self.state()['candidate']}:shop/shipping.py") + "\n", FIXED)
 
     def test_a_second_change_to_the_owners_unsaved_work_is_reported(self):
         write(self.project / "README.md", "Shop, the owner is editing this\n")
@@ -2273,6 +2535,91 @@ class Setup(Case):
         with contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaises(SystemExit):
             kaz.main(["next"])
         self.assertIn("--settings is required", said.getvalue())
+
+    def test_secret_variables_do_not_reach_the_projects_commands(self):
+        secret = ("AWS_ACCESS_KEY_ID", "PRIVATE_KEY", "DATABASE_URL", "SESSION_COOKIE", "SENTRY_DSN", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY")
+        plain = ("GIT_AUTHOR_NAME", "SSH_AUTH_SOCK", "DSN_STYLE")
+        show = [sys.executable, "-c", "import os, json; print(json.dumps(sorted(os.environ)))"]
+        with mock.patch.dict(os.environ, dict.fromkeys(secret + plain, "x")):
+            code, out = kaz.run_command(show, self.root, 60, kaz.load_settings(self.settings_path))
+        self.assertEqual(code, 0, out)
+        seen = {name.upper() for name in json.loads(out)}
+        self.assertEqual(seen & set(secret), set())
+        self.assertLessEqual({*plain, "PATH"}, seen)
+
+    def test_an_empty_env_drop_hides_nothing(self):
+        self.write_settings(env_drop="")
+        show = [sys.executable, "-c", "import os; print('PATH' in os.environ, 'SYSTEMROOT' in os.environ or os.name != 'nt')"]
+        self.assertEqual(kaz.run_command(show, self.root, 60, kaz.load_settings(self.settings_path)), (0, "True True"))
+
+    def test_a_wrong_env_drop_is_said_at_once(self):
+        for wrong in ("(", 5, None, ["TOKEN"]):
+            with self.subTest(wrong):
+                self.write_settings(env_drop=wrong)
+                with self.assertRaises(kaz.Hold) as stopped:
+                    kaz.load_settings(self.settings_path)
+                self.assertIn('"env_drop"', str(stopped.exception))
+                self.assert_hold(self.kaz("status"), '"env_drop"')
+
+    def end_later(self, pid):
+        """The test left a process behind on purpose. It must not outlive the test."""
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+        else:
+            with contextlib.suppress(OSError):
+                os.kill(pid, 9)
+
+    def test_a_process_left_behind_cannot_hang_a_timed_out_command(self):
+        # Started through a process that has ended, so ending the command's own processes does not reach it.
+        sleeper = "import time; time.sleep(40)"
+        middle = f"import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', {sleeper!r}]).pid, flush=True)"
+        script = (f"import subprocess, sys, time\nsubprocess.run([sys.executable, '-c', {middle!r}])\n"
+                  "print('started', flush=True)\ntime.sleep(60)\n")
+        started = time.monotonic()
+        code, out = kaz.run_command([sys.executable, "-c", script], tempfile.gettempdir(), 3, kaz.load_settings(self.settings_path))
+        took = time.monotonic() - started
+        self.end_later(int(out.split()[0]))
+        self.assertIsNone(code)
+        self.assertIn("started", out)
+        self.assertLess(took, 20)
+
+    def test_a_process_left_behind_does_not_turn_a_passed_command_into_a_timeout(self):
+        sleeper = "import time; time.sleep(40)"
+        script = (f"import subprocess, sys\nprint(subprocess.Popen([sys.executable, '-c', {sleeper!r}]).pid, flush=True)\n"
+                  "print('done', flush=True)\n")
+        started = time.monotonic()
+        code, out = kaz.run_command([sys.executable, "-c", script], tempfile.gettempdir(), 30, kaz.load_settings(self.settings_path))
+        took = time.monotonic() - started
+        self.end_later(int(out.split()[0]))
+        self.assertEqual((code, out.split()[1]), (0, "done"))
+        self.assertLess(took, 15)
+
+    def test_only_the_end_of_a_long_output_is_kept(self):
+        loud = [sys.executable, "-c", "print('x' * 200000); print('the end')"]
+        code, out = kaz.run_command(loud, self.root, 60, kaz.load_settings(self.settings_path))
+        self.assertEqual((code, out[-7:], set(out[:2000])), (0, "the end", {"x"}))
+        self.assertLessEqual(len(out), 2500)
+        self.assertEqual(kaz.run_command(["no-such-program-here"], self.root, 5, kaz.load_settings(self.settings_path))[0], 127)
+
+    @unittest.skipUnless(os.name == "nt", "the limit of 260 characters is one of Windows")
+    def test_working_copies_may_have_paths_longer_than_260_characters(self):
+        project, name = self.root / "long", "/".join(["d" * 40] * 4) + "/file.txt"
+        write(project / name, "content\n")
+        git(project, "init", "-q", "-b", "main")
+        git(project, "add", "-A")
+        git(project, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "start")
+        commit_id = git(project, "rev-parse", "HEAD")
+        deep = self.root / ("w" * 60)
+        try:
+            write(deep / "probe" / name, "x\n")
+        except OSError:
+            self.skipTest("Windows itself does not allow long paths on this computer")
+        self.assertGreater(len(str(deep / "copy" / name)), 260)
+        kaz.private_copy(project, deep / "copy", commit_id)
+        self.assertTrue((deep / "copy" / name).is_file())
+        self.assertEqual(git(deep / "copy", "config", "core.longpaths"), "true")
+        kaz.Repo(project).export(commit_id, deep / "export", self.root / "index")
+        self.assertTrue((deep / "export" / name).is_file())
 
     def test_an_older_python_is_refused_in_one_sentence(self):
         self.assertEqual(minimum.problem(), "")

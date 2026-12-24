@@ -103,6 +103,17 @@ def owner_mode(record):
     return kaz.owner_mode(record)
 
 
+def project_marks(settings):
+    """Marks of the owner's own project folder, to notice later that something was done to it."""
+    return kaz.project_state(trusted_git(settings))
+
+
+def project_warning(settings, state):
+    """A text when the owner's project folder is not what it was when SCOUT was sent. SCOUT only reads, and
+    only its own copy."""
+    return kaz.project_changes(trusted_git(settings), state["worker"])
+
+
 def activity(record, tasks):
     return kaz.activity(record, tasks)
 
@@ -377,8 +388,18 @@ def out_card(state, outcome, **more):
     """A run whose worker is, or should be, reading."""
     return answer(state, "scout", outcome, "scout",
                   f"Send worker_message to SCOUT. When it has ended, run: kaz scout-review --run {state['run']}",
-                  worker={key: value for key, value in state["worker"].items() if key not in ("sent_at", "cancelled")},
+                  worker={key: value for key, value in state["worker"].items()
+                          if key not in ("sent_at", "cancelled", "project_state")},
                   tasks=list(state["asked"]), **more)
+
+
+def touched_events(state, text):
+    """For the record, so the owner can find it later. The record has no kind of its own for a warning."""
+    return [event(state, "hold", "helper", text, project_touched=True)] if text else []
+
+
+def touched_note(text):
+    return {"warning": text + kaz.TELL_THE_OWNER} if text else {}
 
 
 def stopped_card(state):
@@ -454,6 +475,7 @@ def start_run(settings, record, runs, draft, tasks, keys, remaining):
              "titles": {key: tasks[key]["title"] for key in keys},
              "refusals": last_refusals(runs, draft, keys), "starts": 1, "unanswered": 0,
              "worker": worker(settings, copy)}
+    state["worker"]["project_state"] = project_marks(settings)
     brief = copy_and_brief(settings, state, tasks)  # first: the record only claims a start that can happen
     record.write([event(state, "start", "helper", f"Scout run {run_id}: {', '.join(keys)}", draft=draft),
                   sent(state, brief, f"Instructions for SCOUT on {state['worker']['providerInstanceId']}")])
@@ -855,23 +877,25 @@ def failed_card(state):
 def send_again(settings, record, state, problem):
     """The result file is unusable: same work, same worker role, with the reason."""
     limit = settings["limits"]["starts"]
+    touched = project_warning(settings, state)  # before the run is closed, or the next worker gets a new starting point
     if state["starts"] >= limit:
-        return give_up(record, state, f"SCOUT was started {limit} times without a usable result. Last: {problem}.")
-    times = start_again(state)
+        record.write(touched_events(state, touched))
+        return give_up(record, state, f"SCOUT was started {limit} times without a usable result. Last: {problem}.") | touched_note(touched)
+    times = start_again(settings, state)
     if Path(state["copy"]).is_dir() and changed_by_worker(settings, state):
         need(remove_copy(state), "The scout working copy is still in use. End SCOUT, then run this again.")
     brief = copy_and_brief(settings, state, task_list.load(state["draft"]), problem)
     record.write([event(state, "received", "scout", f"Unusable result file: {short(problem, 200)}", problem=problem, **times),
-                  sent(state, brief, "Instructions for SCOUT again")])
-    return out_card(state, f"SCOUT's result could not be used: {problem}. Send it again with this instruction.")
+                  *touched_events(state, touched), sent(state, brief, "Instructions for SCOUT again")])
+    return out_card(state, f"SCOUT's result could not be used: {problem}. Send it again with this instruction.") | touched_note(touched)
 
 
-def start_again(state):
+def start_again(settings, state):
     """Nobody is on the instructions now, so the answer must not look as if they were already sent."""
     times = workers.report_of("scout", state["worker"])
     state["starts"] += 1
     state["unanswered"] = 0
-    state["worker"].update(ref="")
+    state["worker"].update(ref="", project_state=project_marks(settings))
     for name in ("sent_at", "cancelled"):
         state["worker"].pop(name, None)
     return times
@@ -883,25 +907,31 @@ def failed(settings, record, run_id, reason, limited):
     provider, times = state["worker"]["providerInstanceId"], workers.report_of("scout", state["worker"])
     told = event(state, "failed", "orchestrator", f"SCOUT on {provider} failed: {short(reason)}", reason=reason,
                  ref=state["worker"].get("ref", ""), provider_limit=limited, **times)
-    record.write([told])
+    touched = project_warning(settings, state)  # now: the run is closed or started again, and nothing would show later
+    record.write([told, *touched_events(state, touched)])
     limit = settings["limits"]["starts"]
     if limited:
-        return give_up(record, state, f"{provider} cannot work now: {reason}", workers.clear_step(provider) + ", then: kaz scout-prepare")
-    if state["starts"] >= limit:
-        return give_up(record, state, f"SCOUT was started {limit} times and failed. Last: {reason}.")
-    start_again(state)
-    brief = copy_and_brief(settings, state, task_list.load(state["draft"]))
-    record.write([sent(state, brief, "Instructions for SCOUT again")])
-    return out_card(state, f"SCOUT failed and starts again: {short(reason)}")
+        card = give_up(record, state, f"{provider} cannot work now: {reason}", workers.clear_step(provider) + ", then: kaz scout-prepare")
+    elif state["starts"] >= limit:
+        card = give_up(record, state, f"SCOUT was started {limit} times and failed. Last: {reason}.")
+    else:
+        start_again(settings, state)
+        brief = copy_and_brief(settings, state, task_list.load(state["draft"]))
+        record.write([sent(state, brief, "Instructions for SCOUT again")])
+        card = out_card(state, f"SCOUT failed and starts again: {short(reason)}")
+    return card | touched_note(touched)
 
 
 def no_result(settings, record, state):
     state["unanswered"] += 1
     if state["unanswered"] >= settings["limits"]["starts"]:
-        return give_up(record, state, f"SCOUT left no result file, asked {state['unanswered']} times.")
+        touched = project_warning(settings, state)  # the run closes here, and its starting point with it
+        record.write(touched_events(state, touched))
+        return give_up(record, state, f"SCOUT left no result file, asked {state['unanswered']} times.") | touched_note(touched)
     record.write([event(state, "received", "scout", "No result file from SCOUT yet")])
     return out_card(state, "SCOUT has not written .kaz/result.json.",
-                    note="If it is still working, wait. If it has ended, start it again with the same message.")
+                    note="SCOUT has not written .kaz/result.json. If it is still working, wait. If it has ended, run: "
+                         f"kaz failed --run {state['run']} --role scout --reason 'ended without a result'")
 
 
 def review(settings, record, args):
@@ -926,10 +956,11 @@ def review(settings, record, args):
 
 
 def take_result(settings, record, state, value):
-    changed = changed_by_worker(settings, state)
+    changed, touched = changed_by_worker(settings, state), project_warning(settings, state)
     tasks = task_list.load(state["draft"])
     proposals, rejected = checked_result(value, state, tasks, settings)
     state.update(stage="reviewed", proposals=proposals, rejected=rejected, applied={}, changed_by_worker=changed[:50],
+                 project_warning=touched,  # kept, so that asking again says it again
                  differs={key: fields for key, p in proposals.items() if (fields := differing(tasks[key], p))})
     write_proposal(settings, state, tasks)
     events = [event(state, "received", "scout", f"{len(proposals)} usable proposal(s), {len(rejected)} refused",
@@ -940,7 +971,7 @@ def take_result(settings, record, state, value):
     if changed:
         events.append(event(state, "hold", "helper", short("SCOUT changed project files, which were ignored: "
                                                            + ", ".join(changed), 500)))
-    record.write(events)
+    record.write(events + touched_events(state, touched))
     remove_copy(state)
     return review_card(settings, record, state)
 
@@ -963,9 +994,14 @@ def review_card(settings, record, state):
     low = [key for key, proposal in proposals.items() if proposal["confidence"] == "low"]
     if low:
         more["low_confidence"] = capped(low)
+    warnings = []
     if state["changed_by_worker"]:
-        more["warning"] = ("SCOUT changed project files. The changes were ignored and are not saved: "
-                           + ", ".join(state["changed_by_worker"][:5]))
+        warnings.append("SCOUT changed project files. The changes were ignored and are not saved: "
+                        + ", ".join(state["changed_by_worker"][:5]))
+    if state.get("project_warning"):  # runs reviewed by an earlier version do not have it
+        warnings.append(state["project_warning"] + kaz.TELL_THE_OWNER)
+    if warnings:
+        more["warning"] = " ".join(warnings)
     more |= {"left_to_scout": remaining, "proposal": str(proposal_folder(settings, state) / "proposal.md")}
     if not proposals:
         return answer(state, "reviewed", outcome, "orchestrator", "Run: kaz scout-prepare to try these again", **more)
