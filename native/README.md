@@ -184,7 +184,9 @@ all of them. On the Delivery step (also in Settings) you choose:
   target branch);
 - when you are asked before publishing: once for each batch, for every task, or never;
 - how many tasks a batch holds, and an optional check to run before anything leaves your computer;
-- whether routine fixes are merged automatically (off unless you turn it on), and how to merge;
+- whether routine fixes are merged automatically (off unless you turn it on), and how to merge.
+  Routine means small, touching nothing sensitive, and proven by a test of its own that fails
+  without the change and passes with it;
 - how many times a failed CI job is run again, and which checks must pass;
 - how long to wait for a check to appear (10 minutes unless you change it).
 

@@ -538,7 +538,7 @@ def default_settings():
         "home": "", "project": "", "target": "main", "tasks": "", "work_dir": "",
         "roles": {}, "audit": "risk",
         "checks": [], "regression": None, "test_paths": [], "require_regression_for": ["fix"],
-        "protected": [".github/", "**/*.lock"], "never_publish": [], "shared_areas": [], "max_changed_lines": 800,
+        "protected": [".github/"], "never_publish": [], "shared_areas": [], "max_changed_lines": 800,
         "limits": {"repairs": 3, "starts": 10}, "parallel": 2, "features_wait_for_fixes": False,
         "publish": "batch", "auto_merge": False, "delivery": default_delivery(), "build_notes": "",
     }
@@ -2152,8 +2152,11 @@ def guide(env, cfg, setup, status=None):
                         None, ("Copy “Run until blocked”", "Run until blocked") if ready else None))
 
     how = PUBLISH_NOW.get(cfg.get("publish", "batch"), "asks you once for each batch")
-    merging = ("Routine fixes merge by themselves when CI is green; anything else waits for your word."
-               if cfg.get("auto_merge") else "Every merge waits for your word.")
+    merging = ("Every merge waits for your word." if not cfg.get("auto_merge") else
+               "Automatic merging is on, but no regression test command is set, so no work can prove itself and every "
+               "merge waits for your word." if not cfg.get("regression") else
+               "Routine fixes that bring a test of their own merge by themselves when CI is green; anything else "
+               "waits for your word.")
     steps.append(_guide("delivery", "Publishing and merging", "ready",
                         f"Verified tasks are combined into one pull request per batch. KazT3 {how}. {merging} "
                         "Nothing is ever deployed.", ("Change these settings", ("setup", "delivery"))))

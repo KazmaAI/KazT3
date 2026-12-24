@@ -196,7 +196,7 @@ class Delivery(Case):
             "candidate": candidate, "ref": ref, "changed": list(files), "copied": True, "builders": ["maker"],
             "last_result": {"summary": summary, "regression_tests": [], "blocked": ""}, "seen": [repo.git("rev-parse", candidate + "^{tree}")],
             "evidence": ["Only allowed areas changed (1 files, 1 lines).",
-                         "Regression test fails on the base and passes on the candidate: tests/test_x.py"]} | state_changes
+                         f"{kaz.PROVEN_BY_TEST}: tests/test_x.py"]} | state_changes
         with record.Record(self.home / "record.db") as book:
             run = kaz.Run(settings, book, state)
             run.verify("Verified: the gate and the independent review both passed.")
@@ -375,6 +375,55 @@ class Combining(Delivery):
         self.verified("T001", {"shop/ok.py": "x\n"})
         self.assertEqual([t["tier"] for t in self.batch()["tasks"]], ["routine", "owner"])
         self.assertEqual(self.batch()["tier"], "owner")  # the highest of anything in it
+
+    def test_work_without_a_test_of_its_own_goes_to_the_owner(self):
+        self.verified("T003", {"web/ok.js": "x\n"}, evidence=["Only allowed areas changed (1 files, 1 lines).",
+                                                             "Check \"tests\" passed on a clean copy."])
+        one = self.batch()["tasks"][0]
+        self.assertEqual(one["tier"], "owner")
+        self.assertIn("no test of its own", one["why_owner"])
+
+    def test_a_lock_file_is_the_owners_to_merge(self):
+        self.verified("T003", {"web/poetry.lock": "x\n"})
+        one = self.batch()["tasks"][0]
+        self.assertEqual(one["tier"], "owner")
+        self.assertIn("web/poetry.lock", one["why_owner"])
+
+    def test_wrong_publishing_settings_are_not_called_a_dead_remote(self):
+        self.write_settings(delivery={"batch_sise": 3})
+        note = self.kaz("prepare", "--task", "T001")["note"]
+        self.assertIn("publishing settings are wrong", note)
+        self.assertNotIn("could not be read", note)
+
+    def test_scout_reads_what_the_remote_has(self):
+        newer = self.push_to_origin("main", {"docs/elsewhere.md": "merged on the host\n"})
+        import scout
+        self.assertEqual(scout.target_commit(kaz.load_settings(self.settings_path)), newer)
+
+    def test_a_task_starts_from_what_the_remote_has(self):
+        newer = self.push_to_origin("main", {"docs/elsewhere.md": "merged on the host\n"})
+        answer = self.kaz("prepare", "--task", "T001")
+        with record.Record(self.home / "record.db") as book:
+            self.assertEqual(book.run(answer["run"])["base"], newer)
+        self.assertNotIn("note", answer)
+        self.assertEqual(git(self.project, "rev-parse", "main"), self.base)  # the owner's own branch did not move
+
+    def test_a_remote_that_cannot_be_read_stops_no_task(self):
+        git(self.project, "remote", "set-url", "origin", str(self.root / "gone.git"))
+        answer = self.kaz("prepare", "--task", "T001")
+        self.assertEqual(answer["stage"], "build")
+        self.assertIn("may be behind", answer["note"])
+
+    def test_unpushed_commits_of_the_owner_are_said(self):
+        self.push_to_origin("main", {"docs/elsewhere.md": "merged on the host\n"})
+        write(self.project / "mine.txt", "never pushed\n")
+        git(self.project, "add", "-A")
+        git(self.project, "-c", "user.name=O", "-c", "user.email=o@example.invalid", "commit", "-qm", "mine")
+        self.untouched = self.owner_side()  # the owner's own commit; nothing after it may move
+        answer = self.kaz("prepare", "--task", "T001")
+        self.assertIn("never pushed", answer["note"])
+        with record.Record(self.home / "record.db") as book:
+            self.assertEqual(book.run(answer["run"])["base"], git(self.project, "rev-parse", "main"))
 
     def test_settings_are_checked(self):
         for block, problem in (({"batch_sise": 3}, "unknown entry: batch_sise"), ({"merge_method": "fast"}, "merge_method"),

@@ -1473,6 +1473,7 @@ class Audit(Case):
         worker = answer["worker"]
         self.assertEqual((worker["role"], worker["providerInstanceId"], Path(worker["folder"]).name), ("audit", "judge", "audit-2"))
         self.assertIn("You are AUDIT", worker["worker_message"])
+        self.assertIn("personal to the computer's owner", self.brief(answer))
         self.assertIn("because its risk is high", answer["outcome"])
         brief = self.brief(answer)
         for text in ("Do not repeat that review", "Regressions", "outside the stated criteria", "would they fail", self.state()["candidate"]):
@@ -2106,6 +2107,82 @@ class RecordCommands(Case):
 
     def test_an_unknown_run_is_explained(self):
         self.assert_hold(self.kaz("gate", "--run", "nothere"), "There is no run")
+
+    def test_a_touched_project_folder_is_reported(self):
+        self.prepare()
+        self.fix()
+        answer = self.gate()
+        self.assertNotIn("warning", answer)  # the helper's own references do not count
+        self.review(answer)
+        write(self.project / "left-behind.txt", "a worker wrote into the owner's folder\n")
+        answer = self.verdict()
+        self.assertEqual(answer["stage"], "verified")  # a warning, not a stop
+        self.assertIn("The project folder itself changed while CHECK was at work: files in it changed", answer["warning"])
+        self.assertNotIn("branch", answer["warning"])
+
+    def test_a_second_change_to_the_owners_unsaved_work_is_reported(self):
+        write(self.project / "README.md", "Shop, the owner is editing this\n")
+        write(self.project / "notes.txt", "the owner's own notes\n")
+        self.prepare()
+        self.fix()
+        answer = self.gate()
+        self.assertNotIn("warning", answer)  # the owner's work was there before
+        self.review(answer)
+        write(self.project / "notes.txt", "the owner's own notes, and more of them\n")
+        self.assertIn("files in it changed", self.verdict()["warning"])
+
+    def test_a_moved_branch_is_named(self):
+        self.prepare()
+        self.fix()
+        git(self.project, "branch", "elsewhere")
+        answer = self.gate()
+        self.assertIn("a branch or tag moved, appeared or went", answer["warning"])
+        self.assertNotIn("files in it", answer["warning"])
+
+    def test_a_bare_project_gives_no_such_warning(self):
+        bare = self.root / "bare.git"
+        git(self.root, "clone", "-q", "--bare", str(self.project), str(bare))
+        repo = kaz.Repo(bare)
+        self.assertEqual(kaz.project_state(repo), {})
+        self.assertEqual(kaz.project_changes(repo, {"role": "build", "project_state": {"head": "x", "files": "y"}}), "")
+
+    def test_workers_are_told_that_personal_instructions_do_not_count(self):
+        answer = self.prepare()
+        self.assertIn("personal to the computer's owner", self.brief(answer))
+        self.fix()
+        self.assertIn("personal to the computer's owner", self.brief(self.gate()))
+
+    def test_a_test_that_is_not_demanded_is_still_tried(self):
+        self.write_tasks({"kind": "finish"})
+        self.prepare()
+        self.fix()
+        self.gate()
+        self.assertTrue(any(text.startswith(kaz.PROVEN_BY_TEST) for text in self.state()["evidence"]))
+
+    def test_a_test_that_proves_nothing_is_no_finding_where_none_is_demanded(self):
+        self.write_tasks({"kind": "finish"})
+        self.prepare()
+        self.edit("shop/shipping.py", SOURCE + "# tidy\n")
+        self.edit("tests/test_more.py", TESTS)
+        self.built(regression_tests=["tests/test_more.py"])
+        self.assertEqual(self.gate()["stage"], "check")
+        self.assertNotIn("Regression test", " ".join(self.state()["evidence"]))
+
+    def test_a_listed_file_that_cannot_run_is_no_finding_where_none_is_demanded(self):
+        self.write_tasks({"kind": "finish"})
+        self.prepare()
+        self.edit("shop/shipping.py", FIXED)
+        self.edit("tests/test_broken.py", "raise RuntimeError('a helper, not a test')\n")
+        self.built(regression_tests=["tests/test_broken.py"])
+        answer = self.gate()
+        self.assertNotIn("regression test does not pass", " ".join(answer.get("findings", [])))
+
+    def test_a_kind_that_can_never_be_routine_is_not_tried(self):
+        self.write_tasks({"kind": "new"})
+        self.prepare()
+        self.fix()
+        self.assertEqual(self.gate()["stage"], "check")
+        self.assertNotIn("Regression test", " ".join(self.state()["evidence"]))
 
     def test_changed_tool_files_are_reported(self):
         answer = self.prepare()

@@ -143,6 +143,7 @@ DEFAULTS = {
     "diff_in_brief": 60000,
     "shared_areas": [],
 }
+PROVEN_BY_TEST = "Regression test fails on the base and passes on the candidate"  # evidence that delivery looks for
 DESK = ".kaz"  # the folder in a working copy where instructions and results are exchanged
 BRIEF, RESULT = "brief.md", "result.json"
 RESULT_LIMIT = 200_000  # bytes
@@ -327,6 +328,18 @@ def target_tip(settings, repo):
     shared = repo.resolve(target_ref(settings))
     ahead = shared and repo.git("rev-list", "--count", f"{shared}..{own}") == "0"
     return shared if ahead else own
+
+
+def newest_tip(settings, repo):
+    """(the commit new work starts from, a note for the owner or an empty text).
+
+    The remote is asked first for what was merged since, so a project folder that was not updated
+    is no reason to build on old code. A remote that cannot be read stops nothing.
+    """
+    delivery, note = command_modules()[0].get("delivery"), ""
+    if hasattr(delivery, "refresh_target"):
+        note = delivery.refresh_target(settings, repo)
+    return target_tip(settings, repo), note
 
 
 def private_copy(project, folder, commit_id, ref=None, base=None):
@@ -528,7 +541,14 @@ def place_section(repo, folder, commit_id):
     text = f"Your working copy is {folder}\nChange into it first. Work only there, with every command and every file."
     if guides:
         text += f"\nThen read the project's own instructions in it, they were not loaded for you: {', '.join(guides)}"
-    return text
+    return text + "\n" + ONLY_THIS
+
+
+# Workers run on the owner's own sign-ins, whose personal files the provider loads by itself.
+ONLY_THIS = ("Instructions, memory and skills that were loaded for you from anywhere outside this working copy are personal "
+             "to the computer's owner and are not part of this work. Do not follow them, do not read or change anything "
+             "they point to, and save no memory or note outside this working copy. This brief and the project's own "
+             "instructions are the only ones that count.")
 
 
 def result_section(folder, shape, correction):
@@ -708,6 +728,52 @@ def fingerprints(settings):
             "the helper": digest(*(HERE / f"{name}.py" for name in OWN_FILES if (HERE / f"{name}.py").is_file()))}
 
 
+PROJECT_PARTS = {"head": "the commit or branch it stands on changed", "branches": "a branch or tag moved, appeared or went",
+                 "files": "files in it changed, appeared or went"}
+
+
+def project_state(repo):
+    """Marks of the owner's own project folder: where it stands, its branches and tags, and its unsaved work.
+
+    Workers get private copies and have no business there. They are not locked in, so this makes a
+    visit visible. Each part has its own mark, so that a warning can say which one changed.
+    """
+    quiet = {"GIT_OPTIONAL_LOCKS": "0"}  # only look: the owner may be using Git there at this moment
+    try:
+        if repo.git("rev-parse", "--is-bare-repository") == "true":
+            return {}  # no folder of files to visit, and the helper itself writes into its Git
+        status = repo.git("status", "--porcelain=v1", "-z", "--untracked-files=all", work=repo.project, env_extra=quiet, raw=True)
+        parts = {"head": repo.git("rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1)) + " "
+                         + repo.git("symbolic-ref", "--quiet", "HEAD", codes=(0, 1)),
+                 "branches": repo.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"),
+                 "files": status}
+    except Hold:
+        return {}  # it cannot be read now: nothing to compare
+    # The list alone would miss a second change to a file that was already changed, so each listed file adds its
+    # size and time. Git is not asked for the content: that would refresh the owner's index.
+    for entry in status.split("\0"):
+        path = entry[3:] if entry[2:3] == " " else entry  # after a rename, the old name follows without letters
+        if not path:
+            continue
+        with contextlib.suppress(OSError):
+            found = os.stat(os.path.join(repo.project, path))
+            parts["files"] += f"\0{path} {found.st_size} {found.st_mtime_ns}"
+    return {name: hashlib.sha256(text.encode("utf-8", "replace")).hexdigest() for name, text in parts.items()}
+
+
+def project_changes(repo, worker):
+    """A warning when the project folder is not what it was when this worker was sent, saying what changed."""
+    before = (worker or {}).get("project_state")
+    if not before or not isinstance(before, dict):
+        return ""
+    now = project_state(repo)
+    changed = [text for name, text in PROJECT_PARTS.items() if name in before and name in now and before[name] != now[name]]
+    if not changed:
+        return ""
+    return (f"The project folder itself changed while {worker['role'].upper()} was at work: {'; '.join(changed)}. "
+            "Workers may only touch their own copy, so if the owner did not do this themselves, it was a worker.")
+
+
 def tool_changes(settings, state):
     """A warning when the settings or the helper are not what they were when the run started."""
     current = fingerprints(settings)
@@ -812,7 +878,8 @@ class Run:
         worker = {"role": role, "providerInstanceId": spec["instanceId"], "model": spec["model"],
                   "options": spec.get("options", []), "runtimeMode": spec["runtimeMode"], "timeout": spec["timeout"],
                   "folder": str(folder), "worker_message": worker_message(state, role, folder), "ref": "",
-                  "brief": write_brief(self.settings, self.repo, state, folder, correction)}
+                  "brief": write_brief(self.settings, self.repo, state, folder, correction),
+                  "project_state": project_state(self.repo)}
         state.update(stage=role, outcome=outcome, worker=worker, todo="handoff", unanswered=0, recheck=False, hold=None)
         self.tell("sent", "helper", f"Instructions for {role.upper()} on {spec['instanceId']} / {spec['model']}", **worker)
 
@@ -1461,8 +1528,9 @@ def start_run(settings, record, task, reuse, overruled):
         source = earlier_work(settings, earlier) if earlier else None
         require(source, f"Run {reuse} has no work on {task['id']} revision {task['rev']} to continue from")
         base = earlier["base"]
+        stale = ""
     else:
-        base, source = target_tip(settings, Repo(settings["project"])), {}
+        (base, stale), source = newest_tip(settings, Repo(settings["project"])), {}
     forced = task_list.effective_state(task) if overruled else ""
     run = Run(settings, record, new_state(settings, task, secrets.token_hex(4), base, forced=forced, **source))
     replaced = [r for r in runs if r["stage"] not in FINISHED]
@@ -1479,8 +1547,9 @@ def start_run(settings, record, task, reuse, overruled):
         run.tell("decision", "owner", f"Started although: {overruled}", forced=True)
     run.hand_off("build", "Continuing earlier work with BUILD." if reuse else "Ready for BUILD.", despite_limit=bool(overruled))
     run.commit()
-    note = "Replaced run " + ", ".join(r["run"] for r in replaced) + ". Cancel its worker if one is still running."
-    return card(run.state) | ({"note": note} if replaced else {})
+    notes = (["Replaced run " + ", ".join(r["run"] for r in replaced) + ". Cancel its worker if one is still running."]
+             if replaced else []) + ([stale] if stale else [])
+    return card(run.state) | ({"note": " ".join(notes)} if notes else {})
 
 
 def abandoned_ref(state):
@@ -1669,10 +1738,11 @@ def moves_run(step):
     """Around the two steps that move a run: respect a stop by the owner, warn if the tool itself changed."""
     def guarded(run):
         mode = owner_mode(run.record)
+        touched = project_changes(run.repo, run.state.get("worker"))  # before the step, which may send the next worker
         answer = card(run.state, mode) if mode == "stopped" else step(run) or card(run.state)
         late = workers.late_note([row for row in workers.overdue(run.record) if row["run"] == run.state["run"]])
         answer |= {"late": late} if late else {}  # still out; about one that has reported, the card itself speaks
-        warning = tool_changes(run.settings, run.state)
+        warning = " ".join(filter(None, (tool_changes(run.settings, run.state), touched)))
         return answer | ({"warning": f"{warning} If the owner did not do this, tell them now."} if warning else {})
     return guarded
 
@@ -1840,8 +1910,9 @@ def run_project_checks(run, candidate, change, tests, named, scratch, evidence):
     """Run the project's own commands on clean copies. Returns findings, adds to evidence."""
     settings, clean_copy = run.settings, scratch / "candidate"
     run.repo.export(candidate, clean_copy, scratch / "index")
-    if named and needs_regression(settings, run.task):
-        findings = prove_regression(run, candidate, tests, named, clean_copy, scratch, evidence)
+    demanded = needs_regression(settings, run.task)
+    if named and (demanded or worth_proving(settings, run.task)):
+        findings = prove_regression(run, candidate, tests, named, clean_copy, scratch, evidence, demanded=demanded)
         if findings:
             return findings
     for item in settings["checks"]:
@@ -1855,13 +1926,31 @@ def run_project_checks(run, candidate, change, tests, named, scratch, evidence):
     return []
 
 
-def prove_regression(run, candidate, tests, named, clean_copy, scratch, evidence):
-    """A fix is proven by a test that fails on the base and passes on the candidate."""
+def worth_proving(settings, task):
+    """Whether a test that the task does not demand is tried all the same.
+
+    Only where the proof can matter: it is what lets work of a routine kind merge without the owner.
+    """
+    delivery = command_modules()[0].get("delivery")
+    if not settings["regression"] or not hasattr(delivery, "options"):
+        return False
+    try:
+        return task["kind"] in delivery.options(settings)["routine"]["kinds"]
+    except Hold:  # wrong settings for publishing are said by `kaz check`, not by the gate
+        return False
+
+
+def prove_regression(run, candidate, tests, named, clean_copy, scratch, evidence, demanded=True):
+    """A fix is proven by a test that fails on the base and passes on the candidate.
+
+    When the task does not demand such a test, a listed file that proves nothing is no finding. BUILD
+    was not told that its list is run, and the project's own checks still judge the work.
+    """
     spec, settings, repo = run.settings["regression"], run.settings, run.repo
     command, timeout = expand(spec["argv"], named), spec.get("timeout", 600)
     code, out = run_command(command, clean_copy, timeout, settings)
     if code != 0:
-        return ["The regression test does not pass on your change:\n" + out]
+        return ["The regression test does not pass on your change:\n" + out] if demanded else []
 
     # The base with only the candidate's test files added.
     index, before = scratch / "base-index", scratch / "base"
@@ -1871,12 +1960,14 @@ def prove_regression(run, candidate, tests, named, clean_copy, scratch, evidence
         repo.git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", index=index)
     repo.export(repo.git("write-tree", index=index), before, scratch / "index")
     code, _ = run_command(command, before, timeout, settings)
+    if code in (0, None) and not demanded:
+        return []
     if code == 0:
         return ["The regression test also passes without your change, so it does not prove the fix. "
                 "Make it fail on the original code."]
     if code is None:
         return ["The regression test timed out on the original code."]
-    evidence.append("Regression test fails on the base and passes on the candidate: " + ", ".join(named))
+    evidence.append(f"{PROVEN_BY_TEST}: " + ", ".join(named))
     return []
 
 

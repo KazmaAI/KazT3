@@ -1038,7 +1038,8 @@ class DeliverySection(Section):
         ttk.Checkbutton(parent, text="Merge routine fixes automatically (off unless you turn it on)",
                         variable=self.merge).pack(anchor="w")
         label(parent, "Routine means a small fix that changes no build, dependency, sign-in, security or database "
-                      "files; KazT3 never deploys anything, but if your project deploys by itself after a merge, "
+                      "files, and that brought a test which fails without it and passes with it. "
+                      "KazT3 never deploys anything, but if your project deploys by itself after a merge, "
                       "leave this off.", "Muted.TLabel").pack(fill="x", padx=(26, 0))
         line = row(parent, padx=(26, 0))
         ttk.Label(line, text="Routine: at most").pack(side="left", padx=(0, 8))

@@ -23,7 +23,7 @@
   "test_paths": ["tests/", "**/test_*.py"],
   "require_regression_for": ["fix"],
 
-  "protected": [".github/", "**/*.lock"],
+  "protected": [".github/"],
   "never_publish": [],
   "shared_areas": [],
   "max_changed_lines": 800,

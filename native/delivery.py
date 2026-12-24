@@ -275,6 +275,8 @@ def classify(settings, chosen, repo, chain):
         sensitive = [path for path in change["paths"] if is_sensitive(path, rules["sensitive"])]
         why = [text for wrong, text in (
             (one["kind"] not in rules["kinds"], f"it is of kind {one['kind']}"),
+            (not any(text.startswith(kaz.PROVEN_BY_TEST) for text in one["proven"]),
+             "no test of its own fails without the change and passes with it"),
             (one["risk"].casefold() not in ("", "low", "normal"), f"its risk is {one['risk']}"),
             (change["lines"] > rules["max_changed_lines"], f"it changes {change['lines']} lines"),
             (sensitive, "it changes " + ", ".join(sensitive[:3])),
@@ -461,6 +463,31 @@ def new_batch_state(record, chosen, target, base, chain):
             "ref": f"refs/kazt3/batch/{name}", "branch": f"{chosen['branch_prefix']}batch-{name}", "tier": tier_of(chain),
             "pushing": False, "ask": "", "checked": bool(chosen["pre_publish"]), "approved": "", "published": "", "pr": None, "ci": new_ci(),
             "merge_approved": None, "pending": None, "out": []}
+
+
+def refresh_target(settings, repo):
+    """Before a task starts: ask the remote what was merged since. Returns a note for the owner, or an empty text.
+
+    Nothing of the owner's moves. Without a remote, or without a connection, work starts from the owner's own branch.
+    """
+    target = settings["target"]
+    try:
+        chosen = options(settings)
+    except Hold as exc:
+        return f"The remote was not asked for what is new, because the publishing settings are wrong: {short(str(exc), 200)}"
+    try:
+        remote = Remote(settings, chosen["remote"], repo)
+        if not remote.exists() or not remote.tip(target):
+            return ""
+        shared = remote.fetch_target()
+    except Hold as exc:
+        return (f"The remote could not be read, so this starts from the project folder's own {target}, "
+                f"which may be behind: {short(str(exc), 200)}")
+    own = repo.resolve(f"refs/heads/{target}^{{commit}}")
+    if own and kaz.target_tip(settings, repo) != shared and repo.git("rev-list", "--count", f"{own}..{shared}") != "0":
+        return (f"The project folder's {target} has commits that were never pushed, and the remote has newer ones. This starts "
+                f"from the folder's own {target}, without the remote's. The owner brings the two together.")
+    return ""
 
 
 def forward(settings, chosen, repo):

@@ -36,8 +36,15 @@ What you cannot switch off: T3's own built-in guidance to every agent (`orchestr
 overrides the parts that conflict), and any machine-wide or organisation-managed Claude settings.
 
 **This protects the Orchestrator only.** The workers (BUILD, CHECK, AUDIT, SCOUT) run on your
-ordinary provider instances and load your personal instruction files. If you do not want that, give them their own profiles
-the same way; that costs one more folder and sign-in each.
+ordinary provider instances, which load your personal instruction files by themselves. Every brief
+tells the worker that those are not part of the work and must not be followed, and to save no
+memory outside its copy. That is an instruction, not a lock. For a lock, give the workers their
+own profiles the same way; that costs one more folder and sign-in each.
+
+Workers are not locked into their copies either. The helper notes the state of your project folder
+when it sends a worker and compares it when the worker reports. If files, branches or the commit
+it stands on changed in between, you are told at once, with which of the three it was. Your own
+work in that folder raises the same notice, and files that Git ignores are not watched.
 
 The window also lets you pick an instance you already have for the Orchestrator. There is then no
 clean profile (steps 4 to 6 do not apply), your personal files and tools reach it, and the first
@@ -208,7 +215,14 @@ The Orchestrator publishes verified work as one pull request and reads CI. This 
 With the defaults it asks you before publishing each batch and again before merging. A batch is
 proposed when 5 verified tasks wait (`delivery.batch_size`), or when nothing else can go on.
 `publish` (`batch`, `task` or `auto`) and `auto_merge` (off; routine batches only) change when it
-asks. A batch for which CI reported nothing is never merged without your yes. Without a remote or
+asks. Routine means small, of a routine kind, touching nothing sensitive, and proven by a test of
+its own that fails without the change and passes with it. A change to dependencies or lock files
+is always yours to merge.
+
+Every new task starts from the target branch as the remote has it at that moment, so a project
+folder you did not update is no reason to build on old code. Your own branch is never moved. Two
+exceptions, both said when the task starts: the remote cannot be read, or your own branch has
+commits that were never pushed. Then the task starts from your own branch. A batch for which CI reported nothing is never merged without your yes. Without a remote or
 `gh`, verified work still waits safely in your project's Git.
 
 ## Things to know

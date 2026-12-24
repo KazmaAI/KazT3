@@ -34,7 +34,8 @@ Do not ask questions. Reply with one line only: Result written.
 
 **All roles:** the full path of their private copy and an order to work only there, which of the
 project's own instruction files at its top level to read (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`,
-`CONTRIBUTING.md`; SCOUT also `README.md`), and the exact shape of the result file.
+`CONTRIBUTING.md`; SCOUT also `README.md`), that personal instructions, memory and skills loaded
+from outside the copy do not count, and the exact shape of the result file.
 
 **BUILD:** the task (`id`, `title`, `kind`, `criteria`), the allowed areas, the owner's decisions,
 the rules (stay in the allowed areas, never weaken tests, no commits, run the tests), any earlier
@@ -56,6 +57,9 @@ allowed areas name that very file.
 - The gate proves it: the listed tests pass on the candidate and fail on the base with the new test
   files added. A change with no such test uses a repair. A change that has a test but a wrong or
   empty list is sent back to fix the list, without using a repair.
+- For a kind that needs no such test but could merge without the owner (by default `finish`), the
+  gate still tries the listed tests the same way. A test that proves nothing is no finding there;
+  the work then simply waits for the owner's merge.
 
 **CHECK:** the task, the allowed areas, the owner's decisions, the exact candidate commit, the
 changed files, what the helper verified, what BUILD says it could not prove (`not_proven`), and the

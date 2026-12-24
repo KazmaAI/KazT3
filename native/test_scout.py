@@ -210,6 +210,7 @@ class Prepare(Case):
                      "Fines are wrong on the due day", "seen twice", "ci/", "- T002: Show the due date"):
             self.assertIn(text, brief)
         self.assertNotIn("CLAUDE.md", brief)  # the project has none
+        self.assertIn("personal to the computer's owner", brief)
         data = json.loads(brief.split("Tasks to examine (data):\n")[1].split("\n\nOther tasks")[0])
         self.assertEqual([row["id"] for row in data], ["T001", "T006", "T003"])
         self.assertIn("Git history, other branches", brief)

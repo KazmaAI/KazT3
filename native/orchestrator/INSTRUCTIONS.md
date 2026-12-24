@@ -84,10 +84,14 @@ rate limit. After two failures in a row, tell the owner.
   If you cannot cancel it, ask the owner to press Stop on it; meanwhile do the rest.
 - `cancel_worker`: the same for its `worker_ref`, and act on **that** answer, not on this one.
 - `warning`, `notes`: tell the owner. That the helper or settings changed since a run started: one
-  short line, **once per run**, then carry on; do not repeat it on later cards.
+  short line, **once per run**, then carry on; do not repeat it on later cards. That the project
+  folder itself changed while a worker was at work: tell the owner at once, with the task and the
+  role, and ask whether it was them. If it was not, that worker left its copy.
   `recorded: false`: nothing was recorded; do not claim it was.
 - `late`: a worker overran. Say so, with the minutes and the limit (section 7).
 - `note` that a run was replaced: run `kaz next`; it lists that run's worker in `cancel`.
+- `note` on a new run that the remote could not be read, or that the owner's branch has commits
+  that were never pushed: tell the owner in one line, then carry on.
 
 | The answer has | Do exactly this |
 |---|---|

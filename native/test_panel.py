@@ -1521,6 +1521,26 @@ class WindowTests(Case):
         self.assertEqual(logic.importance({"value": "Highly wanted"}), "")
         self.assertEqual(logic.importance({"value": ""}), "")
 
+    def test_lock_files_are_not_protected_by_default(self):
+        import kaz
+        for cfg in (logic.default_settings(), json.loads((HERE / "settings.example.json").read_text(encoding="utf-8"))):
+            for name in ("poetry.lock", "sub/yarn.lock", "Cargo.lock"):
+                self.assertFalse(kaz.matches(name, cfg["protected"]), (name, cfg["protected"]))
+
+    def test_the_guide_says_when_nothing_can_merge_by_itself(self):
+        home = self.root / "merge-home"
+        (home / "work").mkdir(parents=True)
+        cfg = logic.with_home(logic.default_settings(), home) | {"project": str(self.root), "auto_merge": True}
+        logic.tasklist.write_new(cfg["tasks"], [])
+
+        def said():
+            return {one["id"]: one for one in logic.guide(self.env, cfg, {"confirmed": {}})}["delivery"]["detail"]
+        self.assertIn("no regression test command is set", said())
+        cfg["regression"] = {"argv": ["{python}", "-m", "unittest", "{tests}"]}
+        self.assertIn("bring a test of their own merge by themselves", said())
+        cfg["auto_merge"] = False
+        self.assertIn("Every merge waits for your word.", said())
+
     def test_the_guide_follows_the_list(self):
         home = self.root / "guide-home"
         (home / "work").mkdir(parents=True)
