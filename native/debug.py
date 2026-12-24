@@ -23,10 +23,19 @@ LIMIT = 20 * 1024 * 1024  # bytes; past it the file becomes OLDER and a new one 
 SWITCH = "KAZT3_DEBUG"
 # The same names as kaz.SECRET_NAMES, which the helper hands over itself; this copy is for the window.
 SECRET_NAMES = r"(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|COOKIE|DATABASE_URL|_DSN$)"
-# Tokens that are recognised by their own shape, wherever they stand.
-SHAPES = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|sk-[\w-]{20,}|xox[abprs]-[\w-]{10,})"
-                    r"|(?i:\bbearer\s+[\w.~+/=-]{8,})")
-URL_SIGN_IN = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@\"']+@")
+# Tokens that are recognised by their own shape, wherever they stand, and a private key with all its lines.
+# No word boundary where the shape is clear without one: in a command line a token may follow a written-out \n.
+SHAPES = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|\b(?:sk-[\w-]{20,}|xox[abprs]-[\w-]{10,})"
+                    r"|(?i:bearer\s+[\w.~+/=-]{8,})"
+                    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
+# "Authorization: Basic ...", "Authorization: token ..." and a bare value. Only after that name: "basic" and "token"
+# are ordinary words everywhere else.
+SIGN_IN_HEADER = re.compile(r"(?i)(authorization\\?[\"']?[ \t]*[=:][ \t]*)(?:\\?\"[^\"\n]*\"?|'[^'\n]*'?|(?:[\w-]+[ \t]+)?[^\s\"',\\]+)")
+# Up to the last @ before the next slash: a password may have an @ in it. The lengths are bounded so that a long
+# run of letters and dots is not tried from each of its places.
+URL_SIGN_IN = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)[^\s/\"']+@")
+# What follows NAME= or NAME: . A text in quotes is taken whole, with its spaces; \" is a quote inside JSON.
+VALUE = r"""(?:\\"[^"\n]*"?|"[^"\n]*"?|'[^'\n]*'?|[^\s"']+)"""
 
 _file = None      # where to write; None while the switch is off
 _words = None     # the owner's words that are never written
@@ -52,19 +61,30 @@ def file_in(home):
     return Path(home) / NAME
 
 
-def start(home, never_publish=(), names=None):
+def start(home, never_publish=(), names=None, details=True):
     """Write from now on, into this folder."""
     global _file, _words, _named, _flag, _waiting
-    words = sorted({str(word) for word in never_publish or () if word}, key=len, reverse=True)
+    words = sorted({str(word) for word in as_words(never_publish) if word}, key=len, reverse=True)
     # "ends in" cannot be said in the middle of an expression, and an option is written --api-key
     names = (names or SECRET_NAMES).replace("$", "").replace("_?", "[_-]?")
     _words = re.compile("|".join(map(re.escape, words)), re.I) if words else None
-    _named = re.compile(rf"(?i)([\w.-]*{names}[\w.-]*[\"']?\s*[=:]\s*[\"']?)[^\s\"',;&]+")
+    # Nothing in front of the name: what stands there stays as it is anyway, and looking for it from every place
+    # of a long line of dots took minutes.
+    _named = re.compile(rf"(?i)({names}[\w.-]{{0,80}}\\?[\"']?[ \t]*[=:][ \t]*){VALUE}")
     _flag = re.compile(rf"(?i)--?[\w-]*{names}[\w-]*")
     _file = file_in(home)
     if _waiting:
-        (at, what, text), _waiting = _waiting, None
-        write(what, text, at=at)
+        (at, command, given), _waiting = _waiting, None
+        # Masked here and not earlier: only now the owner's words are known. Without them the name alone is safe.
+        write("start", f"{command} {as_json(given)}" if details else f"{command}  (details left out: the settings "
+              "could not be read, so the words never to publish are not known)", at=at)
+
+
+def as_words(never_publish):
+    """The owner's words as a list. One text is one word; anything else that is not a list is none."""
+    if isinstance(never_publish, str):
+        return [never_publish]
+    return never_publish if isinstance(never_publish, (list, tuple)) else ()
 
 
 def stop():
@@ -74,26 +94,39 @@ def stop():
 
 def configure(settings, names=None):
     """After the settings were read: on or off as they say."""
-    if settings.get("debug") is True or forced():
-        start(settings["home"], settings.get("never_publish") or (), names)
-    else:
+    try:
+        if settings.get("debug") is True or forced():
+            start(settings["home"], settings.get("never_publish"), names)
+        else:
+            stop()
+    except Exception:  # noqa: BLE001  a log that cannot be started must not stop the command
         stop()
 
 
 def start_without_settings(settings_file, names=None):
     """For KAZT3_DEBUG=1: write before the settings are known to be valid, as near to the home folder as can be told."""
-    raw = {}
-    if settings_file:
-        try:
-            raw = json.loads(Path(settings_file).read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            pass
-    raw = raw if isinstance(raw, dict) else {}
-    home = raw.get("home") or raw.get("work_dir")
-    if not (isinstance(home, str) and home):
-        home = Path(settings_file).resolve().parent if settings_file else tempfile.gettempdir()
-    words = raw.get("never_publish")
-    start(Path(home).expanduser().resolve(), words if isinstance(words, list) else (), names)
+    try:
+        raw, read = {}, not settings_file
+        if settings_file:
+            try:
+                raw = json.loads(Path(settings_file).read_text(encoding="utf-8-sig"))
+                read = isinstance(raw, dict)
+            except FileNotFoundError:
+                read = True  # no settings at all, so no words either
+            except (OSError, ValueError):
+                pass
+        raw = raw if isinstance(raw, dict) else {}
+        words = raw.get("never_publish", [])
+        places = [raw.get("home") or raw.get("work_dir"), Path(settings_file).parent if settings_file else None,
+                  tempfile.gettempdir()]
+        places = [Path(place).expanduser().resolve() for place in places if isinstance(place, (str, Path)) and str(place)]
+        project = raw.get("project")
+        if isinstance(project, str) and project:  # the project is never written into, whatever the settings say
+            project = Path(project).expanduser().resolve()
+            places = [place for place in places if not place.is_relative_to(project)] or places[-1:]
+        start(places[0], words, names, details=read and isinstance(words, (list, tuple, str)))
+    except Exception:  # noqa: BLE001
+        stop()
 
 
 def clock():
@@ -102,7 +135,7 @@ def clock():
 
 def masked(text):
     """The text without anything that looks like a secret and without the owner's words."""
-    text = URL_SIGN_IN.sub(r"\1***@", SHAPES.sub("***", text))
+    text = SIGN_IN_HEADER.sub(r"\1***", URL_SIGN_IN.sub(r"\1***@", SHAPES.sub("***", text)))
     if _named:
         text = _named.sub(r"\1***", text)
     return _words.sub("***", text) if _words else text
@@ -112,9 +145,22 @@ def shown(argv):
     """A command line as one text. The value after an option such as --token is left out too."""
     parts, hide = [], False
     for part in map(str, argv):
-        parts.append("***" if hide else part)
-        hide = bool(_flag and _flag.fullmatch(part))
+        parts.append("***" if hide else masked(part))  # before it becomes JSON, where a quote is no longer a quote
+        hide = bool(_flag and len(part) < 200 and _flag.fullmatch(part))
     return json.dumps(parts, ensure_ascii=False)
+
+
+def as_json(value):
+    """A value as JSON, with every text in it masked first: afterwards \" and \\\\ would hide a secret from the patterns."""
+    def clean(item):
+        if isinstance(item, str):
+            return masked(item)
+        if isinstance(item, dict):
+            return {str(key): clean(one) for key, one in item.items()}
+        if isinstance(item, (list, tuple, set)):
+            return [clean(one) for one in item]
+        return item if item is None or isinstance(item, (bool, int, float)) else masked(str(item))
+    return json.dumps(clean(value), ensure_ascii=False)
 
 
 def write(what, text, *, since=None, more="", at=None):
@@ -199,8 +245,7 @@ def command_starts(command, details):
     stop()  # each command decides anew: the one before may have had other settings
     given = {key: value for key, value in details.items()
              if not (key == "command" or value is None or value is False or value == [] or value == "" or callable(value))}
-    shown_details = json.dumps(given, ensure_ascii=False, default=str)
-    _waiting = (datetime.now(), "start", f"{command} {shown_details}")
+    _waiting = (datetime.now(), command, given)
     if forced():
         start_without_settings(details.get("settings"))
     return time.monotonic()
@@ -219,7 +264,7 @@ def command_ends(command, since, answer):
 
 
 def _short(value, limit=200):
-    text = json.dumps(value, ensure_ascii=False, default=str)
+    text = as_json(value)  # masked first and cut second: half a token is not recognised any more
     return text if len(text) <= limit else text[:limit] + "…"
 
 

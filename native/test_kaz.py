@@ -2802,16 +2802,95 @@ class DebugLog(Case):
         self.assertIn("call 39 ", kept)
         self.assertNotIn("call 0 ", kept)  # only one older file is kept
 
-    def test_lines_of_several_writers_do_not_mix(self):
+    def test_lines_of_several_commands_at_once_do_not_mix(self):
+        # Separate programs, as helper commands are: within one program Python's own append mode would pass too.
+        writer = ("import sys; sys.path.insert(0, sys.argv[1]); import debug; debug.start(sys.argv[2])\n"
+                  "for n in range(200): debug.write('git', f'writer {sys.argv[3]} {n} ' + sys.argv[3] * 300, more='second\\nthird')")
+        running = [subprocess.Popen([sys.executable, "-I", "-B", "-c", writer, str(Path(kaz.__file__).parent), str(self.home), str(n)],
+                                    stderr=subprocess.PIPE) for n in range(6)]
+        for one in running:
+            self.assertEqual((one.wait(120), one.stderr.read()), (0, b""))
+            one.stderr.close()
+        rows = self.text().splitlines()
+        self.assertEqual(len(rows), 6 * 200 * 3)
+        seen = set()
+        for first, second, third in zip(rows[::3], rows[1::3], rows[2::3]):
+            found = re.fullmatch(rf"{LINE}writer (?P<who>\d) (?P<n>\d+) (?P=who){{300}}", first)
+            self.assertTrue(found, first)
+            seen.add((found["who"], found["n"]))
+            self.assertEqual((second, third), ("    | second", "    | third"))
+        self.assertEqual(len(seen), 6 * 200)
+
+    def test_a_secret_in_quotes_or_with_spaces_is_left_out_whole(self):
+        self.write_settings(debug=True, never_publish=['O"Brien', "Clients\\Acme"])
+        self.kaz("note", 'set GH_TOKEN="abc123" first, for O"Brien in Clients\\Acme\\x')
+        settings = kaz.load_settings(self.settings_path)
+        kaz.run_git(["rev-parse", "--sq-quote", "Clients\\Acme\\file.txt", 'O"Brien', 'X-Auth-Token: "hdr789"',
+                     "Authorization: Basic dXNlcjpwYXNzd29yZA=="], cwd=str(self.project))
+        printed = ('DB_PASSWORD="my secret pass"', "password=p&ssw0rd;tail", '{"api_key": "some words here"}',
+                   "Authorization: Basic dXNlcjpwYXNzd29yZA==", "Authorization: token tok45678", "https://user:p@ss@host.example/x",
+                   "-----BEGIN RSA PRIVATE KEY-----", "MIIEkeybody", "-----END RSA PRIVATE KEY-----", "the end of it")
+        kaz.run_command([sys.executable, "-c", f"print({chr(10).join(printed)!r})\nAPI_KEY=\"arg321\""], self.root, 60, settings)
+        text = self.text()
+        for secret in ("abc123", "Brien", "Acme", "hdr789", "dXNlcjpwYXNzd29yZA", "secret pass", "ssw0rd", "tail", "words here",
+                       "tok45678", "p@ss", "ss@host", "MIIEkeybody", "arg321"):
+            self.assertNotIn(secret, text)
+        self.assertIn("set GH_TOKEN=*** first, for *** in ***", text)
+        self.assertIn("    | https://***@host.example/x", text)
+        self.assertIn("    | the end of it", text)
+        for said, written in (('MY_API_KEY: "v w"', "MY_API_KEY: ***"), ("db.password.main = 'x y' z", "db.password.main = *** z"),
+                              ('{\\"api_key\\": \\"words here\\"} tail', '{\\"api_key\\": ***} tail'),
+                              ("a basic token validation", "a basic token validation"), ("password:\nnext", "password:\nnext")):
+            self.assertEqual(kaz.debug.masked(said), written)
+
+    def test_the_answer_is_masked_before_it_is_cut(self):
         self.write_settings(debug=True)
         kaz.load_settings(self.settings_path)
-        with ThreadPoolExecutor(8) as pool:
-            list(pool.map(lambda n: kaz.debug.write("git", f"writer {n} " + str(n % 10) * 300, more="second\nthird"), range(400)))
-        rows = self.text().splitlines()
-        self.assertEqual(len(rows), 1200)
-        for first, second, third in zip(rows[::3], rows[1::3], rows[2::3]):
-            self.assertRegex(first, rf"^{LINE}writer \d+ (?P<digit>\d)(?P=digit){{299}}$")
-            self.assertEqual((second, third), ("    | second", "    | third"))
+        for outcome in ("a" * 190 + " topsecretname and more", "b" * 185 + " ghp_" + "c" * 30 + " and more"):
+            kaz.debug.command_ends("next", kaz.debug.clock(), {"stage": "hold", "outcome": outcome})
+        text = self.text()
+        self.assertNotRegex(text, "topsec|ghp_|ccc")
+        self.assertEqual(text.count(" ***"), 2)
+        self.assertIn("…", text)
+
+    def test_long_unbroken_output_does_not_slow_a_command_down(self):
+        self.write_settings(debug=True)
+        kaz.load_settings(self.settings_path)
+        began = time.monotonic()
+        for run in ("." * 50000, "-" * 50000, "0123456789abcdef" * 5000, "ab." * 20000, "token" * 10000):
+            self.assertEqual(kaz.debug.masked(run), run)
+            kaz.debug.shown([run])
+        self.assertLess(time.monotonic() - began, 1)
+
+    def test_words_never_to_publish_that_are_no_list_break_nothing(self):
+        self.write_settings(debug=True, never_publish=5)
+        self.assertIn("start", self.kaz("next"))
+        self.assertIn(" end      next after ", self.text())
+        self.write_settings(debug=True, never_publish="Acme")  # one text is one word, not its letters
+        self.kaz("note", "an Acme came")
+        self.assertIn('"text": "an *** came"', self.text())
+        with mock.patch.dict(os.environ, {"KAZT3_DEBUG": "1"}):
+            self.write_settings(never_publish=5)
+            self.kaz("note", "a note that is not written")
+        self.assertIn(" start    note  (details left out", self.text())
+        self.assertNotIn("a note that is not written", self.text())
+
+    def test_the_environment_writes_no_details_when_the_words_cannot_be_read(self):
+        self.settings_path.write_text('{"home": "x", "never_publish": ["Acme Corp"],}', encoding="utf-8")
+        with mock.patch.dict(os.environ, {"KAZT3_DEBUG": "1"}):
+            self.assert_hold(self.kaz("note", "work for Acme Corp today"), "cannot be read")
+        text = self.text()
+        self.assertRegex(text, r" start    note  \(details left out: the settings could not be read")
+        self.assertNotIn("Acme", text)
+
+    def test_the_environment_never_writes_into_the_project(self):
+        inside = self.project / "kazhome"
+        self.write_settings(home=str(inside))
+        with mock.patch.dict(os.environ, {"KAZT3_DEBUG": "1"}):
+            self.assert_hold(self.kaz("next"), "must be outside the project folder")
+        self.assertFalse(inside.exists())
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+        self.assertIn("must be outside the project folder", self.text())  # beside the settings file instead
 
     def test_a_log_that_cannot_be_written_breaks_nothing(self):
         self.write_settings(debug=True)

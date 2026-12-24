@@ -263,6 +263,9 @@ It is off unless you turn it on.
 - **Open the debug log** on the same page opens the file.
 - For one command only, without changing the settings, set the environment variable
   `KAZT3_DEBUG=1` before you run it. This also works when the settings file itself is the problem.
+  If that file cannot be read at all, the log is written beside it and the command is noted by
+  its name only, because your words never to publish are then not known. The log is never written
+  inside your project.
 - No passwords or tokens are written: no environment variables, nothing that was piped into a
   program (the text of a pull request appears only as its length), and anything that looks like a
   token, as well as your "words never to publish", is replaced by `***`. Still read the file
