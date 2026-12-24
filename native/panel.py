@@ -2212,6 +2212,8 @@ class SettingsTab(Tab):
                             ("Rules", RulesSection), ("Delivery", DeliverySection)):
             self.anchor(inner, title)
             self.sections.append(kind(self.app, inner, self.edited))
+        self.anchor(inner, "Troubleshooting")
+        self.build_debug(inner)
         self.anchor(inner, "Files and removal")
         self.build_places(inner)
         for title in self.anchors:
@@ -2231,6 +2233,16 @@ class SettingsTab(Tab):
         height = max(self.page.inner.winfo_reqheight(), 1)
         self.page.canvas.yview_moveto(self.anchors[title].winfo_y() / height)
 
+    def build_debug(self, inner):
+        heading(inner, "Troubleshooting", "Leave this off unless you are looking for the cause of a problem.")
+        self.debug = tk.BooleanVar(value=self.edited.get("debug") is True)
+        ttk.Checkbutton(inner, text="Write a debug log", variable=self.debug).pack(anchor="w")
+        log = logic.debug_file(self.cfg["home"])
+        label(inner, f"{logic.DEBUG_HELP}\n{log}", "Muted.TLabel").pack(fill="x", padx=(26, 0))
+        line = row(inner)
+        ttk.Button(line, text="Open the debug log", style="Link.TButton",
+                   command=lambda: open_file_or_folder(self.app, log)).pack(side="left", padx=(26, 0))
+
     def build_places(self, inner):
         heading(inner, "Where KazT3 keeps things",
                 "Besides the KazT3 folder above, KazT3 keeps these outside your project.")
@@ -2248,6 +2260,7 @@ class SettingsTab(Tab):
         def act():
             for section in self.sections:
                 section.collect()
+            self.edited["debug"] = bool(self.debug.get())
             rules = next(one for one in self.sections if isinstance(one, RulesSection))
             if rules.pending():  # saving for another reason must not switch this on unseen
                 found = ", ".join(rules.suggestion)
@@ -2885,6 +2898,7 @@ class App:
 
     def crash(self, kind, value, trace):
         sys.__excepthook__(kind, value, trace)
+        logic.note_crash(self.cfg, (kind, value, trace))
         self.say(f"Something unexpected went wrong: {value}. Try again; if it happens again, restart KazT3 and "
                  "run the health check in Settings.", "error")
 

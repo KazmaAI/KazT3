@@ -2707,5 +2707,179 @@ class Setup(Case):
         self.assertEqual(found["ci_hints"], ["ci.yml: pnpm lint"])
 
 
+LINE = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} pid \d+ +(\d+|-) ms  (start|end|git|gh|command|error) +"
+
+
+class DebugLog(Case):
+    def setUp(self):
+        super().setUp()
+        self.log = self.home / "debug.log"
+        self.addCleanup(kaz.debug.stop)  # the switch of one test must not reach the next
+
+    def text(self):
+        return self.log.read_text(encoding="utf-8")
+
+    def test_off_unless_asked_for_and_then_nothing_is_written(self):
+        self.assertIs(kaz.DEFAULTS["debug"], False)
+        self.kaz("next")
+        self.prepare()
+        answer = self.kaz("doctor")
+        self.assertTrue(answer["debug"].startswith("off"), answer["debug"])
+        kaz.run_git(["version"], cwd=str(self.project))
+        self.assertFalse(kaz.debug.on())
+        self.assertEqual([p.name for p in self.home.glob("debug*")], [])
+
+    def test_commands_git_calls_and_the_whole_output_of_a_failing_check(self):
+        noisy = "for n in range(3000): print('row', n)\nraise SystemExit(1)"
+        self.write_settings(debug=True, checks=[{"name": "noisy", "argv": ["{python}", "-c", noisy], "timeout": 120}])
+        self.prepare()
+        self.fix()
+        answer = self.gate()
+        self.assertNotIn("row 0\n", json.dumps(answer))  # the answer is cut as ever
+        text = self.text()
+        for line in text.splitlines():
+            self.assertRegex(line, rf"^({LINE}|    \| )", line)
+        self.assertRegex(text, r"(?m) start    prepare \{.*\"task\": \"T001\"")
+        self.assertRegex(text, r"(?m) end      prepare after \d+\.\d{3} s  stage=\"build\"  outcome=\"")
+        self.assertRegex(text, rf"(?m) start    gate .*\"run\": \"{self.run_id}\"")
+        self.assertRegex(text, r"(?m) git      exit 0  in .*\"rev-parse\"")
+        found = next((one for one in re.finditer(
+            r"(?m)^.* command  exit 1  in (.*)  \[.*\]  \(\d+ bytes of output\)\n((?:    \| .*\n)+)", text) if "row 0" in one[2]), None)
+        self.assertTrue(found, text[-3000:])
+        self.assertEqual(found[2].splitlines(), [f"    | row {n}" for n in range(3000)])
+        self.assertTrue(Path(found[1]).is_relative_to(self.home), found[1])
+
+    def test_a_failed_git_call_is_written_with_all_it_said(self):
+        self.write_settings(debug=True)
+        kaz.load_settings(self.settings_path)
+        with self.assertRaises(kaz.Hold):
+            kaz.run_git(["no-such-command"], cwd=str(self.project))
+        self.assertRegex(self.text(), r"git      exit 1  in .*\[\"no-such-command\"\]\n    \| git: 'no-such-command' is not a git command")
+
+    def test_no_secret_and_no_word_of_the_owner_is_written(self):
+        self.write_settings(debug=True)
+        self.kaz("note", "TopSecretName uses GH_TOKEN=abc123 and https://someone:pw456@host.example/x and ghp_" + "a" * 30)
+        kaz.load_settings(self.settings_path)
+        with mock.patch.dict(os.environ, {"MY_API_KEY": "envvalue789"}):
+            out = kaz.run_git(["rev-parse", "--sq-quote", "--password", "hunter2", "--api-key=key321", "plain"], cwd=str(self.project),
+                              env_extra={"OTHER_SECRET": "extra654"})
+            kaz.run_git(["hash-object", "--stdin"], cwd=str(self.project), data=b"what was piped in")
+            kaz.run_command([sys.executable, "-c", "print('the Topsecretname and password: shown999')"], self.root, 60,
+                            kaz.load_settings(self.settings_path))
+        self.assertIn("hunter2", out)  # only the log leaves it out
+        text = self.text()
+        for secret in ("topsecretname", "abc123", "pw456", "someone", "a" * 30, "envvalue789", "extra654", "hunter2", "key321",
+                       "what was piped in", "shown999"):
+            self.assertNotIn(secret, text.casefold())
+        self.assertIn('["rev-parse", "--sq-quote", "--password", "***", "--api-key=***", "plain"]', text)
+        self.assertIn("(stdin: 17 bytes, not written here)", text)
+        self.assertIn("https://***@host.example/x", text)
+
+    def test_a_github_call_is_written_without_what_was_piped_in(self):
+        import host
+        self.write_settings(debug=True)
+        settings = kaz.load_settings(self.settings_path)
+        refuse = [sys.executable, "-c", "import sys; sys.stderr.write('no access for you'); sys.exit(4)"]
+        gh = host.Host(settings, refuse, mock.Mock(url=lambda: "https://host.example/owner/name.git"))
+        with self.assertRaises(kaz.Hold):
+            gh.call("pr", "edit", "7", "--title", "A title", "--body-file", "-", data="the whole text of a pull request")
+        text = self.text()
+        self.assertRegex(text, r"gh       exit 4  in .*\"pr\", \"edit\", \"7\", \"--title\", \"A title\", \"--body-file\", \"-\", "
+                               r"\"--repo\", \"host.example/owner/name\"\]  \(stdin: 32 bytes, not written here\)\n"
+                               r"    \| no access for you")
+        self.assertNotIn("the whole text", text)
+
+    def test_a_full_file_becomes_the_older_one(self):
+        self.write_settings(debug=True)
+        kaz.load_settings(self.settings_path)
+        older = self.home / "debug.1.log"
+        with mock.patch.object(kaz.debug, "LIMIT", 300):
+            for number in range(40):
+                kaz.debug.write("git", f"call {number} " + "x" * 50)
+                self.assertLessEqual(self.log.stat().st_size, 300 + 200)
+        self.assertEqual([p.name for p in sorted(self.home.glob("debug*"))], ["debug.1.log", "debug.log"])
+        kept = older.read_text(encoding="utf-8") + self.text()
+        self.assertIn("call 39 ", kept)
+        self.assertNotIn("call 0 ", kept)  # only one older file is kept
+
+    def test_lines_of_several_writers_do_not_mix(self):
+        self.write_settings(debug=True)
+        kaz.load_settings(self.settings_path)
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda n: kaz.debug.write("git", f"writer {n} " + str(n % 10) * 300, more="second\nthird"), range(400)))
+        rows = self.text().splitlines()
+        self.assertEqual(len(rows), 1200)
+        for first, second, third in zip(rows[::3], rows[1::3], rows[2::3]):
+            self.assertRegex(first, rf"^{LINE}writer \d+ (?P<digit>\d)(?P=digit){{299}}$")
+            self.assertEqual((second, third), ("    | second", "    | third"))
+
+    def test_a_log_that_cannot_be_written_breaks_nothing(self):
+        self.write_settings(debug=True)
+        self.log.mkdir()  # a folder where the file should be
+        self.assertIn("start", self.kaz("next"))
+        self.assertIn("on, writing to", self.kaz("doctor")["debug"])
+
+    def test_the_environment_switches_it_on_for_one_command(self):
+        with mock.patch.dict(os.environ, {"KAZT3_DEBUG": "1"}):
+            self.kaz("next")
+        self.assertRegex(self.text(), r" start    next (.|\n)* end      next after ")
+        size = self.log.stat().st_size
+        self.kaz("next")
+        self.assertEqual(self.log.stat().st_size, size)
+
+    def test_the_environment_shows_settings_that_cannot_be_loaded(self):
+        self.write_settings(roles={})
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "settings.json").write_text("{ not json", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"KAZT3_DEBUG": "1"}):
+            self.assert_hold(self.kaz("next"), "roles.build")
+            self.settings_path = elsewhere / "settings.json"
+            self.assert_hold(self.kaz("next"), "cannot be read")
+        self.assertRegex(self.text(), r" end      next after .* stage=\"hold\"  outcome=\"Settings need roles.build")
+        self.assertIn("Settings file cannot be read", (elsewhere / "debug.log").read_text(encoding="utf-8"))
+
+    def test_an_unexpected_error_is_written_and_still_raised(self):
+        self.write_settings(debug=True)
+        with mock.patch.object(kaz, "next_tasks", side_effect=RuntimeError("something nobody expected")):
+            with self.assertRaises(RuntimeError), contextlib.redirect_stdout(io.StringIO()):
+                kaz.main(["next", "--settings", str(self.settings_path)])
+        self.assertRegex(self.text(), r" error    kaz next: unexpected error\n    \| Traceback(.|\n)*"
+                                      r"    \| RuntimeError: something nobody expected\n")
+
+    def test_the_switch_must_be_true_or_false(self):
+        for wrong in ("yes", 1, None):
+            with self.subTest(wrong):
+                self.write_settings(debug=wrong)
+                self.assert_hold(self.kaz("next"), '"debug" must be true or false')
+        self.assertFalse(self.log.exists())
+
+    def test_doctor_says_where_and_clean_keeps_the_file(self):
+        self.write_settings(debug=True)
+        self.assertEqual(self.kaz("doctor")["debug"], f"on, writing to {self.log}")
+        self.prepare()
+        self.decide("--drop")
+        self.assertEqual(len(self.kaz("clean")["removed"]), 1)
+        self.assertIn(" start    clean ", self.text())
+
+    def test_the_helper_works_without_the_debug_file(self):
+        folder = self.root / "tool"
+        folder.mkdir()
+        for file in Path(kaz.__file__).parent.glob("*.py"):
+            if file.name != "debug.py" and not file.name.startswith("test_"):
+                shutil.copy(file, folder)
+        self.write_settings(debug=True)
+
+        def run(command):
+            done = subprocess.run([sys.executable, "-I", "-B", str(folder / "kaz.py"), command, "--settings", str(self.settings_path)],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        self.assertIn("not installed", run("doctor")["debug"])
+        self.assertIn("start", run("next"))
+        self.assertFalse(self.log.exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

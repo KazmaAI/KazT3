@@ -124,6 +124,13 @@ import record as rec  # noqa: E402
 import tasks as task_list  # noqa: E402
 import workers  # noqa: E402
 
+try:
+    import debug  # noqa: E402
+except ImportError:  # the debug log is an extra; without its file the helper works as ever
+    class debug:
+        on = forced = staticmethod(lambda: False)
+        configure = stop = staticmethod(lambda *a, **k: None)
+
 MODULES = ("cleanup", "delivery", "scout", "listing", "workers")
 OWN_FILES = ("kaz", "record", "tasks", "intake", "audit", "guidance", *MODULES)
 # Names of variables that the project's own commands do not get. Not a bare AUTH: GIT_AUTHOR_NAME and SSH_AUTH_SOCK are no secrets.
@@ -143,7 +150,9 @@ DEFAULTS = {
     "env_drop": SECRET_NAMES,
     "diff_in_brief": 60000,
     "shared_areas": [],
+    "debug": False,
 }
+debug.SECRET_NAMES = SECRET_NAMES
 PROVEN_BY_TEST = "Regression test fails on the base and passes on the candidate"  # evidence that delivery looks for
 DESK = ".kaz"  # the folder in a working copy where instructions and results are exchanged
 BRIEF, RESULT = "brief.md", "result.json"
@@ -233,6 +242,8 @@ def load_settings(path):
         codes = s["regression"].get("fail_codes", [])
         require(isinstance(codes, list) and all(type(code) is int and code != 0 for code in codes),
                 "regression.fail_codes must be a list of exit codes that mean a test failed, such as [1], without 0")
+    require(type(s["debug"]) is bool, '"debug" must be true or false')
+    debug.configure(s)
     return s
 
 
@@ -269,10 +280,16 @@ def run_git(args, *, cwd, where=(), index=None, data=None, env_extra=None, codes
     cmd = ["git", "--no-replace-objects", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
            "-c", "core.quotePath=false", "-c", "core.longpaths=true", "-c", "core.attributesFile=" + os.devnull, *(part for item in config for part in ("-c", item)),
            *where, *args]
+    began = debug.clock() if debug.on() else 0
     try:
         done = subprocess.run(cmd, cwd=cwd, env=env, input=data, capture_output=True, timeout=600)
     except subprocess.TimeoutExpired:
+        if debug.on():
+            debug.call("git", [*where, *args], cwd, began, "timed out after 600 s", data=data)
         raise Hold(f"Git {args[0]} timed out") from None
+    if debug.on():
+        debug.call("git", [*(part for item in config for part in ("-c", item)), *where, *args], cwd, began, done.returncode,
+                   done.stderr if done.returncode else b"", data)
     if done.returncode not in codes:
         raise Hold(f"Git {args[0]} failed: " + done.stderr.decode("utf-8", "replace").strip()[-300:])
     return done.stdout.decode("utf-8", "replace")
@@ -447,6 +464,7 @@ def run_command(argv, cwd, timeout, settings):
     env = {k: v for k, v in os.environ.items() if not (drop and drop.search(k))}
     env.update(GIT_TERMINAL_PROMPT="0", CI="true")
     argv = [shutil.which(argv[0]) or argv[0], *argv[1:]]
+    began = debug.clock() if debug.on() else 0
     with tempfile.TemporaryFile() as sink:
         kwargs = dict(cwd=cwd, env=env, stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         if os.name == "nt":
@@ -456,6 +474,8 @@ def run_command(argv, cwd, timeout, settings):
         try:
             child = subprocess.Popen(argv, **kwargs)
         except OSError as exc:
+            if debug.on():
+                debug.call("command", argv, cwd, began, f"could not start: {exc}")
             return 127, f"Could not start {argv[0]}: {exc}"
         try:
             code = child.wait(timeout=timeout)
@@ -471,6 +491,10 @@ def run_command(argv, cwd, timeout, settings):
                 child.kill()
             code = None
         size = sink.seek(0, os.SEEK_END)
+        if debug.on():  # all of the output, where the answers show only its end
+            sink.seek(max(0, size - debug.LIMIT))
+            debug.call("command", argv, cwd, began, f"timed out after {timeout} s" if code is None else code, sink.read(),
+                       note=f"({size} bytes of output)")
         sink.seek(max(0, size - 10000))
         out = sink.read()
     return code, out.decode("utf-8", "replace")[-2500:].strip()
@@ -2528,7 +2552,7 @@ def doctor(settings_path):
 
     here = Path.cwd()
     answer = {
-        "settings": "valid", "git": look(lambda: run_git(["version"], cwd=str(HERE)).strip()),
+        "settings": "valid", "debug": debug_state(), "git": look(lambda: run_git(["version"], cwd=str(HERE)).strip()),
         "session_folder": str(here), "modules": module_health(),
         # What may influence an agent session started in this folder.
         "instruction_files": [str(folder / name) for folder in (here, *here.parents) for name in AGENT_FILES
@@ -2537,6 +2561,7 @@ def doctor(settings_path):
         settings = load_settings(settings_path)
     except Hold as exc:
         return answer | {"settings": f"PROBLEM: {exc}"}
+    answer["debug"] = debug_state()  # the settings may have turned it on
     notes = look(lambda: module_notes(settings))
     programs = [item["argv"][0] for item in [*settings["checks"], settings["regression"]] if item]
     return answer | {
@@ -2546,6 +2571,15 @@ def doctor(settings_path):
         "programs_not_found": sorted({p for p in programs if not shutil.which(expand([p])[0])}),
         "changed_since_start": look(lambda: changes_in_open_runs(settings)),
         "project_touched": look(lambda: touches_in_open_runs(settings)), **({"notes": notes} if notes else {})}
+
+
+def debug_state():
+    if not hasattr(debug, "call"):
+        return "not installed: debug.py is missing beside kaz.py"
+    if debug.on():
+        return f"on, writing to {debug.place()}"
+    return ('off. To turn it on: "Write a debug log" in the window\'s Settings, or "debug": true in the settings file, '
+            "or the environment variable KAZT3_DEBUG=1 for one command")
 
 
 def target_branch(settings):
@@ -2881,6 +2915,22 @@ def stopped(settings, args, exc):
 
 
 def answer_to(args):
+    """The answer to one command. With the debug log on, its start, its end and an unexpected error are written there."""
+    if not hasattr(debug, "call"):
+        return _answer_to(args)
+    began = debug.command_starts(args.command, vars(args))
+    try:
+        answer = _answer_to(args)
+        debug.command_ends(args.command, began, answer)
+        return answer
+    except Exception:
+        debug.failure(f"kaz {args.command}", began)
+        raise
+    finally:
+        debug.forget_start()  # nothing may wait for the next command's settings
+
+
+def _answer_to(args):
     settings = None
     try:
         if hasattr(args, "alone"):

@@ -87,14 +87,22 @@ class Host:
             self._where = ["--repo", repository] if repository else []
         env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1", NO_COLOR="1", GIT_TERMINAL_PROMPT="0")
         command = [shutil.which(self.argv[0]) or self.argv[0], *self.argv[1:], *args, *self._where]
+        debug = kaz.debug
+        began = debug.clock() if debug.on() else 0
         try:
             done = subprocess.run(command, cwd=self.cwd, env=env, capture_output=True, timeout=TIMEOUT,
                                   input=(data or "").encode(), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except subprocess.TimeoutExpired:
+            if debug.on():
+                debug.call("gh", command, self.cwd, began, f"timed out after {TIMEOUT} s", data=data)
             raise Hold(f"The GitHub CLI did not answer within {TIMEOUT} seconds ({args[0]} {args[1]}).",
                        "Run the same command again. It continues where it stopped.", "orchestrator") from None
         except OSError as exc:
+            if debug.on():
+                debug.call("gh", command, self.cwd, began, f"could not start: {exc}", data=data)
             raise Hold(f"The GitHub CLI could not be started: {exc}", SIGN_IN) from None
+        if debug.on():
+            debug.call("gh", command, self.cwd, began, done.returncode, done.stderr if done.returncode else b"", data)
         if done.returncode:
             text = done.stderr.decode("utf-8", "replace").strip()[-400:]
             raise Hold(f"The GitHub CLI refused ({args[0]} {args[1]}): {text}",

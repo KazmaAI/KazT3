@@ -47,5 +47,7 @@
     "gh": ["gh"]
   },
 
-  "build_notes": "Describe here how to run this project's tests locally."
+  "build_notes": "Describe here how to run this project's tests locally.",
+
+  "debug": false
 }

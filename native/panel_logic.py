@@ -541,7 +541,7 @@ def default_settings():
         "checks": [], "regression": None, "test_paths": [], "require_regression_for": ["fix"],
         "protected": [".github/"], "never_publish": [], "shared_areas": [], "max_changed_lines": 800,
         "limits": {"repairs": 3, "starts": 10}, "parallel": 2, "features_wait_for_fixes": False,
-        "publish": "batch", "auto_merge": False, "delivery": default_delivery(), "build_notes": "",
+        "publish": "batch", "auto_merge": False, "delivery": default_delivery(), "build_notes": "", "debug": False,
     }
 
 
@@ -575,6 +575,28 @@ def with_home(cfg, home):
 
 def settings_path(home):
     return Path(home) / "settings.json"
+
+
+DEBUG_HELP = ("For finding out why something went wrong. Every helper command, every Git and GitHub call and the full "
+              "output of your test commands is then written to the file below. Passwords, tokens and your words never "
+              "to publish are left out. It counts once you save.")
+
+
+def debug_file(home):
+    """Where the helper writes when "debug" is on. The name is the helper's own."""
+    return Path(home) / "debug.log"
+
+
+def note_crash(cfg, error):
+    """An unexpected error of the window, in the same debug log as the helper's steps, if that is switched on."""
+    try:
+        import debug
+        if cfg.get("home") and (cfg.get("debug") is True or debug.forced()):
+            debug.start(cfg["home"], cfg.get("never_publish") or ())
+            debug.failure("window", error=error)
+            debug.stop()
+    except Exception:  # noqa: BLE001  the user is told about the error itself; this is only a note of it
+        pass
 
 
 def load_settings(home):
@@ -1742,7 +1764,8 @@ def kept_places(env, cfg, setup):
 
 
 HOME_ITEMS = ("settings.json", DRAFT_SETTINGS, "setup.json", "tasks.csv", "tasks.csv.lock", "tasks.import.csv", "record.db",
-              "record.db-journal", "record.db-wal", "record.db-shm", "notes.md", "orchestrator.md", "work", "scout")
+              "record.db-journal", "record.db-wal", "record.db-shm", "notes.md", "orchestrator.md", "work", "scout",
+              "debug.log", "debug.1.log")
 
 
 def _overlaps(one, other):

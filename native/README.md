@@ -249,6 +249,27 @@ that folder stay. Your project and T3's settings are never deleted.
 Then, by hand: remove the KazT3 project and the KazT3 Orchestrator provider in T3, and delete the
 program folder. The window names the provider to remove.
 
+## When something goes wrong: the debug log
+
+KazT3 can write down every step it takes, so that the cause of a problem can be found afterwards.
+It is off unless you turn it on.
+
+- Turn it on with **Settings → Troubleshooting → Write a debug log**, then **Save changes**. In
+  the settings file this is `"debug": true`.
+- From then on the file `debug.log` in your KazT3 folder gets one line for every helper command
+  (when it started, how long it took, how it ended), for every Git and GitHub call (with what Git
+  or GitHub said when it failed), and the full output of your project's test commands. An
+  unexpected error is written with all its details, also one of the window.
+- **Open the debug log** on the same page opens the file.
+- For one command only, without changing the settings, set the environment variable
+  `KAZT3_DEBUG=1` before you run it. This also works when the settings file itself is the problem.
+- No passwords or tokens are written: no environment variables, nothing that was piped into a
+  program (the text of a pull request appears only as its length), and anything that looks like a
+  token, as well as your "words never to publish", is replaced by `***`. Still read the file
+  before you send it to somebody, because the output of your own tests is in it.
+- At 20 MB the file is renamed to `debug.1.log`, replacing an earlier one, and a new file is
+  started. Cleaning up never deletes either. Turn the switch off again when you are done.
+
 ## Good to know
 
 - Your KazT3 folder holds `settings.json`, `tasks.csv`, `record.db`, notes and the working copies.
