@@ -17,4 +17,4 @@ Use isolated subscription profiles and low-cost models for this run. Limit start
 
 ## Delivery
 
-[Measured results and outstanding limits](evidence/LAB.md) cover the separate Pocket Cart clone, all six live turns, the review branches, the blocked task and the recovery policy. The [desktop and CLI guide](README.md) and [list migration instructions](MIGRATE.md) describe the delivered scope.
+[Measured results and outstanding limits](../evidence/LAB.md) cover the separate Pocket Cart clone, all six live turns, the review branches, the blocked task and the recovery policy. The [desktop and CLI guide](FIRST-VERSION.md) and [list migration instructions](MIGRATE.md) describe the delivered scope.

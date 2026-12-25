@@ -5,6 +5,10 @@ KazT3 works through your task list with several AI workers. One AI session in th
 holds the rules and keeps a record of every step. The KazT3 window is where you set things up and
 look at what happened.
 
+More pages: [when something is wrong](../docs/TROUBLESHOOTING.md) ·
+[every setting](../docs/SETTINGS.md) · [the commands](../docs/COMMANDS.md) ·
+[how it works](../docs/HOW-IT-WORKS.md).
+
 The window never starts work. Work starts when you tell the Orchestrator to.
 
 ## Who does what
