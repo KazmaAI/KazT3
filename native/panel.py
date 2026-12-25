@@ -883,7 +883,7 @@ class RulesSection(Section):
         lists.columnconfigure((0, 1), weight=1, uniform="lists")
         self.boxes = {}
         for column, (key, title, explain) in enumerate((
-                ("protected", "Protected files", "A change that touches these stops and asks you. One per line."),
+                ("protected", "Protected files", "A change that touches these is not accepted. One per line."),
                 ("never_publish", "Words never to publish",
                  "These must not appear in changes, messages or branch names. One per line."))):
             cell = ttk.Frame(lists)

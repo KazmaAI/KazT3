@@ -1,6 +1,6 @@
 # Phase 0 · Can native T3 workflows do the job?
 
-**[0A passed offline](evidence/PHASE-0A.md). [Automatic pairs, defect and crash trials](evidence/LIVE-PAIR-02.md).** Live results supersede the original experiment estimates below. The [first allocation](evidence/PHASE-0B1.md) is consumed. All live trials were disposable. No grants carry forward.
+**[0A passed offline](../evidence/PHASE-0A.md). [Automatic pairs, defect and crash trials](../evidence/LIVE-PAIR-02.md).** Live results supersede the original experiment estimates below. The [first allocation](../evidence/PHASE-0B1.md) is consumed. All live trials were disposable. No grants carry forward.
 
 ## Boundaries and fixture
 

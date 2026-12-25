@@ -1,6 +1,6 @@
 # Bring your list into KazT3
 
-Use a disposable local clone with non-sensitive files. The example project and the working list are outside this repository. The [template](templates/tasks.csv) contains three **draft** examples. The [worked example](examples/list.csv) shows eligible tasks, a decision and a dependency.
+Use a disposable local clone with non-sensitive files. The example project and the working list are outside this repository. The [template](../templates/tasks.csv) contains three **draft** examples. The [worked example](../examples/list.csv) shows eligible tasks, a decision and a dependency.
 
 ## Import without overwriting
 

@@ -75,22 +75,23 @@ The roles, under `roles` in the settings (the setup window writes them):
 | `audit` | optional, on another provider than `build` (unless `audit` is `never`) | a second review after CHECK for some tasks. Without it, another worker with CHECK's provider and model does it | 20 minutes |
 | `scout` | optional | proposes "done when" and areas for draft tasks. Without it, SCOUT uses CHECK's provider and model | 45 minutes |
 
-Two settings go with them, and one is for finding the cause of a problem:
+These settings go with them:
 
 | Setting | Values | What it does |
 |---|---|---|
 | `audit` | `risk` (default), `always`, `never` | when AUDIT looks: for risky work (a task marked risky, sensitive files, a large change), for every task, or only when you ask for one |
 | `delivery.ci.none_after_minutes` | a whole number, default 10 | how long CI may report nothing before the project counts as having no CI; merging then needs your yes |
+| `shared_areas` | a list of folders or patterns, default none, such as `["changelog.d/"]` | places where each change adds its own new file. Tasks that meet only there may run at the same time, and a worker may only add its own file there, not change or delete one that was there (unless the task's areas name that very file) |
 | `debug` | `true` or `false` (default) | when on, the helper appends every command, every Git and GitHub call and the full output of the project's test commands to `<home>/debug.log`, without secrets. At 20 MB the file becomes `debug.1.log`. The environment variable `KAZT3_DEBUG=1` turns it on for one command, also when the settings cannot be loaded. `kaz doctor` says whether it is on and where the file is |
 | `keep_exchanges` | `true` or `false` (default) | when on, the helper keeps a copy of everything every worker is given and leaves, under `<home>/exchanges/`, one folder per run (`<task id>-r<rev>-<run id>`, `scout-<run id>`), numbered in the order it happened: each brief, each result file as the worker left it (also an unusable one, and a note when there was none), BUILD's change as a patch, and an `index.md`. Nothing is masked, so the files can contain anything a worker read or wrote. The helper never reads them and `kaz clean` never deletes them. `kaz doctor` says whether it is on, where the folder is and how large it is |
 
-These have no field in the window, which keeps them once you add them to `<home>/settings.json`:
+These have no field in the window, which keeps them once you add them to `<home>/settings.json`
+(all settings: `docs/SETTINGS.md`):
 
 | Setting | Values | What it does |
 |---|---|---|
 | `env_drop` | a regular expression, upper and lower case alike; `""` hides nothing | environment variables whose names fit are not given to the project's check commands. Default: names with `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `CREDENTIAL`, `COOKIE`, `DATABASE_URL`, or ending in `_DSN`. Workers themselves still see every variable |
 | `regression.fail_codes` | a list of exit codes, such as `[1]`; default none | which exit codes of the regression command mean "a test failed". Any other code on the original code then means the test could not run there, which proves nothing. `kaz detect` proposes `[1]` for pytest. Without it, every code but 0 counts as a failed test |
-| `shared_areas` | a list of folders or patterns, default none, such as `["changelog.d/"]` | places where each change adds its own new file. Tasks that meet only there may run at the same time, and a worker may only add its own file there, not change or delete one that was there (unless the task's areas name that very file) |
 
 ### 2. Make `<home>`
 - Not inside any Git repository. **[SOURCE]** (Codex reads instruction files from the

@@ -11,4 +11,4 @@
 - [Opus response to Astra](OPUS-02.md) corrects assumptions about retries, worktrees, task revisions and prepared merge approval.
 - [Earlier synthetic T3 pilot](PILOT.md) demonstrated a repeated external effect after interruption. This report's historical artifact links refer to the parked repository's archive/pilot directory. No runtime was imported.
 
-The first two Opus responses came from the owner's attachments. The third came from a separate tool-disabled Claude Code review. Use [the current plan](../PHASE-0.md) for execution. Historical instructions never authorize spending.
+The first two Opus responses came from the owner's attachments. The third came from a separate tool-disabled Claude Code review. Use [the current plan](../history/PHASE-0.md) for execution. Historical instructions never authorize spending.
