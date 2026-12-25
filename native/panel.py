@@ -671,7 +671,8 @@ class TestsSection(Section):
                    "For reference only. Select a line and copy it into a field above if you want it.")
         line = row(parent)
         self.hints = tk.Listbox(line, height=4, relief="flat", highlightthickness=1, highlightbackground=LINE,
-                                foreground=INK, selectbackground=ACCENT, activestyle="none")
+                                background=FIELD, foreground=INK, selectbackground=ACCENT, selectforeground="#FFFFFF",
+                                activestyle="none")
         self.hints.pack(side="left", fill="x", expand=True, padx=(0, 8))
         button(line, "Copy line", self.copy_hint)
         self.notes = label(parent, "", "Muted.TLabel")
@@ -2625,7 +2626,7 @@ class App:
     def __init__(self, root, env=None, *, home=None, threaded=True, helper=None):
         self.root, self.env, self.threaded = root, env or logic.Env.default(), threaded
         self.helper = helper or logic.run_helper
-        self.generation, self.busy, self.view = 0, 0, None
+        self.generation, self.busy, self.waiting, self.view = 0, 0, "", None
         self.finished_home = None  # where "Close setup" goes back to
         self.scale = max(root.winfo_fpixels("1i") / 96.0, 1.0)
         self.reset()
@@ -2754,16 +2755,17 @@ class App:
         except (tk.TclError, OSError):
             return None
 
-    def dark_title_bar(self):
-        """On Windows, the title bar follows the theme too."""
+    def dark_title_bar(self, window=None):
+        """On Windows, the title bar follows the theme too. `window` is a small window; without it, the main one."""
         if os.name != "nt":
             return
         try:
             import ctypes
-            self.root.update_idletasks()
-            window = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            window = window or self.root
+            window.update_idletasks()
+            handle = ctypes.windll.user32.GetParent(window.winfo_id())
             value = ctypes.c_int(1 if THEME == "dark" else 0)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(window, 20, ctypes.byref(value), ctypes.sizeof(value))
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(handle, 20, ctypes.byref(value), ctypes.sizeof(value))
         except (OSError, AttributeError, tk.TclError):
             pass
 
@@ -2948,7 +2950,7 @@ class App:
             self.busy -= 1
             if not self.busy:
                 self.root.configure(cursor="")
-                if self.message.cget("text") == message:
+                if self.message.cget("text") == self.waiting:  # the newest one, whichever work ended last
                     self.say("")
             if generation != self.generation:
                 return None
@@ -2961,6 +2963,7 @@ class App:
             return self.attempt(failed)
 
         self.busy += 1
+        self.waiting = message
         self.root.configure(cursor="watch")
         self.say(message)
         threading.Thread(target=run, daemon=True).start()
@@ -2996,6 +2999,7 @@ class App:
         window.title("Add a task")
         window.transient(self.root)
         window.geometry(f"{int(720 * self.scale)}x{int(380 * self.scale)}")
+        self.dark_title_bar(window)
         frame = ttk.Frame(window, padding=18)
         frame.pack(fill="both", expand=True)
         label(frame, "With “Done when” and areas the task is ready to run. Without them it stays a draft. You can "
@@ -3032,6 +3036,7 @@ class App:
         window.title(title)
         window.transient(self.root)
         window.geometry(f"{int(720 * self.scale)}x{int((height * 20 + 160) * self.scale)}")
+        self.dark_title_bar(window)
         frame = ttk.Frame(window, padding=18)
         frame.pack(fill="both", expand=True)
         if explain:
@@ -3075,6 +3080,7 @@ class App:
         window.transient(self.root)
         height = min(int(640 * self.scale), self.root.winfo_screenheight() - 80)
         window.geometry(f"{int(760 * self.scale)}x{height}")
+        self.dark_title_bar(window)
         frame = ttk.Frame(window, padding=18)
         frame.pack(fill="both", expand=True)
         label(frame, "This is exactly what will be deleted. It cannot be undone.", "Head.TLabel").pack(fill="x")

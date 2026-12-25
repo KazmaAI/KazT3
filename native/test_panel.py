@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1664,6 +1666,52 @@ class WindowTests(Case):
         _, root, app = self.open_app()
         root.update()
         self.assertEqual(app.view.key, "parts")
+        self.assertEqual(self.errors, [])
+
+    def test_the_waiting_line_goes_away_when_work_ends_in_another_order(self):
+        _, root, app = self.open_app()
+        app.threaded = True
+        first, second = threading.Event(), threading.Event()
+        self.addCleanup(first.set)
+        self.addCleanup(second.set)
+
+        def until(busy):
+            end = time.monotonic() + 10
+            while app.busy != busy and time.monotonic() < end:
+                root.update()
+                time.sleep(0.01)
+            self.assertEqual(app.busy, busy)
+
+        app.background(lambda: first.wait(10), lambda _: None, "First…")
+        app.background(lambda: second.wait(10), lambda _: None, "Second…")
+        second.set()
+        until(1)
+        self.assertEqual(app.message.cget("text"), "Second…")
+        first.set()
+        until(0)
+        self.assertEqual(app.message.cget("text"), "")
+        # Anything said in the meantime is not a waiting line, and stays.
+        app.background(lambda: None, lambda _: None, "Third…")
+        app.say("Saved.", "ok")
+        until(0)
+        self.assertEqual(app.message.cget("text"), "Saved.")
+        self.assertEqual(self.errors, [])
+
+    def test_lists_and_small_windows_follow_the_look(self):
+        panel, root, app, cfg, _ = self.finished_app({})
+        for look in ("dark", "light"):
+            with self.subTest(look):
+                app.set_theme(look)
+                section = panel.TestsSection(app, app.body, cfg)
+                self.assertEqual(str(section.hints.cget("background")), panel.FIELD)
+                self.assertEqual(str(section.hints.cget("foreground")), panel.INK)
+                for opens in (lambda: app.show_text("Health check", "All fine."), lambda: app.ask_new_task({}),
+                              app.ask_removal):
+                    with mock.patch.object(app, "dark_title_bar") as coloured, \
+                            mock.patch.object(root, "wait_window", lambda window: window.destroy()):
+                        opens()
+                    coloured.assert_called_once()
+                    self.assertEqual(coloured.call_args.args[0].widgetName, "toplevel")
         self.assertEqual(self.errors, [])
 
     def test_a_new_folder_named_at_start_is_the_one_the_wizard_offers(self):
