@@ -768,9 +768,9 @@ class TestsSection(Section):
 class WorkersSection(Section):
     def build(self, parent):
         heading(parent, "Who does the work",
-                "Choose a provider instance, a model and an effort for each role. The lists offer what T3 has and "
-                "some common model names; you can type any other. Workers run with Full access so they can edit "
-                "and test with nobody watching.")
+                "Choose a provider instance, a model and an effort for each role. The lists offer what T3 has; you "
+                "can type any other. An empty effort means the model's own default, and some models have no other. "
+                "Workers run with Full access so they can edit and test with nobody watching.")
         self.choices = logic.instance_choices(self.app.env)
         suggested = logic.default_roles(self.choices)
         if not self.cfg.get("roles"):
@@ -782,7 +782,7 @@ class WorkersSection(Section):
         grid.columnconfigure(2, weight=1)
         for column, text in enumerate(("Role", "Provider instance", "Model", "Effort")):
             ttk.Label(grid, text=text, style="Muted.TLabel").grid(row=0, column=column, sticky="w", padx=(0, 10))
-        self.fields, self.extras = {}, {}
+        self.fields, self.extras, self.known = {}, {}, {}
         for index, name in enumerate(logic.ROLES):
             line = 1 + index * 3
             role = self.cfg["roles"].get(name)
@@ -831,10 +831,25 @@ class WorkersSection(Section):
     def suggest(self, name):
         provider, model, effort = self.fields[name]
         driver = logic.driver_of(provider.get().strip(), self.choices)
-        model.configure(values=logic.MODEL_SUGGESTIONS.get(driver, []))
-        effort.configure(values=logic.EFFORT_LEVELS.get(driver, [""]))
+        models = self.models(provider.get().strip())
+        model.configure(values=list(models) or logic.MODEL_SUGGESTIONS.get(driver, []))
+        self.suggest_effort(name)
         if name in logic.OPTIONAL_ROLES:  # an empty provider leaves the role out
             provider.configure(values=["", *self.choices])
+
+    def models(self, instance):
+        """What T3 offers for this provider, read once for each while the page is open."""
+        if instance not in self.known:
+            self.known[instance] = logic.t3_models(self.app.env, instance, self.choices)
+        return self.known[instance]
+
+    def effort_choices(self, name):
+        provider, model, _ = self.fields[name]
+        instance = provider.get().strip()
+        return logic.effort_choices(self.models(instance), model.get().strip(), logic.driver_of(instance, self.choices))
+
+    def suggest_effort(self, name):
+        self.fields[name][2].configure(values=self.effort_choices(name)[1])
 
     def changed(self, name, widget):
         provider, model, effort = self.fields[name]
@@ -847,6 +862,11 @@ class WorkersSection(Section):
             elif offered and provider.get() in self.choices and model.get() not in offered:
                 model.set(offered[0])  # a model of the previous provider would not run
                 effort.set("")
+        if widget is not effort:
+            self.suggest_effort(name)
+            known = model.get().strip() in self.models(provider.get().strip())
+            if known and effort.get() not in self.effort_choices(name)[1]:
+                effort.set("")  # this model does not have it
         self.collect()
         self.validate()
 
@@ -863,7 +883,8 @@ class WorkersSection(Section):
     def collect(self):
         roles = {}
         for name, (provider, model, effort) in self.fields.items():
-            form = {"instanceId": provider.get(), "model": model.get(), "effort": effort.get()}
+            form = {"instanceId": provider.get(), "model": model.get(), "effort": effort.get(),
+                    "effort_option": self.effort_choices(name)[0]}
             if name in logic.OPTIONAL_ROLES and not form["instanceId"].strip():
                 continue
             if name in self.extras:

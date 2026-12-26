@@ -61,7 +61,7 @@ TIME_SUGGESTIONS = ["20 minutes", "45 minutes", "1 hour", "1 hour 30 minutes", "
 ACCESS_CHOICES = {"full-access": "Full access", "auto": "Auto", "auto-accept-edits": "Accept edits only",
                   "approval-required": "Ask each time"}
 
-# Suggestions only: every field stays free text, because providers add models all the time.
+# Used when T3 has not written its own list yet (see t3_models). Every field stays free text.
 MODEL_SUGGESTIONS = {
     "claudeAgent": ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2",
                     "claude-sonnet-5-5", "claude-opus-5-5"],
@@ -71,6 +71,8 @@ MODEL_SUGGESTIONS = {
 EFFORT_OPTION = {"claudeAgent": "effort", "codex": "reasoningEffort"}
 EFFORT_LEVELS = {"claudeAgent": ["", "low", "medium", "high", "xhigh", "max"],
                  "codex": ["", "low", "medium", "high", "xhigh"]}
+# What providers call the effort of a model. T3 passes an option on by exactly this id.
+EFFORT_IDS = ("effort", "reasoningEffort", "thought_level", "variant")
 # command name -> the T3 driver it serves
 PROVIDER_CLIS = {"claude": "claudeAgent", "codex": "codex", "agy": "antigravity", "grok": "grok",
                  "opencode": "opencode", "cursor-agent": "cursor"}
@@ -310,12 +312,50 @@ def driver_of(instance_id, choices):
     return choices.get(instance_id) or (instance_id if instance_id in MODEL_SUGGESTIONS else "")
 
 
+def t3_models(env, instance_id, choices):
+    """{model: (id of its effort option or "", [efforts])} as T3 offers them for this provider, or {}.
+
+    T3 keeps a file for each instance beside its settings. An instance it has not started yet has none,
+    so another one of the same provider stands in. That file is T3's own business: whatever cannot be
+    read as expected is left out, and the built-in suggestions take over.
+    """
+    driver = driver_of(instance_id, choices)
+    same = [key for key, one in choices.items() if driver and one == driver and key != instance_id]
+    for name in (instance_id, *same):
+        if not re.fullmatch(r"[\w-]+", name):
+            continue
+        try:
+            path = env.t3_settings.parent.parent / "caches" / f"{name}.json"
+            found = {str(one["slug"]): _effort_of(one) for one in json.loads(path.read_text(encoding="utf-8-sig"))["models"]}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if found:
+            return found
+    return {}
+
+
+def _effort_of(model):
+    for option in (model.get("capabilities") or {}).get("optionDescriptors") or []:
+        if option.get("id") in EFFORT_IDS and option.get("type") == "select":
+            levels = [str(one["id"]) for one in option.get("options") or []]
+            return option["id"], [level for level in levels if level != "t3:default"]  # the same as leaving it empty
+    return "", []
+
+
+def effort_choices(models, model, driver):
+    """(id of the effort option, what the drop-down offers) for one model. The empty one is the model's own default."""
+    if model in models:
+        option, levels = models[model]
+        return option, ["", *levels]
+    return "", EFFORT_LEVELS.get(driver, [""])
+
+
 def role_form(role):
     """A saved role as the three fields the window shows."""
     role = role or {}
     options = role.get("options") or []
     effort = next((str(o.get("value", "")) for o in options
-                   if isinstance(o, dict) and o.get("id") in EFFORT_OPTION.values()), "")
+                   if isinstance(o, dict) and o.get("id") in EFFORT_IDS), "")
     return {"instanceId": role.get("instanceId", ""), "model": role.get("model", ""), "effort": effort}
 
 
@@ -330,9 +370,13 @@ def role_from_form(name, form, choices, previous=None):
         role["driver"] = driver
     else:
         role.pop("driver", None)
-    others = [o for o in role.get("options") or [] if o.get("id") not in EFFORT_OPTION.values()]
+    saved = role.get("options") or []
+    others = [o for o in saved if o.get("id") not in EFFORT_IDS]
     if form.get("effort", "").strip():
-        others.append({"id": EFFORT_OPTION.get(driver, "effort"), "value": form["effort"].strip()})
+        same = previous and previous.get("instanceId") == role["instanceId"]
+        before = next((o["id"] for o in saved if same and o.get("id") in EFFORT_IDS), "")
+        option = form.get("effort_option") or before or EFFORT_OPTION.get(driver, "effort")
+        others.append({"id": option, "value": form["effort"].strip()})
     if others:
         role["options"] = others
     else:
