@@ -924,24 +924,30 @@ class OrchestratorTests(Case):
         self.home.mkdir()
         self.profile = self.root / "user" / ".claude-kazt3"
 
+    def signed_in_profile(self):
+        """As a setup made by an earlier version left it."""
+        self.profile.mkdir(parents=True, exist_ok=True)
+        (self.profile / "settings.json").write_text(json.dumps(logic.profile_settings()), encoding="utf-8")
+        (self.profile / ".credentials.json").write_text("{}", encoding="utf-8")
+
     def test_adding_the_provider_is_a_dry_run_until_applied(self):
         before = self.env.t3_settings.read_bytes()
-        change = logic.add_provider_instance(self.env, self.home, self.profile)
+        change = logic.add_provider_instance(self.env, self.home)
         self.assertIn(logic.CLEAN_INSTANCE, change)
-        self.assertIn("Close T3 before you confirm", change)
         self.assertNotIn(SECRET, change)
         self.assertEqual(self.env.t3_settings.read_bytes(), before)
         self.assertEqual(len(list(self.env.t3_settings.parent.iterdir())), 1)
 
-        logic.add_provider_instance(self.env, self.home, self.profile, apply=True)
+        logic.add_provider_instance(self.env, self.home, apply=True)
         after = json.loads(self.env.t3_settings.read_text(encoding="utf-8"))
         added = after["providerInstances"].pop(logic.CLEAN_INSTANCE)
         self.assertEqual(after, FAKE_T3)  # everything else as it was
-        self.assertEqual(added["config"]["homePath"], str(self.profile))
-        self.assertIn("orchestrator.md", added["config"]["launchArgs"])
+        self.assertNotIn("homePath", added["config"])  # so it uses the owner's own sign-in
+        for part in ("orchestrator.md", "claude-settings.json", "--setting-sources project,local", "--strict-mcp-config"):
+            self.assertIn(part, added["config"]["launchArgs"])
         self.assertEqual([p.read_bytes() for p in self.env.t3_settings.parent.glob("*.bak")], [before])
         with self.assertRaises(SetupError):
-            logic.add_provider_instance(self.env, self.home, self.profile, apply=True)
+            logic.add_provider_instance(self.env, self.home, apply=True)
 
     def add_by_hand(self, instance, home, profile):
         """As an earlier KazT3, or the owner in T3, wrote it."""
@@ -957,46 +963,50 @@ class OrchestratorTests(Case):
 
     def test_every_home_folder_gets_its_own_instance(self):
         first, second = self.home, self.root / "shop-kazt3"
-        logic.add_provider_instance(self.env, first, self.profile, apply=True)
+        logic.add_provider_instance(self.env, first, apply=True)
         before = self.instances()[logic.CLEAN_INSTANCE]
         own = logic.clean_instance(self.env, second)
         self.assertNotEqual(own, logic.CLEAN_INSTANCE)
         self.assertTrue(logic.is_clean_instance(own))
-        self.assertEqual(logic.provider_state(self.env, second, self.profile), "absent")
-        change = logic.add_provider_instance(self.env, second, self.profile)
+        self.assertEqual(logic.provider_state(self.env, second), "absent")
+        change = logic.add_provider_instance(self.env, second)
         self.assertIn(own, change)
         self.assertIn("KazT3 Orchestrator (shop ", change)
-        logic.add_provider_instance(self.env, second, self.profile, apply=True)
+        logic.add_provider_instance(self.env, second, apply=True)
         found = self.instances()
         self.assertEqual(found[logic.CLEAN_INSTANCE], before)  # the first setup's instance was not touched
         self.assertEqual(logic.clean_instance(self.env, first), logic.CLEAN_INSTANCE)
         self.assertEqual(logic.clean_instance(self.env, second), own)
         for home, instance in ((first, logic.CLEAN_INSTANCE), (second, own)):
-            self.assertEqual(logic.provider_state(self.env, home, self.profile), "ready")
+            self.assertEqual(logic.provider_state(self.env, home), "ready")
             self.assertIn(logic.slashed(home / "orchestrator.md"), found[instance]["config"]["launchArgs"])
         self.assertNotEqual(found[own]["displayName"], found[logic.CLEAN_INSTANCE]["displayName"])
         with self.assertRaisesRegex(SetupError, own):  # adding twice changes nothing
-            logic.add_provider_instance(self.env, second, self.profile, apply=True)
+            logic.add_provider_instance(self.env, second, apply=True)
         self.assertEqual(self.instances(), found)
 
-    def test_a_setup_made_with_the_one_plain_id_keeps_working(self):
+    def test_a_setup_of_an_earlier_version_keeps_working(self):
+        self.signed_in_profile()
         self.add_by_hand(logic.CLEAN_INSTANCE, self.home, self.profile)
         self.assertEqual(logic.clean_instance(self.env, self.home), logic.CLEAN_INSTANCE)
-        self.assertEqual(logic.provider_state(self.env, self.home, self.profile), "ready")
-        self.assertEqual(logic.provider_entry(self.home, self.profile)["displayName"], logic.CLEAN_NAME)
+        self.assertEqual(logic.provider_state(self.env, self.home), "ready")
+        self.assertEqual(logic.provider_entry(self.home)["displayName"], logic.CLEAN_NAME)
         cfg = logic.with_home(logic.default_settings(), self.home)
         cfg["roles"] = {"orchestrator": {"instanceId": "kazOrchestrator", "model": "m", "driver": "claudeAgent"}}
         setup = {"draft": {}, "profile": str(self.profile), "confirmed": {}}
-        steps = {s["id"]: s for s in logic.orchestrator_steps(self.env, cfg, setup)}
-        self.assertEqual(steps["provider"]["state"], "ready")
-        self.assertIn("Model: KazT3 Orchestrator.", steps["session"]["detail"])
+        self.assertNotIn("provider", [key for key, _ in logic.connection_plan(self.env, cfg, setup)])
         with self.assertRaisesRegex(SetupError, "already has an instance called kazOrchestrator"):
-            logic.add_provider_instance(self.env, self.home, self.profile, apply=True)
-        # The same folder with another profile is still this folder's instance, to be corrected, not doubled.
-        self.assertEqual(logic.provider_state(self.env, self.home, self.root / "another-profile"), "other")
-        self.assertEqual(logic.clean_instance(self.env, self.home), logic.CLEAN_INSTANCE)
+            logic.add_provider_instance(self.env, self.home, apply=True)
+        # Never signed in: it is corrected, not doubled, and then needs no sign-in of its own.
+        (self.profile / ".credentials.json").unlink()
+        self.assertEqual(logic.provider_state(self.env, self.home), "other")
+        self.assertIn("Correct one provider", logic.add_provider_instance(self.env, self.home, apply=True))
+        self.assertEqual(logic.provider_state(self.env, self.home), "ready")
+        self.assertEqual([key for key in self.instances() if logic.is_clean_instance(key)], [logic.CLEAN_INSTANCE])
+        self.assertNotIn("homePath", self.instances()[logic.CLEAN_INSTANCE]["config"])
 
     def test_the_instance_of_a_folder_is_found_whatever_its_id(self):
+        self.signed_in_profile()
         self.assertEqual(logic.clean_instance(self.env, self.home), logic.CLEAN_INSTANCE)  # T3 has none yet
         self.add_by_hand(logic.CLEAN_INSTANCE, self.root / "deep" / "home", self.profile)  # a path that ends the same
         marked = logic.clean_instance(self.env, self.home)
@@ -1004,10 +1014,10 @@ class OrchestratorTests(Case):
         self.assertEqual(marked, logic.clean_instance(self.env, str(self.home) + os.sep))
         self.add_by_hand("kazOrchestrator2", self.home, self.profile)
         self.assertEqual(logic.clean_instance(self.env, self.home), "kazOrchestrator2")
-        self.assertEqual(logic.provider_state(self.env, self.home, self.profile), "ready")
+        self.assertEqual(logic.provider_state(self.env, self.home), "ready")
         self.env.t3_settings.write_text('{"providerInstances": {"kazOrchestrator": 5}}', encoding="utf-8")
         self.assertEqual(logic.clean_instance(self.env, self.home), marked)  # not understood: left alone
-        self.assertEqual(logic.provider_state(self.env, self.home, self.profile), "absent")
+        self.assertEqual(logic.provider_state(self.env, self.home), "absent")
 
     def test_any_clean_instance_counts_as_the_clean_profile(self):
         choices = {**logic.instance_choices(self.env), "kazOrchestrator-0a1b2c": "claudeAgent"}
@@ -1024,47 +1034,80 @@ class OrchestratorTests(Case):
     def test_provider_is_never_added_to_settings_that_are_not_understood(self):
         self.env.t3_settings.write_bytes(b"{broken")
         with self.assertRaises(SetupError):
-            logic.add_provider_instance(self.env, self.home, self.profile, apply=True)
+            logic.add_provider_instance(self.env, self.home, apply=True)
         self.assertEqual(self.env.t3_settings.read_bytes(), b"{broken")
         self.env.t3_settings.unlink()
         with self.assertRaises(SetupError):
-            logic.add_provider_instance(self.env, self.home, self.profile, apply=True)
+            logic.add_provider_instance(self.env, self.home, apply=True)
         self.assertFalse(self.env.t3_settings.exists())
 
-    def test_adding_the_project_is_a_dry_run_until_applied(self):
-        calls = []
+    def orchestrator_cfg(self):
+        cfg = logic.with_home(logic.default_settings(), self.home)
+        cfg["roles"] = logic.default_roles(logic.instance_choices(self.env))
+        cfg["roles"]["orchestrator"]["options"] = [{"id": "effort", "value": "high"}]
+        return cfg, {"draft": {}, "profile": "", "confirmed": {}, "made_profile": ""}
 
-        def runner(argv, **_):
-            calls.append(argv)
-            return subprocess.CompletedProcess(argv, 0, "Added project.", "")
+    def t3(self, code=0, out="Added project.", mode="full-access"):
+        """A pretend t3 command that notes what it was asked."""
+        self.calls = []
 
+        def runner(argv, **options):
+            self.calls.append((argv[1:], options.get("input")))
+            said = {"start": '{"threadId": "t-1"}', "show": json.dumps({"thread": {"runtimeMode": mode}})}.get(argv[2], out)
+            return subprocess.CompletedProcess(argv, code, said if not code else "", "" if not code else "no server")
+        return runner
+
+    @staticmethod
+    def closed_t3(argv, **_):
+        """T3 adds a project also when it is closed, but starts no thread."""
+        return subprocess.CompletedProcess(argv, int(argv[1] == "thread"), "", "No running T3 Code server")
+
+    def test_one_step_connects_everything_and_a_second_run_only_what_is_missing(self):
+        self.env = make_env(self.root / "other", ("git", "t3", "claude"))
+        cfg, setup = self.orchestrator_cfg()
+        before = self.env.t3_settings.read_bytes()
+        self.assertEqual([key for key, _ in logic.connection_plan(self.env, cfg, setup)], ["files", "provider", "project"])
+        self.assertEqual((self.env.t3_settings.read_bytes(), list(self.home.iterdir())), (before, []))  # only a plan
+        with self.assertRaisesRegex(SetupError, "no server"):
+            logic.connect(self.env, cfg, setup, runner=self.t3(1))
+        self.assertEqual([key for key, _ in logic.connection_plan(self.env, cfg, setup)], ["project"])
+        logic.connect(self.env, cfg, setup, runner=self.t3())
+        self.assertEqual(self.calls, [(["project", "add", str(self.home), "--title", "KazT3"], None)])
+        self.assertEqual(logic.connection_plan(self.env, cfg, setup), [])
+        self.assertEqual(json.loads((self.home / "claude-settings.json").read_text(encoding="utf-8")), logic.profile_settings())
+        (self.home / "orchestrator.md").write_text("old", encoding="utf-8")
+        self.assertEqual([key for key, _ in logic.connection_plan(self.env, cfg, setup)], ["files"])
+
+    def test_the_t3_command_must_be_there_and_take_the_folder(self):
         self.env = make_env(self.root / "other", ("git", "t3"))
-        change = logic.register_project(self.env, self.home, runner=runner)
-        self.assertEqual(calls, [])
-        self.assertIn("project add", change)
-        logic.register_project(self.env, self.home, apply=True, runner=runner)
-        self.assertEqual(calls[0][1:], ["project", "add", str(self.home), "--title", "KazT3"])
         with self.assertRaises(SetupError):
-            logic.register_project(self.env, self.home, apply=True,
-                                   runner=lambda argv, **_: subprocess.CompletedProcess(argv, 1, "", "no server"))
-        with self.assertRaises(SetupError):
-            logic.register_project(self.env, self.root / "a&b", apply=True, runner=runner)
+            logic.register_project(self.env, self.root / "a&b", runner=self.t3())
+        self.assertEqual(self.calls, [])
         self.env.which = lambda name: None
-        with self.assertRaises(SetupError):
-            logic.register_project(self.env, self.home)
+        with self.assertRaisesRegex(SetupError, "Add project"):
+            logic.register_project(self.env, self.home, runner=self.t3())
 
-    def test_the_everyday_profile_is_never_touched(self):
-        everyday = self.env.user_home / ".claude"
-        with self.assertRaises(SetupError):
-            logic.create_profile(everyday, self.env)
-        self.assertFalse(everyday.exists())
-        path = logic.create_profile(self.profile, self.env)
-        self.assertTrue(logic.profile_ready(self.profile))
-        path.write_text('{"mine": 1}', encoding="utf-8")
-        with self.assertRaises(SetupError):
-            logic.create_profile(self.profile, self.env)
-        self.assertEqual(path.read_text(encoding="utf-8"), '{"mine": 1}')
-        self.assertFalse(logic.profile_ready(self.profile))
+    def test_the_session_is_started_with_its_first_message(self):
+        self.env = make_env(self.root / "other", ("git", "t3", "claude"))
+        cfg, _ = self.orchestrator_cfg()
+        self.assertIn("with Full access", logic.start_session(self.env, cfg, runner=self.t3()))
+        self.assertEqual(self.calls[0][0][:2], ["project", "add"])
+        argv, message = self.calls[1]
+        self.assertEqual(argv[:4], ["thread", "start", str(self.home), "-"])
+        for pair in (("--provider", logic.CLEAN_INSTANCE), ("--model", cfg["roles"]["orchestrator"]["model"]),
+                     ("--option", "effort=high")):
+            self.assertEqual(argv[argv.index(pair[0]) + 1], pair[1])
+        self.assertEqual(message, logic.first_message(self.home, cfg))
+        self.assertIn("Set its Permissions", logic.start_session(self.env, cfg, runner=self.t3(mode="auto")))
+        with self.assertRaisesRegex(SetupError, "Is T3 Code open"):
+            logic.start_session(self.env, cfg, runner=self.closed_t3)
+
+    def test_tools_are_found_although_the_path_does_not_name_their_folder(self):
+        tools = self.root / "user" / ".local" / "bin"
+        tools.mkdir(parents=True)
+        own = str(self.root / "mine")
+        self.assertEqual(logic.full_path({"PATH": own}, self.root / "user"), os.pathsep.join([own, str(tools)]))
+        self.assertEqual(logic.full_path({"PATH": str(tools)}, self.root / "user"), str(tools))
 
     def test_instructions_point_at_this_helper(self):
         text = logic.install_instructions(self.home).read_text(encoding="utf-8")
@@ -1088,65 +1131,34 @@ class OrchestratorTests(Case):
         logic.save_settings(cfg, choices)
         return cfg, choices
 
-    def test_steps_do_not_claim_more_than_is_true(self):
-        cfg = logic.with_home(logic.default_settings(), self.home)
-        cfg["roles"] = logic.default_roles(logic.instance_choices(self.env))
-        setup = {"draft": {}, "profile": str(self.profile), "confirmed": {}}
+    def test_the_steps_offer_only_what_can_be_done_now(self):
+        self.env = make_env(self.root / "other", ("git", "t3", "claude"))
+        cfg, setup = self.orchestrator_cfg()
 
         def steps():
-            return {s["id"]: s for s in logic.orchestrator_steps(self.env, cfg, setup)}
+            return {s["id"]: (s["state"], [key for key, _ in s["actions"]], s["detail"])
+                    for s in logic.orchestrator_steps(self.env, cfg, setup)}
 
-        self.assertFalse(logic.orchestrator_ready(steps().values()))
-        self.profile.mkdir(parents=True)
-        (self.profile / "settings.json").write_text("{}", encoding="utf-8")
-        self.assertEqual((steps()["profile"]["state"], steps()["profile"]["actions"]), ("needs_you", []))
-        (self.profile / "settings.json").unlink()
-        logic.create_profile(self.profile, self.env)
-        self.assertEqual(steps()["profile"]["actions"], [])
-        setup["confirmed"]["signed_in"] = str(self.root / "another-profile")
-        self.assertEqual(steps()["signin"]["state"], "needs_you")
-        setup["confirmed"]["signed_in"] = str(self.profile)
-        self.assertEqual(steps()["signin"]["state"], "ready")
-        logic.add_provider_instance(self.env, self.root / "another-home", self.profile, apply=True)
-        self.assertEqual(steps()["provider"]["state"], "not_set_up")  # that one serves the other folder
-        self.assertIn("Add it to T3…", [text for _, text in steps()["provider"]["actions"]])
-        logic.add_provider_instance(self.env, self.home, self.root / "another-profile", apply=True)
-        self.assertEqual(steps()["provider"]["state"], "needs_you")
-        self.assertIn("does not use this profile folder", steps()["provider"]["detail"])
-        self.assertEqual(steps()["provider"]["actions"], [("copy_provider", "Copy the values")])
-        cfg["roles"]["orchestrator"]["instanceId"] = "claudeAgent"
-        self.assertTrue(steps()["profile"]["skipped"])
-        logic.install_instructions(self.home)
-        setup["confirmed"].update(project_added=True, project_settings=True, session=True, message=True)
         now = steps()
-        with mock.patch.object(logic, "find_t3", return_value="t3"):
-            self.assertTrue(logic.orchestrator_ready(steps().values()), {k: v["state"] for k, v in now.items()})
-
-    def test_steps_show_their_state(self):
-        cfg = logic.with_home(logic.default_settings(), self.home)
-        cfg["roles"] = logic.default_roles(logic.instance_choices(self.env))
-        setup = {"draft": {}, "profile": str(self.profile), "confirmed": {}}
-
-        def states():
-            return {s["id"]: s["state"] for s in logic.orchestrator_steps(self.env, cfg, setup)}
-
-        self.assertEqual(states()["instructions"], "not_set_up")
-        self.assertEqual(states()["provider"], "not_set_up")
-        self.assertEqual(states()["signin"], "needs_you")
-        logic.install_instructions(self.home)
-        logic.create_profile(self.profile, self.env)
-        logic.add_provider_instance(self.env, self.home, self.profile, apply=True)
-        setup["confirmed"] = {"signed_in": True, "project_added": True}
-        now = states()
-        for name in ("home", "instructions", "profile", "signin", "provider", "project"):
-            self.assertEqual(now[name], "ready", name)
-        (self.home / "orchestrator.md").write_text("old", encoding="utf-8")
-        self.assertEqual(states()["instructions"], "needs_you")
+        self.assertEqual(list(now), ["parts", "connect", "session"])
+        self.assertEqual(now["connect"][:2], ("needs_you", ["connect"]))
+        self.assertEqual(now["session"][:2], ("needs_you", []))
+        self.assertIn("sign-in you already have", now["connect"][2])
+        logic.connect(self.env, cfg, setup, runner=self.t3())
+        now = steps()
+        self.assertEqual(now["connect"][:2], ("ready", []))
+        self.assertEqual(now["session"][1][0], "start_session")
         self.assertNotIn("orchestrator.md", logic.first_message(self.home, cfg))
+        setup["confirmed"]["session"] = True
+        self.assertTrue(logic.orchestrator_ready(logic.orchestrator_steps(self.env, cfg, setup)), steps())
 
         cfg["roles"]["orchestrator"]["instanceId"] = "claudeAgent"
-        self.assertNotIn("signin", states())
+        self.assertIn("personal instruction files and memory reach it", steps()["connect"][2])
         self.assertIn("orchestrator.md", logic.first_message(self.home, cfg))
+        cfg["roles"]["orchestrator"]["instanceId"] = logic.CLEAN_INSTANCE
+        self.env.t3_settings.write_bytes(b"{broken")
+        self.assertEqual(steps()["connect"][:2], ("needs_you", ["connect", "copy_provider"]))
+        self.assertIn("could not be understood", steps()["connect"][2])
 
 
 # ---------------------------------------------------------------- where things are kept, and removal
@@ -1159,13 +1171,15 @@ class RemovalTests(Case):
         self.home, self.project = Path(self.cfg["home"]), Path(self.cfg["project"])
         self.setup = {"draft": {}, "profile": "", "confirmed": {}, "made_profile": ""}
         self.profile = logic.default_profile(self.env)
-        logic.create_profile(self.profile, self.env, self.setup)
+        self.profile.mkdir(parents=True)  # as an earlier version made it
+        (self.profile / "settings.json").write_text(json.dumps(logic.profile_settings()), encoding="utf-8")
+        self.setup["made_profile"] = str(self.profile)
         (self.profile / ".credentials.json").write_text("{}", encoding="utf-8")
         (self.home / "work" / "T001-r1-ab").mkdir()
         locked = self.home / "work" / "T001-r1-ab" / "object"  # as Git leaves its files
         locked.write_text("x", encoding="utf-8")
         locked.chmod(0o444)
-        logic.add_provider_instance(self.env, self.home, self.profile, apply=True)
+        logic.add_provider_instance(self.env, self.home, apply=True)
 
     def snapshot(self):
         return {str(p) for p in self.root.rglob("*")}
@@ -1221,12 +1235,6 @@ class RemovalTests(Case):
             dangerous.mkdir(exist_ok=True)
             setup = {**self.setup, "profile": str(dangerous), "made_profile": str(dangerous)}
             self.assertIn("must not be deleted", logic.profile_keep_reason(self.env, self.cfg, setup), dangerous)
-        mine = self.root / "has-files"
-        mine.mkdir()
-        (mine / "letter.txt").write_text("keep", encoding="utf-8")
-        setup = {}
-        logic.create_profile(mine, self.env, setup)
-        self.assertNotIn("made_profile", setup)
         self.assertTrue(logic.home_keep_reason(self.env, {**self.cfg, "home": str(self.root)}))
 
 
@@ -2001,21 +2009,26 @@ class WindowTests(Case):
         self.assertEqual(tasklist.load(home / "tasks.csv")["B1"]["state"], "ready")
         app.view.advance()
         section = self.step(app, root, "orchestrator")
-        for key in ("copy_instructions", "create_profile", "copy_provider", "add_provider", "copy_signin",
-                    "copy_message", "confirm:signed_in"):
+        for key in ("copy_provider", "connect", "copy_message"):  # nothing is done without a yes
             section.act(key)
             self.assertNotEqual(str(app.message.cget("foreground")), panel.TONES["error"],
                                 f"{key}: {app.message.cget('text')}")
         self.assertEqual(json.loads(self.env.t3_settings.read_text(encoding="utf-8")), FAKE_T3)
         # Another setup already has the plain id. Once the owner agrees, this folder gets an instance of its own.
-        older = logic.provider_entry(self.root / "older-home", logic.default_profile(self.env))
+        older = logic.provider_entry(self.root / "older-home")
         taken = {**FAKE_T3, "providerInstances": {**FAKE_T3["providerInstances"], logic.CLEAN_INSTANCE: older}}
         self.env.t3_settings.write_text(json.dumps(taken), encoding="utf-8")
         own = logic.clean_instance(self.env, home)
         app.confirm_change = lambda *_: True
-        section.act("add_provider")
+        with mock.patch.object(logic, "register_project"):
+            section.act("connect")
         app.confirm_change = lambda *_: False
-        self.assertIn("Start T3 again", app.message.cget("text"))
+        self.assertIn("Connected.", app.message.cget("text"))
+        with mock.patch.object(logic, "start_session", return_value="The session is started, with Full access."), \
+                mock.patch.object(logic, "open_in_t3") as opened:
+            section.act("start_session")
+        self.assertTrue(opened.called and logic.settings_path(home).is_file())  # it reads the settings at once
+        self.assertTrue(app.setup["confirmed"]["session"])
         instances = json.loads(self.env.t3_settings.read_text(encoding="utf-8"))["providerInstances"]
         self.assertEqual(instances[logic.CLEAN_INSTANCE], older)
         self.assertIn(logic.slashed(home / "orchestrator.md"), instances[own]["config"]["launchArgs"])

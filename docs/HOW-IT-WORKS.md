@@ -97,7 +97,7 @@ In your KazT3 folder:
 | `tasks.csv` | the task list. Dated copies of earlier versions are beside it |
 | `record.db` | every step, never rewritten |
 | `notes.md` | what every later BUILD should know about the project |
-| `orchestrator.md` | the Orchestrator's instructions |
+| `orchestrator.md`, `claude-settings.json` | the Orchestrator's instructions, and Claude's settings for it |
 | `work/` | the private copies. Safe to delete with `clean` |
 | `scout/` | SCOUT's proposals |
 | `setup.json` | how far the setup window got |

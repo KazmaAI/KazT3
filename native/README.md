@@ -61,9 +61,9 @@ The window walks you through nine steps:
 7. **Delivery.** Where finished work is published, when you are asked, and how long to wait for CI.
 8. **Task list.** Import the list you have, or start from the example. See what blocks each task
    and fix it in place. Your original list is only read.
-9. **Orchestrator.** Buttons do what they safely can. Anything that changes T3 is shown to you
-   first; close T3 before you agree to a change of its settings, and start it again afterwards.
-   Signing in, and starting the session with Full access, only you can do.
+9. **Orchestrator.** Two buttons. **Set it up for me** shows what will change in T3 and then does it;
+   T3 can stay open. **Start the Orchestrator** opens the session with Full access and sends its
+   first message. It uses the Claude sign-in you already have.
 
 You can close the window at any point after step 3; it carries on where you left off.
 
@@ -246,7 +246,7 @@ saved there before a copy is removed.
 **Settings → Files and removal** shows the three things KazT3 keeps outside your project:
 
 - a one-line note of where the KazT3 folder is (`%APPDATA%\KazT3\home.txt`);
-- the Orchestrator's clean profile folder;
+- the Orchestrator's own profile folder, if an earlier version made one;
 - the copies of T3's settings made before KazT3 added anything to T3.
 
 **Remove KazT3** lists exactly what it will delete before it deletes anything. The note always

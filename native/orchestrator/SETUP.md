@@ -1,32 +1,29 @@
 # Setting up the Orchestrator in T3
 
-For T3 Code v0.1.17 on the desktop. Proven in live runs on that version: delegation to workers on another provider, waking the Orchestrator when a worker ends, takeover by a new session, publishing through the GitHub CLI, a failing CI run (re-run, one task taken out, the rest merged), and automatic merging of routine work on green CI. Not yet tried live: a session on the clean Orchestrator profile, and daily use on a real project.
+For T3 Code v0.1.17 on the desktop. Proven in live runs on that version: delegation to workers on another provider, waking the Orchestrator when a worker ends, takeover by a new session, publishing through the GitHub CLI, a failing CI run (re-run, one task taken out, the rest merged), and automatic merging of routine work on green CI. Not yet tried live: a full run on the clean Orchestrator instance, and daily use on a real project.
 
 **Start with the launcher.** Double-click `kazt3.cmd`. The setup window writes the settings and
-task list into `<home>`, and its **Orchestrator** step does most of what follows with buttons (copy
-instructions, create the profile, add the provider instance, add the project). Signing in and
-starting the session stay yours. The steps below say what happens, or how to do it by hand.
+task list into `<home>`, and its **Orchestrator** step does the rest with two buttons: **Set it up
+for me** (steps 3, 5, 6 and 7) and **Start the Orchestrator** (steps 9 and 10). The steps below say
+what happens, or how to do it by hand.
 
 - **[SOURCE]** = read in T3's source or docs at v0.1.17, or in Claude Code's documentation
   (evidence in `T3-DELEGATION.md`).
 - **[UNVERIFIED]** = expected, but check it before relying on it.
 
-## Two folders, no more
+## One folder
 
-| Name | What it is |
-|---|---|
-| `<home>` | KazT3's one folder, and the Orchestrator's T3 project: settings, task list, record, notes, working copies, `orchestrator.md` |
-| `<profile>` | the Orchestrator's own Claude profile folder, for example `~/.claude-kazt3` |
-
-Nothing below creates any other folder of its own. The T3 project is `<home>` itself, and
-delegated workers run inside it.
+`<home>` is KazT3's one folder, and the Orchestrator's T3 project: settings, task list, record, notes,
+working copies, `orchestrator.md`, `claude-settings.json`. Delegated workers run inside it.
 
 ## Keeping personal instructions out
 
 Your concern: a personal `CLAUDE.md`, `AGENTS.md` or memory quietly changing how the
 Orchestrator behaves. Four layers stop it:
 
-1. Its own profile folder, so your usual profile's files, skills, hooks and memory are not there.
+1. It starts without your user settings and with T3's own MCP server only, so your hooks, plugins,
+   skills and connectors are not there. Your Claude sign-in is all it shares with your everyday
+   Claude.
 2. Switches that turn off instruction-file loading and auto memory altogether.
 3. Its rules are attached to the system prompt by T3 from one file, so no `CLAUDE.md` is needed
    and they survive long conversations.
@@ -39,7 +36,7 @@ overrides the parts that conflict), and any machine-wide or organisation-managed
 ordinary provider instances, which load your personal instruction files by themselves. Every brief
 tells the worker that those are not part of the work and must not be followed, and to save no
 memory outside its copy. That is an instruction, not a lock. For a lock, give the workers their
-own profiles the same way; that costs one more folder and sign-in each.
+own profile folders in T3; that costs one more folder and sign-in each.
 
 Workers are not locked into their copies either. The helper notes the state of your project folder
 when it sends a worker (SCOUT too) and compares it when the worker reports or is reported as
@@ -54,7 +51,7 @@ user account or of the computer are not applied to it. Rules in the project's ow
 `.git/info/attributes` cannot be switched off, so while that file has any, `gate` stops and says so.
 
 The window also lets you pick an instance you already have for the Orchestrator. There is then no
-clean profile (steps 4 to 6 do not apply), your personal files and tools reach it, and the first
+clean instance (steps 5 and 6 do not apply), your personal files and tools reach it, and the first
 message tells it to read `<home>/orchestrator.md`.
 
 ## Steps
@@ -106,7 +103,7 @@ These have no field in the window, which keeps them once you add them to `<home>
   above it. **[SOURCE]**
 
 ### 3. Put the instructions in place
-In the window: **Setup → Orchestrator → Copy into the folder**. By hand: copy
+In the window: **Setup → Orchestrator → Set it up for me**. By hand: copy
 `native/orchestrator/INSTRUCTIONS.md` to `<home>/orchestrator.md` and replace `<KAZ>` with your
 helper line, using full paths and forward slashes, for example:
 
@@ -116,14 +113,10 @@ The helper accepts `--settings` before or after the command, and the Orchestrato
 at the end of this line. Only the instance below reads this file. **[SOURCE]** Copy it again after
 updating the tool.
 
-### 4. Make the profile and sign in [SOURCE]
-PowerShell:
+### 4. Sign in
+Nothing to do when `claude` is signed in on this computer. Otherwise run `claude auth login` once.
 
-    $env:CLAUDE_CONFIG_DIR = "<full path of profile>"; claude auth login
-
-Close that terminal afterwards so the variable does not linger.
-
-### 5. Create `<profile>/settings.json`
+### 5. Create `<home>/claude-settings.json`
 [SOURCE] for what each key does; [UNVERIFIED] that all behave this way inside T3.
 
 ```json
@@ -134,8 +127,7 @@ Close that terminal afterwards so the variable does not linger.
 }
 ```
 
-Deny rules apply even in Full access. Put nothing else in the profile: no `CLAUDE.md`, rules,
-skills, agents, commands, plugins, hooks or MCP servers.
+Deny rules apply even in Full access.
 
 ### 6. Add the provider instance [SOURCE]
 **Settings → Providers → add a Claude instance.**
@@ -143,8 +135,8 @@ skills, agents, commands, plugins, hooks or MCP servers.
 | Field | Value |
 |---|---|
 | Name | `KazT3 Orchestrator` (a second KazT3 folder gets its own instance: id `kazOrchestrator-` plus six characters, name `KazT3 Orchestrator (<folder> <those characters>)`; "Copy the values" in the window gives both) |
-| CLAUDE_CONFIG_DIR path | `<profile>` |
-| Launch arguments | `--append-system-prompt-file "<home>/orchestrator.md" --no-chrome` |
+| CLAUDE_CONFIG_DIR path | empty, so it uses your own sign-in |
+| Launch arguments | `--append-system-prompt-file "<home>/orchestrator.md" --settings "<home>/claude-settings.json" --setting-sources project,local --strict-mcp-config --no-chrome` |
 
 Environment variables of the instance:
 
@@ -168,11 +160,13 @@ when you can):
     { "name": "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "value": "1", "sensitive": false }
   ],
   "config": {
-    "homePath": "<profile>",
-    "launchArgs": "--append-system-prompt-file \"<home>/orchestrator.md\" --no-chrome"
+    "launchArgs": "--append-system-prompt-file \"<home>/orchestrator.md\" --settings \"<home>/claude-settings.json\" --setting-sources project,local --strict-mcp-config --no-chrome"
   }
 }
 ```
+
+T3 watches its settings file, so an open T3 takes a change over by itself. An instance made by an
+earlier version, with a profile folder and a sign-in of its own, keeps working.
 
 Never give this instance to a worker: it would get the Orchestrator's rules and cannot edit.
 

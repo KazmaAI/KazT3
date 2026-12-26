@@ -116,11 +116,31 @@ class Env:
 
     @classmethod
     def default(cls):
-        environ = dict(os.environ)
         home = Path.home()
+        os.environ["PATH"] = full_path(os.environ, home)  # the helper and the programs it starts look there too
+        environ = dict(os.environ)
         config = Path(environ.get("APPDATA") or home / ".config")
         t3_home = Path(environ.get("T3CODE_HOME") or home / ".t3")
         return cls(home, config / "KazT3" / "home.txt", t3_home / "userdata" / "settings.json", environ)
+
+
+def full_path(environ, home):
+    """PATH with the folders where the AI tools install themselves, after its own.
+
+    A window that was opened from a desktop which started before a tool was installed does not know that folder.
+    """
+    places = [home / ".local" / "bin", home / ".t3" / "bin"]
+    if environ.get("APPDATA"):
+        places.append(Path(environ["APPDATA"]) / "npm")
+    if environ.get("LOCALAPPDATA"):
+        places.append(Path(environ["LOCALAPPDATA"]) / "Microsoft" / "WinGet" / "Links")
+    for variable in ("ProgramFiles", "ProgramFiles(x86)"):
+        if environ.get(variable):
+            places += [Path(environ[variable]) / "Git" / "cmd", Path(environ[variable]) / "GitHub CLI"]
+    known = [one for one in environ.get("PATH", "").split(os.pathsep) if one]
+    have = {os.path.normcase(os.path.normpath(one)) for one in known}
+    return os.pathsep.join(known + [str(one) for one in places
+                                    if one.is_dir() and os.path.normcase(os.path.normpath(one)) not in have])
 
 
 def slashed(path):
@@ -1856,8 +1876,8 @@ def kept_places(env, cfg, setup):
         {"name": "Note of where the KazT3 folder is", "path": env.pointer, "folder": env.pointer.parent,
          "note": "One line of text." if env.pointer.is_file() else "Not written yet."},
         {"name": "Orchestrator's clean profile", "path": profile, "folder": profile,
-         "note": "Its settings and sign-in." if profile.is_dir() else
-                 ("Not created yet." if uses_clean_profile(cfg) else "Not used: you chose another instance.")},
+         "note": "Its settings and sign-in, from an earlier version." if profile.is_dir() else
+                 "None. The Orchestrator uses your own Claude sign-in."},
         {"name": "Copies of T3's settings", "path": env.t3_settings.parent, "folder": env.t3_settings.parent,
          "note": f"{len(backups)} copy(ies) made before KazT3 changed T3." if backups else
                  "None: KazT3 has not changed T3's settings."},
@@ -1865,7 +1885,7 @@ def kept_places(env, cfg, setup):
 
 
 HOME_ITEMS = ("settings.json", DRAFT_SETTINGS, "setup.json", "tasks.csv", "tasks.csv.lock", "tasks.import.csv", "record.db",
-              "record.db-journal", "record.db-wal", "record.db-shm", "notes.md", "orchestrator.md", "work", "scout",
+              "record.db-journal", "record.db-wal", "record.db-shm", "notes.md", "orchestrator.md", "claude-settings.json", "work", "scout",
               "debug.log", "debug.1.log", "exchanges")
 
 
@@ -2062,43 +2082,30 @@ def instructions_text(home, helper=HERE / "kaz.py", template=HERE / "orchestrato
     return text.replace("<KAZ>", command)
 
 
+def _own_files(home):
+    """What the Orchestrator starts with, as {path: text}: its instructions and Claude's settings for it."""
+    return {Path(home) / "orchestrator.md": instructions_text(home),
+            Path(home) / "claude-settings.json": json.dumps(profile_settings(), indent=2) + "\n"}
+
+
+def files_ready(home):
+    try:
+        return all(path.is_file() and path.read_text(encoding="utf-8") == text for path, text in _own_files(home).items())
+    except (OSError, ValueError, SetupError):
+        return False
+
+
 def install_instructions(home):
-    path = Path(home) / "orchestrator.md"
-    _save_text(path, instructions_text(home), "The instructions")
-    return path
+    for path, text in _own_files(home).items():
+        _save_text(path, text, "The instructions")
+    return Path(home) / "orchestrator.md"
 
 
 def profile_settings():
-    """The clean profile: no memory, no instruction files, no tools that edit or delegate."""
+    """Claude's settings for the Orchestrator: no memory, no instruction files, no tools that edit or delegate."""
     return {"autoMemoryEnabled": False,
             "claudeMdExcludes": ["**/CLAUDE.md", "**/CLAUDE.local.md", "**/AGENTS.md", "**/.claude/rules/**"],
             "permissions": {"deny": ["Edit", "Write", "NotebookEdit", "Agent", "Workflow"]}}
-
-
-def _refuse_own_profile(profile, env):
-    ordinary = [env.user_home / ".claude"]
-    if env.environ.get("CLAUDE_CONFIG_DIR"):
-        ordinary.append(Path(env.environ["CLAUDE_CONFIG_DIR"]))
-    if not str(profile).strip() or not Path(profile).is_absolute():
-        raise SetupError("Give the full path of a new folder for the Orchestrator's profile.")
-    if Path(profile).resolve() in [one.resolve() for one in ordinary]:
-        raise SetupError("That is your everyday Claude profile. KazT3 will not change it. Choose a new folder.")
-
-
-def create_profile(profile, env, setup=None):
-    """Write the clean profile's settings, never over an existing file.
-
-    When the folder was new or empty, `setup` remembers that KazT3 made it, so it may later remove it.
-    """
-    _refuse_own_profile(profile, env)
-    path = Path(profile) / "settings.json"
-    if path.exists():
-        raise SetupError(f"{path} already exists, so it was left as it is. Choose another folder for a new profile.")
-    fresh = not Path(profile).exists() or Path(profile).is_dir() and not any(Path(profile).iterdir())
-    _save_text(path, json.dumps(profile_settings(), indent=2) + "\n", "The profile")
-    if setup is not None and fresh:
-        setup["made_profile"] = str(Path(profile))
-    return path
 
 
 def profile_ready(profile):
@@ -2112,27 +2119,28 @@ def profile_ready(profile):
     return data.get("autoMemoryEnabled") is False and set(wanted["permissions"]["deny"]) <= denied
 
 
-def signin_command(profile):
-    if os.name == "nt":
-        return "$env:CLAUDE_CONFIG_DIR = '" + str(profile).replace("'", "''") + "'; claude auth login"
-    return f"CLAUDE_CONFIG_DIR={shlex.quote(str(profile))} claude auth login"
+def provider_entry(home, instance=CLEAN_INSTANCE):
+    """The T3 provider instance that runs the Orchestrator of this KazT3 folder.
 
-
-def provider_entry(home, profile, instance=CLEAN_INSTANCE):
-    """The T3 provider instance that runs the Orchestrator of this KazT3 folder."""
+    It uses the owner's own Claude sign-in. What is personal stays out by the switches: no user settings (so no
+    hooks, plugins or skills), no instruction files, no memory, and no connectors but T3's own.
+    """
     variables = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
                  "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS": "1",
                  "BASH_DEFAULT_TIMEOUT_MS": "7200000", "BASH_MAX_TIMEOUT_MS": "7200000"}
+    folder = slashed(Path(home))
     return {"driver": "claudeAgent", "displayName": clean_name(instance, home), "enabled": True,
             "environment": [{"name": k, "value": v, "sensitive": False} for k, v in variables.items()],
-            "config": {"homePath": str(profile),
-                       "launchArgs": f'--append-system-prompt-file "{slashed(Path(home) / "orchestrator.md")}" '
-                                     "--no-chrome"}}
+            "config": {"launchArgs": f'--append-system-prompt-file "{folder}/orchestrator.md" '
+                                     f'--settings "{folder}/claude-settings.json" '
+                                     "--setting-sources project,local --strict-mcp-config --no-chrome"}}
 
 
-def add_provider_instance(env, home, profile, *, apply=False):
-    """Add this folder's Orchestrator instance to T3. Without `apply`, only say what would change."""
-    _refuse_own_profile(profile, env)
+def add_provider_instance(env, home, *, apply=False):
+    """Add this folder's Orchestrator instance to T3, or correct it. Without `apply`, only say what would change.
+
+    T3 watches its settings file, so an open T3 takes the change over by itself.
+    """
     path = env.t3_settings
     manual = "Or add it yourself in T3: Settings, then Providers (use “Copy the values”)."
     try:
@@ -2146,14 +2154,12 @@ def add_provider_instance(env, home, profile, *, apply=False):
     except (OSError, ValueError, AttributeError):
         raise SetupError(f"T3's settings could not be understood, so nothing was changed. {manual}") from None
     instance = clean_instance(env, home)  # this folder's own: another setup's instance is never touched
-    if instance in instances:
+    if provider_state(env, home) == "ready":
         raise SetupError(f"T3 already has an instance called {instance}. Nothing was changed.")
-    entry = provider_entry(home, profile, instance)
-    change = (f"Add one provider instance, “{entry['displayName']}” ({instance}), to {path}.\n"
-              "Nothing else in T3 changes, and a copy of the file is kept beside it.\n"
-              "Close T3 before you confirm, and start it again afterwards: an open T3 may not see the change, "
-              "or may write its own settings back over it.\n\n"
-              + json.dumps({instance: entry}, indent=2))
+    entry = provider_entry(home, instance)
+    change = (f"{'Correct' if instance in instances else 'Add'} one provider, “{entry['displayName']}” ({instance}), in "
+              f"{path}.\nIt uses the Claude sign-in you already have. Nothing else in T3 changes, and a copy of the file is "
+              "kept beside it.\n\n" + json.dumps({instance: entry}, indent=2))
     if apply:
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         _save_text(path.with_name(f"{path.name}.kazt3-{stamp}.bak"), original, "The copy of T3's settings")
@@ -2162,28 +2168,88 @@ def add_provider_instance(env, home, profile, *, apply=False):
     return change
 
 
-def register_project(env, home, *, apply=False, runner=subprocess.run):
-    """Add the home folder to T3 as a project. Without `apply`, only say what would be run."""
+def _t3_run(env, home, arguments, manual, runner, text=None):
+    """Run the t3 command about this folder. Returns what it said, or raises with its last lines."""
     command = t3_command(env)
-    manual = f"In T3 choose Add project and pick {home}."
     if not command:
         raise SetupError(f"The t3 command was not found. {manual}")
     if any(c in str(home) for c in '&|<>^%"'):  # a .cmd file would read these as instructions
         raise SetupError(f"The folder name has a character the t3 command cannot take. {manual}")
-    argv = [command, "project", "add", str(home), "--title", "KazT3"]
-    change = f"Run this, which adds one project called KazT3 to T3:\n\n{join_command(argv)}"
-    if not apply:
-        return change
     try:
-        done = runner(argv, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace",
-                      **_quiet())
+        done = runner([command, *arguments], capture_output=True, text=True, timeout=120, encoding="utf-8",
+                      errors="replace", **({"stdin": subprocess.DEVNULL} if text is None else {"input": text}), **_quiet())
     except (OSError, subprocess.SubprocessError) as exc:
         raise SetupError(f"T3 could not be run: {exc}. {manual}") from None
-    said = f"{done.stdout}\n{done.stderr}".strip()
-    if done.returncode != 0 and "already exists" not in said:
+    return done.returncode, f"{done.stdout}\n{done.stderr}".strip()
+
+
+def connection_plan(env, cfg, setup):
+    """What is still missing between this folder and T3, as [(key, what will happen)]."""
+    home, plan = Path(cfg["home"]), []
+    if not files_ready(home):
+        plan.append(("files", f"Write the Orchestrator's instructions and settings into {home}."))
+    if uses_clean_profile(cfg) and provider_state(env, home) != "ready":
+        plan.append(("provider", add_provider_instance(env, home)))
+    if not setup.get("confirmed", {}).get("project_added"):
+        plan.append(("project", f"Add {home} to T3 as a project called KazT3."))
+    return plan
+
+
+def connect(env, cfg, setup, runner=subprocess.run):
+    """Do everything of connection_plan. A second run does only what is still missing."""
+    home = Path(cfg["home"])
+    for key, _ in connection_plan(env, cfg, setup):
+        if key == "files":
+            install_instructions(home)
+        elif key == "provider":
+            instance = clean_instance(env, home)
+            add_provider_instance(env, home, apply=True)
+            # The settings name the instance this folder really has, which is not always the plain id.
+            cfg["roles"]["orchestrator"]["instanceId"] = instance
+        else:
+            register_project(env, home, runner=runner)
+            setup["confirmed"]["project_added"] = True
+
+
+def start_session(env, cfg, runner=subprocess.run):
+    """Start the Orchestrator's thread in T3 with its first message. Returns what the owner should know about it."""
+    home, role = Path(cfg["home"]), cfg["roles"]["orchestrator"]
+    manual = "Is T3 Code open? Open it and try again."
+    arguments = ["thread", "start", str(home), "-", "--title", CLEAN_NAME, "--provider", role["instanceId"],
+                 "--model", role["model"], "--json"]
+    for option in role.get("options") or []:
+        arguments += ["--option", f"{option['id']}={option['value']}"]
+    register_project(env, home, runner=runner)  # does nothing when T3 has it; it may have been removed there since
+    code, said = _t3_run(env, home, arguments, manual, runner, first_message(home, cfg))
+    try:
+        thread = json.loads(said[said.index("{"):said.rindex("}") + 1])["threadId"]
+    except (ValueError, KeyError, TypeError):
+        thread = ""
+    if code != 0 or not thread:
+        raise SetupError("T3 did not start the session: " + "\n".join(said.splitlines()[-3:]) + f"\n{manual}")
+    try:
+        shown = json.loads(_t3_run(env, home, ["thread", "show", thread, "--json"], manual, runner)[1])["thread"]
+        mode = shown.get("runtimeMode")
+    except (ValueError, KeyError, TypeError, AttributeError, SetupError):
+        mode = None  # it runs; only its access could not be read
+    if mode != "full-access":
+        return ("The session is started. Set its Permissions to Full access in T3, or it stops at every question.")
+    return "The session is started, with Full access."
+
+
+def open_in_t3(env, home, runner=subprocess.run):
+    code, said = _t3_run(env, home, ["app", str(home)], "Open T3 Code yourself.", runner)
+    if code != 0:
+        raise SetupError("T3 could not be opened from here. Open T3 Code yourself: the project is called KazT3.")
+
+
+def register_project(env, home, *, runner=subprocess.run):
+    """Add the home folder to T3 as a project."""
+    manual = f"In T3 choose Add project and pick {home}."
+    code, said = _t3_run(env, home, ["project", "add", str(home), "--title", "KazT3"], manual, runner)
+    if code != 0 and "already exists" not in said:
         tail = "\n".join(said.splitlines()[-3:])
         raise SetupError(f"T3 did not add the project: {tail}\n{manual}")
-    return said or "The project was added."
 
 
 def first_message(home, cfg):
@@ -2273,14 +2339,14 @@ def guide(env, cfg, setup, status=None):
                     ("Set up another project…", ("new", "")))]
 
     open_steps = [one for one in orchestrator_steps(env, cfg, setup)
-                  if one["state"] != "ready" and not one.get("skipped")]
+                  if one["state"] != "ready"]
     if open_steps:
         steps.append(_guide("orchestrator", "Get the Orchestrator ready", "needs_you",
                             f"{len(open_steps)} step(s) are open. Next: {open_steps[0]['title']}. "
                             f"{open_steps[0]['detail']}", ("Open the Orchestrator steps", ("setup", "orchestrator"))))
     else:
         steps.append(_guide("orchestrator", "Get the Orchestrator ready", "ready",
-                            "Its instructions, profile, T3 project and session are in place.",
+                            "It is connected to T3 and its session is started.",
                             ("Open the Orchestrator steps", ("setup", "orchestrator"))))
 
     try:
@@ -2373,30 +2439,25 @@ def guide(env, cfg, setup, status=None):
     return steps
 
 
-def _same_path(one, other):
-    def plain(path):
-        return os.path.normcase(os.path.normpath(str(path)))
-
-    return plain(one) == plain(other)
-
-
-def provider_state(env, home, profile):
-    """Of this folder's own instance in T3: "absent", "ready", or "other" when it does not use this profile
-    or cannot be understood. An instance that serves another KazT3 folder is not this folder's."""
+def provider_state(env, home):
+    """Of this folder's own instance in T3: "absent", "ready", or "other" when it is not as KazT3 makes it.
+    An instance that serves another KazT3 folder is not this folder's."""
     instance = clean_instance(env, home)
     if not any(one["id"] == instance for one in read_t3_instances(env.t3_settings)):
         return "absent"
-    try:  # only the two values that say where it points; nothing else of T3's settings is read out
-        config = json.loads(env.t3_settings.read_text(encoding="utf-8-sig"))["providerInstances"][instance]
-        config = config["config"]
-        where, arguments = str(config["homePath"]), str(config["launchArgs"])
-    except (OSError, ValueError, KeyError, TypeError):
+    try:  # only the values that say where it points; nothing else of T3's settings is read out
+        config = json.loads(env.t3_settings.read_text(encoding="utf-8-sig"))["providerInstances"][instance]["config"]
+        where, arguments = str(config.get("homePath") or ""), str(config["launchArgs"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "other"
-    return "ready" if _same_path(where, profile) and _names_home(arguments, home) else "other"
+    # An earlier version gave it a profile folder with a sign-in of its own. That still works where it was finished.
+    clean = (profile_ready(where) and (Path(where) / ".credentials.json").is_file() if where
+             else "claude-settings.json" in arguments and "--setting-sources" in arguments)
+    return "ready" if clean and _names_home(arguments, home) else "other"
 
 
 def orchestrator_ready(steps):
-    return all(step["state"] == "ready" or step.get("skipped") for step in steps)
+    return all(step["state"] == "ready" for step in steps)
 
 
 def _step(key, title, state, detail, actions=()):
@@ -2404,93 +2465,41 @@ def _step(key, title, state, detail, actions=()):
 
 
 def orchestrator_steps(env, cfg, setup):
-    """The steps of SETUP.md, each with its state and the buttons that can help."""
+    """What is left before work can start, each with its state and the buttons that do it."""
     home, confirmed = Path(cfg["home"]), setup.get("confirmed", {})
-    profile = setup.get("profile") or str(default_profile(env))
     clean = uses_clean_profile(cfg)
-    chosen = shown_name((cfg.get("roles", {}).get("orchestrator") or {}).get("instanceId") or "none")
     needed = {"python", "git", "t3"}
     missing = [i["name"] for i in prerequisites(env) if i["id"] in needed and i["state"] != "ready"]
     if clean and not env.which("claude"):
         missing.append("Claude Code")
-    steps = [_step("parts", "Programs", "needs_you" if missing else "ready",
-                   f"Missing: {', '.join(missing)}. See “Check this computer”." if missing
-                   else "Everything needed is installed.")]
-
     blocking, warnings = home_problems(home, cfg.get("project"), env)
-    steps.append(_step("home", "KazT3 folder", "needs_you" if blocking else "ready",
-                       " ".join(blocking + warnings) or f"{home} is a clean place."))
+    steps = [_step("parts", "This computer", "needs_you" if missing or blocking else "ready",
+                   " ".join([f"Missing: {', '.join(missing)}. See “Check this computer”."] * bool(missing)
+                            + blocking + warnings) or "Everything needed is installed.")]
 
-    path = home / "orchestrator.md"
+    chosen = shown_name((cfg.get("roles", {}).get("orchestrator") or {}).get("instanceId") or "none")
     try:
-        current = path.read_text(encoding="utf-8") == instructions_text(home) if path.is_file() else None
-    except (OSError, ValueError, SetupError):
-        current = False
-    state, detail = {True: ("ready", f"In place: {path}"),
-                     False: ("needs_you", "The copy is out of date. Copy it again."),
-                     None: ("not_set_up", "The Orchestrator's rules are not in the folder yet.")}[current]
-    steps.append(_step("instructions", "Orchestrator instructions", state, detail,
-                       [("copy_instructions", "Copy into the folder")]))
-
-    if clean:
-        if profile_ready(profile):
-            state, detail, actions = "ready", f"Profile folder: {profile}.", []
-        elif (Path(profile) / "settings.json").is_file():
-            state, actions = "needs_you", []
-            detail = (f"{profile} holds a settings file without the protections KazT3 needs. Choose a new, empty "
-                      "folder above.")
-        else:
-            state, actions = "not_set_up", [("create_profile", "Create the profile")]
-            detail = f"Profile folder: {profile}."
-        steps.append(_step("profile", "Clean profile", state,
-                           detail + " It keeps your personal memory and instruction files away from the "
-                                    "Orchestrator.", actions))
-        signed = ((Path(profile) / ".credentials.json").is_file()
-                  or confirmed.get("signed_in") in (True, str(profile)))
-        steps.append(_step("signin", "Sign in (only you can)", "ready" if signed else "needs_you",
-                           "Signed in." if signed else
-                           "Copy the command, run it in a PowerShell window, sign in in the browser, then close "
-                           "that window.", [] if signed else [("copy_signin", "Copy the sign-in command"),
-                                                              ("confirm:signed_in", "I have signed in")]))
-        present = provider_state(env, home, profile)
-        shown = clean_name(clean_instance(env, home), home)
-        steps.append(_step("provider", "Orchestrator provider in T3",
-                           {"ready": "ready", "other": "needs_you", "absent": "not_set_up"}[present],
-                           {"ready": f"T3 has the “{shown}” instance, pointing at this setup.",
-                            "other": f"T3 has a “{shown}” instance for this KazT3 folder, but it does not use "
-                                     "this profile folder. In T3 (Settings, then Providers) correct it with the "
-                                     "copied values, or remove it there and add it again here.",
-                            "absent": "T3 needs one extra Claude instance that uses the clean profile. Every KazT3 "
-                                      "folder has its own, so another setup's instance stays as it is. You see "
-                                      "the exact change before anything is written."}[present],
-                           {"ready": [], "other": [("copy_provider", "Copy the values")],
-                            "absent": [("add_provider", "Add it to T3…"), ("copy_provider", "Copy the values")]}
-                           [present]))
-    else:
-        skipped = _step("profile", "Clean profile", "not_set_up",
-                        f"Skipped: the Orchestrator uses “{chosen}”, an instance you already have, so your personal "
-                        "instruction files and memory can reach it. To use a clean profile, choose "
-                        f"{shown_name(CLEAN_INSTANCE)} for the Orchestrator on the Workers step.")
-        steps.append({**skipped, "skipped": True})
-
-    added = confirmed.get("project_added")
-    steps.append(_step("project", "KazT3 folder as a T3 project", "ready" if added else "needs_you",
-                       f"T3 must list {home} as a project.",
-                       [("add_project", "Add it to T3…"), ("confirm:project_added", "I added it myself")]))
-    steps.append(_step("project_settings", "Project settings in T3",
-                       "ready" if confirmed.get("project_settings") else "needs_you",
-                       "In T3, open this project's settings. Leave on only the providers you chose here, turn off "
-                       "skills and MCP servers the work does not need, and keep “Continue threads after restarts” "
-                       "on (Settings, then Maintenance).", [("confirm:project_settings", "Done")]))
-    model = clean_name(clean_instance(env, home), home) if clean else chosen
-    steps.append(_step("session", "Start the Orchestrator session (only you can)",
-                       "ready" if confirmed.get("session") else "needs_you",
-                       f"New thread in the KazT3 project (not a new worktree). Model: {model}. Permissions: Full "
-                       "access. Full access lets the Orchestrator and every worker reach anything your Windows "
-                       "account can; KazT3 controls what is accepted, not what a worker can touch.",
-                       [("confirm:session", "I started it")]))
-    steps.append(_step("message", "First message", "ready" if confirmed.get("message") else "needs_you",
-                       "Send it first and read the answer: it should list no personal instructions or memory. "
-                       "Then say “Start”, or “Run until blocked”.",
-                       [("copy_message", "Copy the message"), ("confirm:message", "The answer looked right")]))
+        left = [key for key, _ in connection_plan(env, cfg, setup)]
+        problem = ""
+    except SetupError as exc:
+        left, problem = ["provider"], str(exc)
+    words = {"files": "its instructions", "provider": "its provider in T3", "project": "the KazT3 project in T3"}
+    uses = ("The Orchestrator uses the Claude sign-in you already have." if clean else
+            f"The Orchestrator uses “{chosen}” as it is, so your personal instruction files and memory reach it. "
+            f"{shown_name(CLEAN_INSTANCE)} on the Workers step keeps them out.")
+    steps.append(_step("connect", "Connect to T3", "needs_you" if left else "ready",
+                       problem or (f"One button does it all: {', '.join(words[key] for key in left)}. You see what "
+                                   f"will change first, and T3 can stay open. {uses}" if left else f"Done. {uses}"),
+                       ([("connect", "Set it up for me…")] if left else [])
+                       + ([("copy_provider", "Copy the values")] if problem else [])))
+    begun = bool(confirmed.get("session"))
+    again = [("open_t3", "Open T3"), ("start_session", "Start a new session…")]
+    first = [("start_session", "Start the Orchestrator…"), ("confirm:session", "I started it myself"),
+             ("copy_message", "Copy the first message")]
+    steps.append(_step("session", "Start the Orchestrator", "ready" if begun else "needs_you",
+                       "It is a session in the KazT3 project in T3. Read its first answer: it should name no personal "
+                       "instructions or memory. Then write “Start”, or “Run until blocked”." if begun else
+                       "Comes after “Connect to T3”." if left else
+                       "Opens a session in T3 and sends its first message. T3 Code must be open.",
+                       again if begun and not left else first if not left else []))
     return steps
