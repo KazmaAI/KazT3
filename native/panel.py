@@ -642,7 +642,8 @@ class HomeSection(Section):
 class TestsSection(Section):
     def build(self, parent):
         heading(parent, "How to test your project",
-                "Read from your project, then confirmed by you. KazT3 runs exactly these commands on every change. "
+                "KazT3 has no tests of its own: use the ones your project uses. What it found is shown here, first of all "
+                "your project's own check before a push. It runs exactly these commands on every change. "
                 "{python} stands for the Python that runs KazT3.")
         subheading(parent, "Test commands", "Name, command, and the most seconds it may take.")
         self.table = ttk.Frame(parent)
