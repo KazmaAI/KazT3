@@ -165,9 +165,13 @@ the Overview or Reliability tab and then tell the Orchestrator so that it carrie
 
 ### When a worker takes too long
 
-Each role has a time limit. A late worker is shown on the Overview. The Orchestrator cannot wake
-itself for a worker that hangs: if nothing happens for longer than the limit, ask it for
-**Status**.
+Each role has a time limit. It is a reminder and stops no work: a late worker is shown on the
+Overview and goes on. The Orchestrator is told to leave it alone until twice the limit, and after
+that for as long as files in its copy change or its thread shows something new. Only then does it
+count as stuck and is started again. BUILD goes on from the files it had; a reviewer starts anew.
+
+The Orchestrator cannot wake itself for a worker that hangs: if nothing happens for much longer
+than the limit, ask it for **Status**.
 
 ## Verified is not done
 

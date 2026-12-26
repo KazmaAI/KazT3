@@ -1383,9 +1383,38 @@ class Workers(Case):
         answer = self.kaz("overdue")
         self.assertEqual([(r["run"], r["worker_ref"], r["stage"]) for r in answer["overdue"]], [(self.run_id, "task-1", "build")])
         self.assertIn("kaz failed", answer["next"])
+        self.assertIn("late is not stuck", answer["next"])
+        self.assertEqual(answer["overdue"][0]["advice"], "wait")  # its files were made just now
         self.assertEqual(len(self.kaz("status")["overdue"]), 1)
         self.failed("timed out")
         self.assertEqual(self.kaz("overdue")["overdue"], [])
+
+    def test_a_late_worker_is_left_alone_until_it_is_silent(self):
+        import workers
+        folder = self.home / "late copy"
+        (folder / "deep").mkdir(parents=True)
+        file = folder / "deep" / "a.txt"
+        file.write_text("x", encoding="utf-8")
+        worker = {"timeout": "20 minutes", "folder": str(folder)}
+
+        def silent_for(minutes):
+            then = time.time() - minutes * 60
+            for path in (file, file.parent, folder):
+                os.utime(path, (then, then))
+        silent_for(60)
+        self.assertEqual(workers.late_advice(worker, 39), {"advice": "wait"})
+        self.assertEqual(workers.late_advice(worker, 40), {"advice": "look", "last_file_change_minutes_ago": 60})
+        silent_for(5)
+        self.assertEqual(workers.late_advice(worker, 400), {"advice": "wait", "last_file_change_minutes_ago": 5})
+        self.assertEqual(workers.late_advice({"timeout": "20 minutes"}, 39), {"advice": "wait"})  # nothing to look at
+        self.assertEqual(workers.late_advice({"timeout": "20 minutes"}, 40), {"advice": "look"})
+
+    def test_build_goes_on_from_its_files_after_it_was_stuck(self):
+        self.prepare()
+        self.sent("task-1")
+        self.edit("half_done.txt", "half")
+        self.assertEqual(self.failed("timed out")["stage"], "build")
+        self.assertEqual((self.build / "half_done.txt").read_text(encoding="utf-8"), "half")
 
     def test_the_worker_of_a_command_module(self):
         """A scout run is kept as events, not in the table of runs. Nothing here may trip over it."""

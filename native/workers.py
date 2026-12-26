@@ -7,6 +7,7 @@ one command; see "Command modules" there.
 """
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -117,15 +118,44 @@ def late_report(role, worker):
     return f"{role.upper()} took {minutes} minutes; its limit is {worker['timeout']}." if over_time(worker, minutes) else ""
 
 
+QUIET = 15  # minutes without a changed file before a late worker may be taken for stuck
+
+
+def quiet_minutes(folder):
+    """Minutes since anything changed in a worker's folder, or None when that cannot be told."""
+    newest = 0
+    for place, _, names in os.walk(folder or ""):  # an unreadable folder is left out
+        for path in (place, *(os.path.join(place, name) for name in names)):
+            try:
+                newest = max(newest, os.lstat(path).st_mtime)
+            except OSError:
+                pass  # removed while this looked
+    return max(0, int((datetime.now(timezone.utc).timestamp() - newest) // 60)) if newest else None
+
+
+def late_advice(worker, minutes):
+    """Whether a late worker must be left alone. The limit is a reminder: being late alone never ends one.
+
+    It is left alone until twice its limit, and after that for as long as files in its folder change.
+    """
+    if minutes * 60 < 2 * kaz.seconds(worker["timeout"]):
+        return {"advice": "wait"}  # without reading its folder, which can be large
+    quiet = quiet_minutes(worker.get("folder"))
+    if quiet is None:
+        return {"advice": "look"}
+    return {"advice": "wait" if quiet < QUIET else "look", "last_file_change_minutes_ago": quiet}
+
+
 def overdue(record):
-    """Workers that are still out although their role's time is over. Nothing else enforces it."""
+    """Workers that are still out although their role's time is over. Nothing stops them for that."""
     out = [({"task": state["task"]["id"], "title": state["task"]["title"], "rev": state["task"]["rev"], "run": state["run"],
              "stage": state["stage"]}, state["worker"]) for state in record.runs()
            if state["stage"] in kaz.WORKING and state["worker"]]
     out += [({"task": role.upper(), "run": run_id, "stage": role}, worker)
             for (role, run_id), worker in kaz.module_workers(record).items()]
-    return [row | {"worker_ref": worker["ref"], "minutes": spent(worker)["minutes"], "timeout": worker["timeout"]}
-            for row, worker in out if over_time(worker, spent(worker).get("minutes", 0))]
+    late = [(row, worker, spent(worker).get("minutes", 0)) for row, worker in out]
+    return [row | {"worker_ref": worker["ref"], "minutes": minutes, "timeout": worker["timeout"], **late_advice(worker, minutes)}
+            for row, worker, minutes in late if over_time(worker, minutes)]
 
 
 def late_note(rows):

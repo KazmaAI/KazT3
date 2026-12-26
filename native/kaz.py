@@ -1933,8 +1933,9 @@ def overdue(record):
     return {"overdue": late, "outcome": f"{len(late)} worker(s) are over their time.", "late": workers.late_note(late),
             "who_next": "orchestrator",
             "next": "Look at each worker by its worker_ref. If it has ended, run kaz gate (stage build), kaz verdict (stage check or "
-                    "audit) or kaz scout-review (stage scout). If it hangs, cancel it, then run: kaz failed --run RUN --role STAGE "
-                    "--reason \"timed out\""}
+                    "audit) or kaz scout-review (stage scout). If it still runs and its advice is wait, leave it alone: late is not "
+                    "stuck. If its advice is look, read its thread. Only if nothing new happened there either, cancel it, then run: "
+                    "kaz failed --run RUN --role STAGE --reason \"timed out\""}
 
 
 # ---------------------------------------------------------------- gate

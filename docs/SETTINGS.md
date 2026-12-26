@@ -32,7 +32,7 @@ window also saves an `orchestrator` entry, which it uses to set up the session i
 | `driver` | none | the kind of provider. Two T3 providers with the same `driver` count as one provider |
 | `options` | none | choices the provider offers, such as `[{"id": "reasoningEffort", "value": "medium"}]` |
 | `runtimeMode` | `full-access` | the access T3 gives it. With any other value a worker can stop at a question nobody is there to answer |
-| `timeout` | 45 minutes for BUILD and SCOUT, 20 for CHECK and AUDIT | after this the worker is shown as late. Written like `"1 hour 30 minutes"` |
+| `timeout` | 45 minutes for BUILD and SCOUT, 20 for CHECK and AUDIT | a reminder: after this the worker is shown as late, but it goes on. See [below](#when-a-worker-is-late). Written like `"1 hour 30 minutes"` |
 
 - BUILD and CHECK must be different providers. So must BUILD and AUDIT, unless `audit` is `never`.
 - Without its own entry, AUDIT and SCOUT use CHECK's provider and model.
@@ -40,6 +40,20 @@ window also saves an `orchestrator` entry, which it uses to set up the session i
 | Setting | Default | What it does | Window |
 |---|---|---|---|
 | `audit` | `risk` | when AUDIT looks: `risk` (risky work only), `always`, or `never` (only when you ask) | Workers |
+
+### When a worker is late
+
+The time limit stops nothing. A late worker goes on, and what it hands in counts as always. `overdue`
+gives each late worker an advice, which the Orchestrator follows:
+
+- `wait`: it is not yet at twice its limit, or a file in its copy changed in the last 15 minutes. It
+  is left alone.
+- `look`: neither is so. The Orchestrator reads its thread, and only if nothing new happened there
+  either does it cancel the worker and start the role again. BUILD goes on from the files it had; a
+  reviewer starts anew. This counts as one of the task's starts (`limits.starts`).
+
+The seconds of a test command under **Tests** are different: a command that takes longer is stopped
+and counts as failed. Give it plenty.
 
 ## Tests
 
