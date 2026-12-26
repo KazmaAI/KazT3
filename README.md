@@ -1,5 +1,10 @@
 # KazT3
 
+> **PARKED since 27 December 2026.** The results of the first real trial were not good enough, so nobody
+> works on KazT3 now. `main` holds the last finished version, and all merged work is in it. One draft is
+> open and not finished: [#11](https://github.com/Mubder/KazT3/pull/11), a prompt that fits KazT3 to a
+> project. Work starts again only when the owner says so.
+
 **Give it your task list. It works through it with several AI workers, checks every change, and asks
 you only when it needs you.**
 
