@@ -2754,9 +2754,63 @@ def touches_in_open_runs(settings):
                 for e in record.events(kinds=("hold",)) if e["data"].get("project_touched") and e["run"] in watched]
 
 
+# What projects call the one command that must pass before a push, the best name first. Only names that cannot mean
+# anything else, such as a script that validates data: what is found takes the place of the usual test commands.
+OWN_CHECK = ("prepush", "pre-push", "pre_push", "ci")
+
+
+def own_python(root):
+    """The Python of the project's own environment, or the one that runs KazT3."""
+    for name in (".venv", "venv"):
+        for place in ("Scripts/python.exe", "bin/python"):
+            if (root / name / place).is_file():
+                return (root / name / place).as_posix()
+    return "{python}"
+
+
+def shell():
+    """The shell for .sh files. On Windows the one that comes with Git: `bash` alone may start another system."""
+    found = Path(shutil.which("git") or "").parent.parent / "bin" / "bash.exe"
+    return found.as_posix() if os.name == "nt" and found.is_file() else "bash"
+
+
+def own_check(root, text, scripts, tool):
+    """(name, command) of the check that the project itself runs before a push, or None.
+
+    Whoever wrote it knows better than any guess what a change must pass. `text` reads a file of the project,
+    `scripts` are those of its package.json and `tool` is what runs them.
+    """
+    runners = {".py": [own_python(root)], ".sh": [shell()], ".js": ["node"], ".mjs": ["node"],
+               ".ps1": ["powershell" if os.name == "nt" else "pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]}
+    for name in OWN_CHECK:
+        for folder in ("scripts/", "script/", "tools/", "bin/", ""):
+            for ending, runner in runners.items():
+                path = folder + name + ending
+                if (root / path).is_file():
+                    # Without it such a command compares with a branch, and the clean copy has none.
+                    base = ["--base", "{base}"] if re.search(r"""["'\s]--base\b""", text(path)) else []
+                    return path, [*runner, path, *base]
+    for name in OWN_CHECK:
+        if scripts.get(name):
+            return f"{tool} run {name}", [tool, "run", name]
+    for file, runner in (("Makefile", "make"), ("justfile", "just")):
+        for name in OWN_CHECK:
+            if re.search(rf"(?m)^{name}\s*:(?!=)", text(file)):
+                return f"{runner} {name}", [runner, name]
+    # A hook of one plain command is that command. Anything longer is run as the script that it is.
+    hook = ".husky/pre-push"
+    lines = [line.strip() for line in text(hook).splitlines() if line.strip() and not re.match(r"\s*(#|\. )", line)]
+    if len(lines) == 1 and not re.search(r"""[|&;<>$`"'\\(){}*?~=]""", lines[0]):
+        return lines[0], lines[0].split()
+    return (hook, [shell(), hook]) if lines else None
+
+
 def detect(project):
     """Propose test commands by reading the project. Run at setup on the trusted branch;
-    the owner confirms the result in settings. Never run on a worker's copy."""
+    the owner confirms the result in settings. Never run on a worker's copy.
+
+    The project's own check before a push comes first. The usual commands of its tools are only
+    proposed when it has none."""
     root = Path(project)
     require(root.is_dir(), "Project folder does not exist")
 
@@ -2766,29 +2820,30 @@ def detect(project):
         except OSError:
             return ""
 
-    checks, regression, test_paths, notes = [], None, [], []
+    checks, regression, test_paths, notes, python = [], None, [], [], own_python(root)
     py_files = ["pyproject.toml", "pytest.ini", "tox.ini", "setup.cfg", "setup.py", "requirements.txt"]
     if any((root / n).exists() for n in py_files):
         uses_pytest = (root / "pytest.ini").exists() or (root / "conftest.py").exists() or any(
             "pytest" in text(n) for n in py_files)
         if uses_pytest:
-            checks.append({"name": "pytest", "argv": ["{python}", "-m", "pytest", "-q"], "timeout": 1800})
+            checks.append({"name": "pytest", "argv": [python, "-m", "pytest", "-q"], "timeout": 1800})
             # pytest ends with 1 when tests failed; 2 and above mean it could not collect or run them.
-            regression = {"argv": ["{python}", "-m", "pytest", "-q", "{tests}"], "timeout": 600, "fail_codes": [1]}
+            regression = {"argv": [python, "-m", "pytest", "-q", "{tests}"], "timeout": 600, "fail_codes": [1]}
         else:
-            checks.append({"name": "unittest", "argv": ["{python}", "-m", "unittest", "discover"], "timeout": 1800})
-            regression = {"argv": ["{python}", "-m", "unittest", "{tests}"], "timeout": 600}
+            checks.append({"name": "unittest", "argv": [python, "-m", "unittest", "discover"], "timeout": 1800})
+            regression = {"argv": [python, "-m", "unittest", "{tests}"], "timeout": 600}
         test_paths += ["tests/", "test/", "**/test_*.py", "**/*_test.py", "test_*.py"]
-        notes.append("{python} is the interpreter that runs KazT3. If the project needs its own environment, "
-                     "replace it with that environment's python.")
+        if python == "{python}":
+            notes.append("{python} is the interpreter that runs KazT3. If the project needs its own environment, "
+                         "replace it with that environment's python.")
+    scripts = {}
+    tool = ("pnpm" if (root / "pnpm-lock.yaml").exists() else "yarn" if (root / "yarn.lock").exists()
+            else "bun" if (root / "bun.lockb").exists() or (root / "bun.lock").exists() else "npm")
     if (root / "package.json").exists():
-        try:
-            script = json.loads(text("package.json")).get("scripts", {}).get("test", "")
-        except ValueError:
-            script = ""
+        with contextlib.suppress(ValueError, AttributeError):
+            scripts = dict(json.loads(text("package.json")).get("scripts") or {})
+        script = str(scripts.get("test") or "")
         if script and "no test specified" not in script:
-            tool = ("pnpm" if (root / "pnpm-lock.yaml").exists() else "yarn" if (root / "yarn.lock").exists()
-                    else "bun" if (root / "bun.lockb").exists() or (root / "bun.lock").exists() else "npm")
             checks.append({"name": tool + " test", "argv": [tool, "test"], "timeout": 1800})
             if regression is None:
                 regression = {"argv": [tool, "test", "--", "{tests}"], "timeout": 600}
@@ -2802,6 +2857,23 @@ def detect(project):
         test_paths += ["**/*_test.go", "*_test.go"]
     if not checks and re.search(r"(?m)^test:", text("Makefile")):
         checks.append({"name": "make test", "argv": ["make", "test"], "timeout": 1800})
+    own = own_check(root, text, scripts, tool)
+    if own:
+        name, argv = own
+        usual = ", ".join(item["name"] for item in checks)
+        checks = [{"name": name, "argv": argv, "timeout": 1800}]
+        notes.insert(0, f"The project has a check of its own for before a push: {name}. It is proposed"
+                        + (f" instead of the usual {usual}." if usual else "."))
+        if "--base" not in argv:
+            notes.append("It runs on a copy without branches. If it compares with a branch such as origin/main, give it "
+                         "{base} there instead.")
+    elif (root / ".pre-commit-config.yaml").exists():
+        checks.append({"name": "pre-commit", "argv": ["pre-commit", "run", "--from-ref", "{base}", "--to-ref", "HEAD"],
+                       "timeout": 900})
+        notes.append("The project's own pre-commit rules are among the checks. The program pre-commit must be installed.")
+    for name in ("lefthook.yml", "lefthook.yaml", ".lefthook.yml"):
+        if not own and (root / name).exists():
+            notes.append(f"{name} says what the project runs before a push. Enter those commands here.")
     hints = []
     for flow in sorted((root / ".github" / "workflows").glob("*.y*ml")) if (root / ".github/workflows").is_dir() else []:
         for line in flow.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -2809,7 +2881,7 @@ def detect(project):
             if found and re.search(r"test|pytest|lint|check|tsc|ruff|mypy", found.group(1), re.I):
                 hints.append(f"{flow.name}: {found.group(1).strip()[:160]}")
     if not checks:
-        notes.append("No test command was recognised. Enter it by hand.")
+        notes.append("No test command was recognised. Enter the one that the project's own rules or CI use.")
     return {"checks": checks, "regression": regression, "test_paths": sorted(set(test_paths)),
             "ci_hints": hints[:40], "notes": notes}
 

@@ -37,7 +37,7 @@ These change neither your list nor your work.
 | `clean --dry-run` | which working copies could be deleted |
 | `check` | whether the settings and the list are valid |
 | `doctor` | the health check: Git, folders, programs, switches |
-| `detect --project PATH` | test commands proposed for a project. Needs no settings |
+| `detect --project PATH` | the checks proposed for a project: its own check before a push if it has one, else the usual commands of its tools. Needs no settings |
 
 Dates are written `2027-01-15`.
 

@@ -57,6 +57,10 @@ and counts as failed. Give it plenty.
 
 ## Tests
 
+KazT3 has no tests of its own. Use what your project already has: the check it runs before a push, or the commands
+of its CI. Setup looks for that check first (a `prepush` or `ci` script, `make` or `just` target, or a husky hook),
+and proposes the usual commands of your tools only when there is none. After that, your project's CI judges the pull request.
+
 | Setting | Default | What it does | Window |
 |---|---|---|---|
 | `checks` | none | commands every change must pass. See below | Tests |

@@ -2807,6 +2807,52 @@ class Setup(Case):
         self.assertIn("{tests}", found["regression"]["argv"])
         self.assertEqual(found["ci_hints"], ["ci.yml: pnpm lint"])
 
+    # ------------------------------------------------------------ the project's own check comes first
+
+    def detected(self, **files):
+        root = self.root / f"other-{len(list(self.root.iterdir()))}"
+        for name, body in files.items():
+            write(root / name, body)
+        return kaz.detect(root)
+
+    def only(self, found):
+        self.assertEqual(len(found["checks"]), 1, found)
+        return found["checks"][0]["argv"]
+
+    def test_the_projects_own_check_replaces_the_usual_commands(self):
+        found = self.detected(**{"pytest.ini": "", "scripts/prepush.py": "ap.add_argument('--base')\n"})
+        self.assertEqual(self.only(found), ["{python}", "scripts/prepush.py", "--base", "{base}"])
+        self.assertIn("instead of the usual pytest", found["notes"][0])
+        self.assertEqual(found["regression"]["argv"][-1], "{tests}")
+        self.assertEqual(self.only(self.detected(**{"scripts/prepush.py": "--basement"})), ["{python}", "scripts/prepush.py"])
+
+    def test_where_a_project_can_keep_its_own_check(self):
+        package = json.dumps({"scripts": {"test": "vitest", "ci": "npm run lint && vitest", "prepush": "vitest run"}})
+        for files, argv in (
+                ({"package.json": package, "yarn.lock": ""}, ["yarn", "run", "prepush"]),
+                ({"Makefile": "test:\n\tx\nci: test\n"}, ["make", "ci"]),
+                ({"justfile": "pre-push:\n  x\n"}, ["just", "pre-push"]),
+                ({".husky/pre-push": "#!/bin/sh\n. \"$(dirname \"$0\")/_/husky.sh\"\n\nnpm run lint\n"}, ["npm", "run", "lint"]),
+                ({".husky/pre-push": "npm test && npm run lint\n"}, [kaz.shell(), ".husky/pre-push"]),
+                ({"script/ci.sh": "x"}, [kaz.shell(), "script/ci.sh"])):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.only(self.detected(**files)), argv)
+
+    def test_what_is_no_check_of_its_own(self):
+        found = self.detected(**{"Makefile": "ci := yes\ntest:\n\tx\n", "package.json": "[1]", "ci/readme.md": "x",
+                                 "scripts/validate.py": "x"})
+        self.assertEqual(self.only(found), ["make", "test"])
+
+    def test_pre_commit_rules_stand_beside_the_tests(self):
+        found = self.detected(**{"pytest.ini": "", ".pre-commit-config.yaml": "repos: []\n"})
+        self.assertEqual([one["name"] for one in found["checks"]], ["pytest", "pre-commit"])
+        self.assertIn("{base}", found["checks"][1]["argv"])
+
+    def test_the_projects_own_python_is_used(self):
+        found = self.detected(**{"pytest.ini": "", ".venv/bin/python": ""})
+        self.assertTrue(self.only(found)[0].endswith("/.venv/bin/python"), found)
+        self.assertNotIn("{python}", " ".join(found["notes"]))
+
 
 LINE = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} pid \d+ +(\d+|-) ms  (start|end|git|gh|command|error) +"
 
