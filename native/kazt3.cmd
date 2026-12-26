@@ -31,7 +31,21 @@ goto found
 :python_is_old
 python -I -c "pass" >nul 2>nul
 if not errorlevel 1 set "OLD=python"
+
+rem A program that starts this file can hand it a short PATH. Python's own launcher is then still in one of two places.
+call :try_place "%LOCALAPPDATA%\Programs\Python\Launcher"
+if defined PY goto found
+call :try_place "%SystemRoot%"
+if defined PY goto found
 goto no_python
+
+:try_place
+if not exist "%~1\py.exe" exit /b 0
+"%~1\py.exe" -3 -I "%HERE%minimum.py" >nul 2>nul
+if errorlevel 1 exit /b 0
+set PY="%~1\py.exe" -3
+if exist "%~1\pyw.exe" set PYW="%~1\pyw.exe" -3
+exit /b 0
 
 :found
 if "%~1"=="" goto window

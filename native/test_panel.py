@@ -469,6 +469,18 @@ class ComputerTests(Case):
         self.assertNotRegex((HERE / "kazt3.cmd").read_text(encoding="ascii"), r"%(PY|OLD)% -c ")
 
     @unittest.skipUnless(os.name == "nt", "the launcher is for Windows")
+    def test_the_launcher_finds_python_when_it_is_started_with_a_short_path(self):
+        system = Path(os.environ["SystemRoot"])
+        places = [Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Python" / "Launcher", system]
+        if not any((place / "py.exe").is_file() for place in places):
+            self.skipTest("this computer has no Python launcher in a usual place")
+        done = subprocess.run([str(system / "System32" / "cmd.exe"), "/c", str(HERE / "kazt3.cmd"), "--help"],
+                              capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                              env={**os.environ, "PATH": str(system / "System32")})
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("usage: kaz", done.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "the launcher is for Windows")
     def test_the_launcher_says_in_one_sentence_that_python_is_too_old(self):
         shutil.copy2(HERE / "kazt3.cmd", self.root)
         rule = (HERE / "minimum.py").read_text(encoding="utf-8")
