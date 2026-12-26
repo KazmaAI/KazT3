@@ -64,7 +64,9 @@ flowchart TD
    - it stays in the task's areas and changes no protected file;
    - it deletes no test, brings no links or nested repositories, and no word you forbade;
    - for a fix, if you set a command for single tests, its new test fails on the old code and passes on the new;
-   - your test commands pass, run on a clean copy that holds only what is in the commit.
+   - your test commands pass, run on a clean copy that holds only what is in the commit. The copy is a Git
+     repository with your project's history, so a command may ask Git what changed since `{base}`. A command that
+     fails in the same way without the change is not BUILD's fault: the task is parked and you are asked.
 4. **Review.** CHECK gets that exact commit in a copy of its own and answers `PASS`, `FIX` or `HOLD`.
    It is told what the helper proved and what BUILD said it could not test, but not BUILD's own
    description of its work. AUDIT works the same way.

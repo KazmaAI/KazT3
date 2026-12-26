@@ -71,7 +71,7 @@ and counts as failed. Give it plenty.
 | Part | Default | Meaning |
 |---|---|---|
 | `name` | required | the name shown in results |
-| `argv` | required | the command as a list, one item for each word. `{python}` stands for the Python that runs KazT3 |
+| `argv` | required | the command as a list, one item for each word. `{python}` stands for the Python that runs KazT3, `{base}` for the commit the work started from |
 | `timeout` | 900 | seconds. The window writes 1800 unless you change it |
 | `paths` | none | run this check only when the change touches one of these folders or patterns. File only, and lost if you rename the check in the window |
 

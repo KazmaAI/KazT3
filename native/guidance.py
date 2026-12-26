@@ -210,6 +210,9 @@ def recommend(state):
         return ("accept", "If the points are fine as they are, accept them; otherwise answer them and let BUILD continue.")
     if why == "size":
         return "drop", "Drop it and split the task into smaller ones. Continue only after raising the limit in the settings."
+    if why == "check":
+        return "continue", ("Nothing is wrong with the work as far as KazT3 can tell. Repair the check in Settings, Tests, or what it needs, "
+                            "then continue: the same work is checked again. If the task is meant to repair exactly this, continue too.")
     if why == "blocked":
         return "continue", "Answer what BUILD asks or recommends, in one sentence, and let it continue."
     return "continue", "Look at why the worker does not finish, then let it try again."

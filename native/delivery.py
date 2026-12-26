@@ -314,7 +314,7 @@ def check_together(settings, chosen, repo, base, chain):
 
     def failure(commit):
         if commit not in results:
-            results[commit] = run_on_clean_copy(settings, repo, commit, specs)
+            results[commit] = run_on_clean_copy(settings, repo, commit, specs, base)
         return results[commit]
 
     while chain and failure(chain[-1]["commit"]):
@@ -330,7 +330,7 @@ def check_together(settings, chosen, repo, base, chain):
     return chain, left, bool(chain)
 
 
-def run_on_clean_copy(settings, repo, commit, specs):
+def run_on_clean_copy(settings, repo, commit, specs, base):
     """Run commands on a clean copy of a commit. What went wrong with the first that fails, or an empty text.
 
     One command, or a list of them. One of the project's own checks has a name and is given 900 seconds
@@ -338,9 +338,9 @@ def run_on_clean_copy(settings, repo, commit, specs):
     """
     scratch = kaz.work_folder(settings, f"batch-{secrets.token_hex(3)}")
     try:
-        repo.export(commit, scratch / "copy", scratch / "index")
+        repo.export_with_history(commit, scratch / "copy", scratch / "index")
         for spec in [specs] if isinstance(specs, dict) else specs:
-            code, out = kaz.run_command(kaz.expand(spec["argv"]), scratch / "copy",
+            code, out = kaz.run_command(kaz.expand(spec["argv"], base=base), scratch / "copy",
                                         spec.get("timeout", 900 if spec.get("name") else 1800), settings)
             if code != 0:
                 named = f"Check \"{spec['name']}\": " if spec.get("name") else ""
