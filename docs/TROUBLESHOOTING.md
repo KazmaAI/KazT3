@@ -20,13 +20,13 @@ First, two quick looks:
 
 | You see | Do this |
 |---|---|
-| "Claude could not authenticate" | The Orchestrator's own profile is not signed in. **Setup → Orchestrator** shows the sign-in step. If it says you are already signed in, the sign-in has expired: run the command below this table |
-| It does not know its job, or the window says its instructions are out of date | **Setup → Orchestrator**, copy the instructions again, then start a new session |
+| "Claude could not authenticate" | Your Claude sign-in has expired. Run `claude auth login` in a terminal, then try again. If your setup is from an earlier version and has a profile folder of its own, run the command below this table |
+| It does not know its job, or the window says its instructions are out of date | **Setup → Orchestrator**, press **Set it up for me**, then start a new session |
 | It stops at permission questions | Start the session with Full access. The workers need it too: **Settings → Workers** |
 | It has been silent for a long time | Ask it for **Status**. Nothing wakes it when a worker hangs |
 | The session is lost or too long | Start a new one in the same T3 project. It takes over from the record |
 
-To sign the Orchestrator in again, with your own profile folder (it is shown in **Setup → Orchestrator**):
+Only for a setup of an earlier version, with its profile folder (**Settings → Files and removal** shows it):
 
 ```powershell
 $env:CLAUDE_CONFIG_DIR = "<profile folder>"; claude auth login

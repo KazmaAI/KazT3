@@ -828,9 +828,9 @@ class WorkersSection(Section):
         self.message = label(parent, "")
         self.message.pack(fill="x", pady=(16, 4))
         label(parent, "With any access other than Full access, a worker nobody is watching can stop at a permission "
-                      f"question.\n“{logic.shown_name(logic.CLEAN_INSTANCE)}” is a separate, clean Claude profile for the "
-                      "Orchestrator; the Orchestrator step sets it up, with an instance of its own in T3 for "
-                      "each KazT3 folder.", "Muted.TLabel").pack(fill="x")
+                      f"question.\n“{logic.shown_name(logic.CLEAN_INSTANCE)}” is Claude for the Orchestrator, without your "
+                      "personal instructions and memory. It uses the Claude sign-in you already have; the last step "
+                      "adds it to T3.", "Muted.TLabel").pack(fill="x")
         self.collect()
         self.validate()
 
@@ -1429,18 +1429,7 @@ class ListSection(Section):
 class OrchestratorSection(Section):
     def build(self, parent):
         heading(parent, "The Orchestrator",
-                "One AI session in T3 that passes work to the others. These are its setup steps: the buttons do "
-                "what can be done safely from here, and each change to T3 is shown to you before it happens.")
-        if logic.uses_clean_profile(self.cfg):
-            line = row(parent)
-            ttk.Label(line, text="Profile folder", style="Muted.TLabel").pack(side="left", padx=(0, 8))
-            self.profile = ttk.Entry(line)
-            self.profile.pack(side="left", fill="x", expand=True, padx=(0, 8))
-            self.profile.insert(0, self.setup["profile"] or str(logic.default_profile(self.app.env)))
-            self.profile.bind("<FocusOut>", lambda e: self.keep_profile())
-            button(line, "Browse…", self.browse)
-        else:
-            self.profile = None
+                "One AI session in T3 that passes work to the others. You talk to it; the buttons do the rest.")
         self.list = ttk.Frame(parent)
         self.list.pack(fill="x")
         button(row(parent, pady=(10, 0)), "Check again", self.show)
@@ -1449,20 +1438,6 @@ class OrchestratorSection(Section):
     @property
     def setup(self):
         return self.app.setup
-
-    def browse(self):
-        chosen = filedialog.askdirectory(parent=self.app.root, title="Choose a new folder for the profile")
-        if chosen:
-            self.profile.delete(0, "end")
-            self.profile.insert(0, str(Path(chosen)))
-            self.keep_profile()
-
-    def keep_profile(self):
-        value = self.profile.get().strip().strip('"')
-        if value and value != self.setup["profile"]:
-            self.setup["profile"] = value
-            self.app.save_progress()
-            self.show()
 
     def show(self):
         for child in self.list.winfo_children():
@@ -1490,51 +1465,54 @@ class OrchestratorSection(Section):
 
     def perform(self, key):
         env, home = self.app.env, self.cfg["home"]
-        profile = self.setup["profile"] or str(logic.default_profile(env))
         if key.startswith("confirm:"):
-            name = key.split(":", 1)[1]
-            self.setup["confirmed"][name] = profile if name == "signed_in" else True
+            self.setup["confirmed"][key.split(":", 1)[1]] = True
             self.app.save_progress()
-        elif key == "copy_instructions":
-            self.app.say(f"Copied to {logic.install_instructions(home)}.", "ok")
-        elif key == "create_profile":
-            written = logic.create_profile(profile, env, self.setup)
-            self.app.save_progress()
-            self.app.say(f"Profile settings written to {written}.", "ok")
-        elif key == "copy_signin":
-            self.app.clipboard(logic.signin_command(profile))
-            self.app.say("Sign-in command copied. Paste it into a new PowerShell window.", "ok")
         elif key == "copy_provider":
             instance = logic.clean_instance(env, home)
-            self.app.clipboard(json.dumps({instance: logic.provider_entry(home, profile, instance)}, indent=2))
-            self.app.say("Copied the values: driver, name, profile folder, launch arguments and variables.", "ok")
-        elif key == "add_provider":
-            change = logic.add_provider_instance(env, home, profile)
-            if self.app.confirm_change("Change T3's settings", change, "Add it to T3"):
-                instance = logic.clean_instance(env, home)
-                logic.add_provider_instance(env, home, profile, apply=True)
-                # The settings name the instance this folder really has, which is not always the plain id.
-                self.cfg["roles"]["orchestrator"]["instanceId"] = instance
-                self.app.save_progress()
-                self.app.say("Added. Start T3 again; it then appears under Settings, then Providers.", "ok")
-        elif key == "add_project":
-            change = logic.register_project(env, home)
-            if self.app.confirm_change("Add a project to T3", change, "Add the project"):
-                return self.add_project()
+            self.app.clipboard(json.dumps({instance: logic.provider_entry(home, instance)}, indent=2))
+            self.app.say("Copied the values: driver, name, launch arguments and variables.", "ok")
+        elif key == "connect":
+            change = "\n\n".join(f"{number}. {what}" for number, (_, what) in
+                                 enumerate(logic.connection_plan(env, self.cfg, self.setup), 1))
+            if self.app.confirm_change("Connect to T3", change, "Do it"):
+                return self.app.background(self.connect, self.connected, "Connecting to T3…")
+        elif key == "start_session":
+            if self.app.confirm("Start the Orchestrator", "Start a session in T3 now? It gets Full access, as it needs to "
+                                "work with nobody watching: it and its workers can reach anything your Windows account "
+                                "can. It first only reports what it sees; work starts when you say so."):
+                # Its first message makes it read the settings, so they must be in place before it starts.
+                logic.save_settings(self.cfg, logic.instance_choices(env))
+                if not Path(self.cfg["tasks"]).is_file():
+                    raise SetupError("There is no task list yet. Go to the Task list step.")
+                logic.write_pointer(env, home)
+                return self.app.background(lambda: logic.start_session(env, self.cfg), self.started, "Starting the session…")
+        elif key == "open_t3":
+            return self.app.background(lambda: logic.open_in_t3(env, home), lambda _: None, "Opening T3…")
         elif key == "copy_message":
             self.app.clipboard(logic.first_message(home, self.cfg))
-            self.app.say("First message copied. Paste it into the Orchestrator thread.", "ok")
+            self.app.say("First message copied. Paste it into a new thread in the KazT3 project.", "ok")
         self.show()
 
-    def add_project(self):
-        def done(said):
-            self.setup["confirmed"]["project_added"] = True
-            self.app.save_progress()
-            self.app.say(said.splitlines()[-1], "ok")
-            self.show()
+    def connect(self):
+        """Returns the problem, if any: what was done before it must be saved and shown all the same."""
+        try:
+            logic.connect(self.app.env, self.cfg, self.setup)
+        except SetupError as exc:
+            return str(exc)
+        return ""
 
-        self.app.background(lambda: logic.register_project(self.app.env, self.cfg["home"], apply=True), done,
-                            "Asking T3 to add the project…")
+    def connected(self, problem):
+        self.app.save_progress()
+        self.show()
+        self.app.say(problem or "Connected. Now start the Orchestrator.", "error" if problem else "ok")
+
+    def started(self, said):
+        self.setup["confirmed"]["session"] = True
+        self.app.save_progress()
+        self.show()
+        self.app.say(said, "ok")
+        self.app.background(lambda: logic.open_in_t3(self.app.env, self.cfg["home"]), lambda _: None, said)
 
 
 # ---------------------------------------------------------------- the setup wizard
