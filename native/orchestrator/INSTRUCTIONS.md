@@ -139,9 +139,14 @@ Call `orchestrator_capabilities` once, then `delegate_task` with exactly these f
 ## 7. Overdue workers and provider limits
 
 **Overdue** (`late`, or `overdue` in `kaz status`; `kaz overdue` lists them). Nothing wakes you for
-a hung child, so look at every wake. Ended: section 4. Hung: `task_cancel`,
-`kaz cancelled --run RUN --role ROLE`, then
-`kaz failed --run RUN --role ROLE --reason 'timed out'`; delegate the `worker` of this last answer.
+a hung child, so look at every wake. The limit is a reminder and stops nobody: **late is not
+stuck**. Ended: section 4. Still running: run `kaz overdue` and do what the row's `advice` says.
+- `wait`: leave it alone, whatever the minutes. Tell the owner once that it takes longer.
+- `look`: read its thread (`t3_thread_read`). Anything new in the last 15 minutes: leave it alone.
+  Nothing, or it waits for an answer nobody will give: it hangs. `task_cancel`,
+  `kaz cancelled --run RUN --role ROLE`, then
+  `kaz failed --run RUN --role ROLE --reason 'timed out'`; delegate the `worker` of this last
+  answer. BUILD goes on from the files it had.
 
 **Provider limit** (`provider_limits`, `provider_limit`). The helper handles it: it parks the run,
 starts nothing on that provider and says why. Tell the owner once, and follow `next`. When they say

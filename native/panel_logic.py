@@ -57,6 +57,9 @@ AUDIT_CHOICES = {
     "never": ("Never by itself", "No audit unless you ask the Orchestrator for one for a particular task."),
 }
 TIMEOUTS = {"build": "45 minutes", "check": "20 minutes", "scout": "45 minutes", "audit": "20 minutes"}
+TIME_LIMIT_HELP = ("The time limit is a reminder and stops no work. A worker that takes longer is shown as late and goes on. "
+                   "Only one that is over twice its limit, has changed no file for 15 minutes and shows nothing new in "
+                   "its thread is started again, and BUILD then goes on from the files it had.")
 TIME_SUGGESTIONS = ["20 minutes", "45 minutes", "1 hour", "1 hour 30 minutes", "2 hours"]
 ACCESS_CHOICES = {"full-access": "Full access", "auto": "Auto", "auto-accept-edits": "Accept edits only",
                   "approval-required": "Ask each time"}
@@ -1363,8 +1366,8 @@ def attention_rows(status):
     for one in _rows(status, "overdue"):
         name = f"{one.get('task', '')}  {one.get('title', '')}".strip()
         rows.append((name, f"Late: {one.get('minutes', '?')} minutes",
-                     f"Its limit is {one.get('timeout', 'not set')}. Ask the Orchestrator for “Status” so it looks "
-                     "at this worker."))
+                     f"Its limit is {one.get('timeout', 'not set')}. It goes on. Ask the Orchestrator "
+                     "for “Status” if you want it to look at this worker."))
     for one in _rows(status, "held"):
         name = f"{one.get('task', '')}  {one.get('title', '')}".strip()
         rows.append((name, "On hold", str(one.get("outcome", ""))))

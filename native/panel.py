@@ -817,6 +817,7 @@ class WorkersSection(Section):
                 access = choice(more, logic.ACCESS_CHOICES, (role or {}).get("runtimeMode", "full-access"), 16)
                 access.pack(side="left")
                 self.extras[name] = (limit, access)
+        label(parent, logic.TIME_LIMIT_HELP, "Muted.TLabel").pack(fill="x", pady=(16, 0))
         subheading(parent, "When AUDIT looks", "AUDIT is a second review after CHECK, by a worker that did not build "
                                              "the change.")
         self.audit = tk.StringVar(value=self.cfg.get("audit", "risk"))
