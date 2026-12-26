@@ -311,6 +311,8 @@ def run_git(args, *, cwd, where=(), index=None, data=None, env_extra=None, codes
     return done.stdout if binary else done.stdout.decode("utf-8", "replace")
 
 
+SAME_AGAIN = "This is identical to an attempt that was already rejected."
+
 # For the calls that read or write files of a working copy: no attributes file of the user or of the computer.
 OWN_RULES_ONLY = {"config": ("core.attributesFile=" + os.devnull,), "env_extra": {"GIT_ATTR_NOSYSTEM": "1"}}
 
@@ -356,6 +358,26 @@ class Repo:
         self.require_own_rules_only()
         self.git("read-tree", tree, index=index)
         self.git("checkout-index", "-a", "-f", work=dest, index=index, **OWN_RULES_ONLY)
+
+    def export_with_history(self, commit_id, dest, index):
+        """A clean copy that is also a Git repository standing on that commit, for commands that ask Git what changed.
+
+        It has the project's history but none of its branches, settings or hooks. The project's own objects are
+        only read; what a command writes with Git stays in the copy.
+        """
+        self.export(commit_id, dest, index)
+        run_git(["init", "--quiet", "--template="], cwd=str(dest))
+        own, shared = Path(dest) / ".git", self.shared_dir().resolve()
+        (own / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        (own / "objects" / "info" / "alternates").write_text(f"{(shared / 'objects').as_posix()}\n", encoding="utf-8", newline="\n")
+        if (shared / "shallow").is_file():  # a project that was cloned without its whole history
+            shutil.copyfile(shared / "shallow", own / "shallow")
+        for name, value in [("core.longpaths", "true"), *((name, self.git("config", "--get", name, codes=(0, 1)))
+                                                         for name in ("core.autocrlf", "core.eol"))]:
+            if value:  # how the files were written, or Git would call them all changed
+                run_git(["config", name, value], cwd=str(dest))
+        run_git(["update-ref", "--no-deref", "HEAD", commit_id], cwd=str(dest))
+        run_git(["read-tree", commit_id], cwd=str(dest))
 
     def shared_dir(self):
         """Where the repository keeps its settings, hooks and private rules. Only for a project folder that is
@@ -516,14 +538,15 @@ def run_command(argv, cwd, timeout, settings):
     return code, out.decode("utf-8", "replace")[-2500:].strip()
 
 
-def expand(argv, tests=()):
+def expand(argv, tests=(), base=""):
+    """The command with its placeholders filled in. {base} is the commit that the tested work starts from."""
     result = []
     for arg in argv:
         if arg == "{tests}":
             # A folder may be called -v. As ./-v no program takes the name for an option.
             result.extend("./" + test if test.startswith("-") else test for test in tests)
         else:
-            result.append(arg.replace("{python}", sys.executable))
+            result.append(arg.replace("{python}", sys.executable).replace("{base}", base or "{base}"))
     return result
 
 
@@ -960,6 +983,7 @@ class Run:
 
     def __init__(self, settings, record, state):
         self.settings, self.record, self.state, self.events = settings, record, state, []
+        self.failed_check = None  # (its settings, exit code, output) of the project's check that failed at this gate
         self.folder = Path(state["folder"])
         self.repo = Repo(settings["project"])
 
@@ -2016,7 +2040,8 @@ def judge(run, result, scratch, again=False):
     if unchanged:
         return refuse(["No change was made in the working copy."])
     if tree in state["seen"]:
-        return refuse(["This is identical to an attempt that was already rejected."])
+        # What it was rejected for has to stay in sight: BUILD reads only the newest points.
+        return refuse([SAME_AGAIN, *(text for _, text in open_findings(state) if text != SAME_AGAIN)])
     state["seen"].append(tree)
     message = f"{task['title']}\n\nTask {task['id']} revision {task['rev']}. Prepared by KazT3, not yet reviewed."
     candidate = commit(repo, tree, base, message)
@@ -2047,6 +2072,11 @@ def judge(run, result, scratch, again=False):
 
     evidence = [f"Only allowed areas changed ({len(change['paths'])} files, {change['lines']} lines)."]
     findings = run_project_checks(run, candidate, change, tests, named, scratch, evidence)
+    broken = findings and not_the_changes_fault(run, scratch)
+    if broken:
+        run.set_findings(findings, "gate")
+        run.tell("gate", "helper", broken, findings=findings, tree=tree)
+        return run.park(broken, resume="gate", why="check")
     if findings:
         return refuse(findings)
 
@@ -2127,7 +2157,7 @@ def regression_list_finding(settings, tests):
 def run_project_checks(run, candidate, change, tests, named, scratch, evidence):
     """Run the project's own commands on clean copies. Returns findings, adds to evidence."""
     settings, clean_copy = run.settings, scratch / "candidate"
-    run.repo.export(candidate, clean_copy, scratch / "index")
+    run.repo.export_with_history(candidate, clean_copy, scratch / "index")
     demanded = needs_regression(settings, run.task)
     if named and (demanded or worth_proving(settings, run.task)):
         findings = prove_regression(run, candidate, tests, named, clean_copy, scratch, evidence, demanded=demanded)
@@ -2136,12 +2166,43 @@ def run_project_checks(run, candidate, change, tests, named, scratch, evidence):
     for item in settings["checks"]:
         if item.get("paths") and not any(matches(p, item["paths"]) for p in change["paths"]):
             continue
-        code, out = run_command(expand(item["argv"]), clean_copy, item.get("timeout", 900), settings)
+        code, out = run_command(expand(item["argv"], base=run.state["base"]), clean_copy, item.get("timeout", 900), settings)
         if code != 0:
+            run.failed_check = (item, code, out)
             why = "timed out" if code is None else f"failed (exit {code})"
             return [f"Check \"{item['name']}\" {why} on a clean copy of your change:\n{out}"]
         evidence.append(f"Check \"{item['name']}\" passed on a clean copy.")
     return []
+
+
+def without_details(text):
+    """An output without what differs between two runs of the same thing: numbers, times and commit names."""
+    return re.sub(r"\b[0-9a-f]{7,40}\b|\d+", "#", text)
+
+
+def not_the_changes_fault(run, scratch):
+    """Why the owner is asked about a failed check instead of BUILD, or an empty text.
+
+    A check that says exactly the same about the untouched project does not judge the change: it cannot run here,
+    or the project was already broken. No repair of BUILD would help. The owner is asked once in a run: a task may
+    be meant to repair just that, and then BUILD gets the points like any others. A check that ran out of time is
+    not run again, that would only cost the same time once more.
+    """
+    item, code, out = run.failed_check or ({}, None, "")
+    asked = run.state.setdefault("checks_asked", [])
+    if code is None or item["name"] in asked:
+        return ""
+    repo, base = run.repo, run.state["base"]
+    # Two commits and a folder name of the same length as the change's own copy, so that a shortened output
+    # begins at the same place.
+    untouched, folder = commit(repo, repo.git("rev-parse", base + "^{tree}"), base, "Nothing changed"), scratch / "untouched"
+    repo.export_with_history(untouched, folder, scratch / "index")
+    again, said = run_command(expand(item["argv"], base=base), folder, item.get("timeout", 900), run.settings)
+    if again != code or without_details(said.replace(folder.name, "candidate")) != without_details(out):
+        return ""
+    asked.append(item["name"])
+    return (f"The check \"{item['name']}\" fails in the same way without this change, so BUILD cannot repair it: "
+            + short(" ".join(out.split())[-300:], 300))
 
 
 def worth_proving(settings, task):
@@ -2172,11 +2233,12 @@ def prove_regression(run, candidate, tests, named, clean_copy, scratch, evidence
 
     # The base with only the candidate's test files added.
     index, before = scratch / "base-index", scratch / "base"
-    repo.git("read-tree", run.state["base"], index=index)
+    base = run.state["base"]
+    repo.git("read-tree", base, index=index)
     for path in tests:
         mode, _, blob = repo.git("ls-tree", candidate, "--", path).split("\t")[0].split()
         repo.git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", index=index)
-    repo.export(repo.git("write-tree", index=index), before, scratch / "index")
+    repo.export_with_history(commit(repo, repo.git("write-tree", index=index), base, "Only the tests"), before, scratch / "index")
     code, out = run_command(command, before, timeout, settings)
     # Where the settings say which exit codes mean a failed test, any other one means the test did not run at
     # all, for example because it imports what only the change brings. That is no proof.

@@ -74,6 +74,7 @@ These are sent back to BUILD without asking you. You see them in the Log.
 | "Words that must never be published" | The word may already be in your project, near the change; BUILD cannot fix that. Correct the list |
 | "The regression test also passes without your change" | The fault may already be gone, or "Done when" does not describe it |
 | "Check … failed" with something missing, such as a module | Checks run on a clean copy, without ignored files such as installed packages. Add an install step as the first check, or use a Python that has them. The command for single tests runs before the checks, so it needs a Python that has them, or a script that installs first |
+| "The check … fails in the same way without this change" | The check itself cannot run, or your project was already broken there. Repair the check in **Settings → Tests** or what it needs, then say "continue": the same work is checked again. If the task is meant to repair exactly this, say "continue" too, and BUILD gets it |
 | "Check … timed out" | Raise that check's time limit in **Settings → Tests**. For the command for single tests it is [`regression.timeout`](SETTINGS.md#tests) in the file |
 
 ## Publishing and CI

@@ -494,6 +494,78 @@ class GateRefusals(Case):
         self.assertEqual(self.gate(), answer)
         self.assertEqual(len(self.events("repair")), 3)
 
+    def test_the_same_work_again_still_says_what_is_wrong(self):
+        self.prepare()
+        self.edit("README.md", "Shop, edited\n")
+        for _ in range(3):
+            self.built()
+            answer = self.gate()
+        self.assertIn("identical", answer["findings"][0])
+        self.assertIn("Outside the allowed areas", answer["findings"][1])
+        self.assertEqual(len(answer["findings"]), 2)
+        self.assertIn("Outside the allowed areas", self.brief(answer))
+
+    # ------------------------------------------------------------ checks that ask Git, and checks that cannot run
+
+    def git_check(self, script, **more):
+        head = ("import subprocess\ndef git(*a): return subprocess.run(['git', *a], capture_output=True, text=True, check=True)"
+                ".stdout.split()\n")
+        return {"name": "asks git", "argv": ["{python}", "-c", head + script, "{base}"], "timeout": 60} | more
+
+    def test_a_check_can_ask_git_what_changed(self):
+        git(self.project, "branch", "private-idea")
+        git(self.project, "config", "core.autocrlf", "true")  # or a file with other line ends would look changed
+        self.write_settings(checks=[self.git_check(
+            "import sys\n"
+            f"assert sys.argv[1] == '{self.base}'\n"
+            "assert git('merge-base', 'HEAD~1', 'HEAD') == [sys.argv[1]]\n"
+            "assert 'shop/shipping.py' in git('diff', '--name-only', sys.argv[1], 'HEAD')\n"
+            "assert git('status', '--porcelain') == [], git('status', '--porcelain')\n"
+            "assert git('for-each-ref') == git('remote') == []\n")])
+        self.prepare()
+        self.fix()
+        self.assertEqual(self.gate()["stage"], "check")
+
+    def test_what_a_check_writes_with_git_stays_in_its_copy(self):
+        folder, before = self.root / "copy", git(self.project, "count-objects", "-v")
+        kaz.Repo(self.project).export_with_history(self.base, folder, self.root / "index")
+        (folder / "new.txt").write_text("new", encoding="utf-8")
+        git(folder, "add", "-A")
+        git(folder, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "own")
+        self.assertEqual(git(self.project, "count-objects", "-v"), before)
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), self.base)
+
+    def test_a_check_that_cannot_run_asks_the_owner_and_costs_no_repair(self):
+        broken = {"name": "tool", "argv": ["{python}", "missing_tool.py"], "timeout": 60}
+        good = {"name": "tool", "argv": ["{python}", "-c", "pass"], "timeout": 60}
+        self.write_settings(checks=[broken])
+        self.prepare()
+        self.fix()
+        answer = self.gate()
+        self.assert_parked(answer, "fails in the same way without this change")
+        self.assertIn("missing_tool.py", answer["findings"][0])
+        self.assertEqual(self.events("repair"), [])
+        self.assertEqual(self.gate(), answer)
+        self.write_settings(checks=[good])
+        self.decide("--continue", reason="I repaired the check")
+        self.assertEqual(self.gate()["stage"], "check")
+
+    def test_the_owner_is_asked_once_about_a_check_and_then_build_gets_it(self):
+        self.write_settings(checks=[{"name": "tool", "argv": ["{python}", "missing_tool.py"], "timeout": 60}])
+        self.prepare()
+        self.fix()
+        self.assert_parked(self.gate(), "fails in the same way")
+        self.decide("--continue", reason="The task is to add that tool")
+        self.assert_repair(self.gate(), "missing_tool.py")
+
+    def test_a_check_that_the_change_broke_goes_to_build(self):
+        script = "import pathlib, sys; sys.exit('bad word' if 'BAD' in pathlib.Path('shop/shipping.py').read_text() else 0)"
+        self.write_settings(checks=[{"name": "words", "argv": ["{python}", "-c", script], "timeout": 60}])
+        self.prepare()
+        self.fix()
+        self.edit("shop/shipping.py", "# BAD\n" + FIXED)
+        self.assert_repair(self.gate(), "bad word")
+
     def test_size_limit_asks_the_owner_and_then_checks_the_same_work(self):
         self.write_settings(max_changed_lines=2)
         self.prepare()

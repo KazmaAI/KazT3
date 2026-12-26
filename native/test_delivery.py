@@ -1124,7 +1124,7 @@ class Ejecting(Delivery):
 
     def passes_check(self, commit):
         settings = kaz.load_settings(self.settings_path)
-        return not delivery.run_on_clean_copy(settings, kaz.Repo(self.project), commit, settings["delivery"]["pre_publish"])
+        return not delivery.run_on_clean_copy(settings, kaz.Repo(self.project), commit, settings["delivery"]["pre_publish"], self.base)
 
     def test_what_is_left_after_an_eject_is_checked_again(self):
         self.write_settings({"pre_publish": {"argv": ["{python}", "-c", self.FAILS_WITHOUT_GUIDE], "timeout": 60}})
