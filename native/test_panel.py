@@ -358,6 +358,62 @@ class ComputerTests(Case):
             path.write_bytes(content)
             self.assertEqual(logic.read_t3_instances(path), [], content)
 
+    def t3_offers(self, name, models):
+        """T3's own file about one provider, as far as the window reads it."""
+        folder = self.env.t3_settings.parent.parent / "caches"
+        folder.mkdir(exist_ok=True)
+        (folder / f"{name}.json").write_text(json.dumps({"models": [
+            {"slug": slug, "capabilities": {"optionDescriptors": [
+                {"id": "fastMode", "type": "boolean"},
+                *([{"id": option, "type": "select", "options": [{"id": one} for one in levels]}] if option else [])]}}
+            for slug, (option, levels) in models.items()]}), encoding="utf-8")
+
+    def test_models_and_efforts_come_from_t3(self):
+        choices = {"kites": "antigravity", "kites-2": "antigravity", "loaves": "opencode", "codex": "codex"}
+        self.assertEqual(logic.t3_models(self.env, "kites", choices), {})
+        self.t3_offers("kites", {"kite-4": ("thought_level", ["low", "high"]), "kite-plain": ("", [])})
+        self.t3_offers("loaves", {"rye": ("variant", ["t3:default", "low"])})
+        kites = logic.t3_models(self.env, "kites", choices)
+        self.assertEqual(kites, {"kite-4": ("thought_level", ["low", "high"]), "kite-plain": ("", [])})
+        self.assertEqual(logic.t3_models(self.env, "kites-2", choices), kites)  # same provider, no file of its own
+        self.assertEqual(logic.t3_models(self.env, "../kites", choices), {})
+        self.assertEqual(logic.effort_choices(kites, "kite-4", "antigravity"), ("thought_level", ["", "low", "high"]))
+        self.assertEqual(logic.effort_choices(kites, "kite-plain", "antigravity"), ("", [""]))
+        self.assertEqual(logic.effort_choices(logic.t3_models(self.env, "loaves", choices), "rye", "opencode"),
+                         ("variant", ["", "low"]))
+        self.assertEqual(logic.effort_choices({}, "any", "codex"), ("", logic.EFFORT_LEVELS["codex"]))
+
+    def test_names_are_shown_readable_and_lead_back_to_the_id(self):
+        for ident, shown in (("kazOrchestrator", "KazOrchestrator"), ("claude-sonnet-5-6", "Claude-Sonnet-5-6"),
+                             ("gpt-6.3-astra", "GPT-6.3-Astra"), ("opencode/x-4b:latest", "OpenCode/X-4b:Latest"), ("", "")):
+            self.assertEqual(logic.shown_name(ident), shown)
+            self.assertEqual(logic.real_name(shown, ["other", ident]), ident)
+        self.assertEqual(logic.real_name(" my-New-model ", ["other"]), "my-New-model")
+
+    def test_a_saved_model_that_no_list_has_keeps_its_id(self):
+        self.assertEqual(logic.real_name(logic.shown_name("gpt-old"), ["gpt-new"], ["gpt-old"]), "gpt-old")
+
+    def test_an_id_saved_with_other_capitals_is_put_right(self):
+        self.assertEqual(logic.real_name("KazOrchestrator", ["kazOrchestrator"], ["KazOrchestrator"]), "kazOrchestrator")
+
+    def test_an_unreadable_t3_model_list_is_left_out(self):
+        self.t3_offers("codex", {})
+        path = self.env.t3_settings.parent.parent / "caches" / "codex.json"
+        for content in (b"{not json", b"[]", b"{}", b'{"models": 5}', b'{"models": [5]}', b"\xff\xfe\x00",
+                        b'{"models": [{"slug": "a", "capabilities": {"optionDescriptors": [{"id": "effort", "type": "select", "options": [5]}]}}]}'):
+            path.write_bytes(content)
+            self.assertEqual(logic.t3_models(self.env, "codex", {"codex": "codex"}), {}, content)
+
+    def test_an_effort_is_saved_under_the_name_t3_knows(self):
+        choices = {"kites": "antigravity"}
+        form = {"instanceId": "kites", "model": "kite-4", "effort": "high"}
+        role = logic.role_from_form("check", {**form, "effort_option": "thought_level"}, choices)
+        self.assertEqual(role["options"], [{"id": "thought_level", "value": "high"}])
+        self.assertEqual(logic.role_form(role), form)
+        again = logic.role_from_form("check", {**form, "effort": "low"}, choices, role)  # T3's list is gone meanwhile
+        self.assertEqual(again["options"], [{"id": "thought_level", "value": "low"}])
+        self.assertNotIn("options", logic.role_from_form("check", {**form, "effort": ""}, choices, role))
+
     def test_prerequisites_say_what_is_missing_and_how_to_get_it(self):
         self.env.which = lambda name: None
         self.env.t3_settings = self.root / "none.json"
@@ -1864,6 +1920,28 @@ class WindowTests(Case):
         self.assertEqual(roles["build"]["model"], logic.MODEL_SUGGESTIONS["codex"][0])
         self.assertEqual(logic.MODEL_SUGGESTIONS["codex"][0], "gpt-6.3-astra")
 
+    def test_the_workers_page_offers_what_t3_offers(self):
+        ComputerTests.t3_offers(self, "claudeAgent", {"kite-4": ("effort", ["low", "max"]), "kite-plain": ("", [])})
+        panel, root, app = self.open_app()
+        section = panel.WorkersSection(app, panel.ttk.Frame(root), {})
+        provider, model, effort = section.fields["check"]
+        provider.set("claudeAgent")
+        section.changed("check", provider)
+        self.assertEqual((list(model.cget("values")), model.get()), (["Kite-4", "Kite-Plain"], "Kite-4"))
+        self.assertIn("ClaudeAgent", provider.cget("values"))
+        provider.set("ClaudeAgent")  # as it is after a choice from the list
+        section.changed("check", provider)
+        self.assertEqual([str(one) for one in effort.cget("values")], ["", "low", "max"])
+        effort.set("max")
+        section.changed("check", effort)
+        self.assertEqual(section.cfg["roles"]["check"]["options"], [{"id": "effort", "value": "max"}])
+        self.assertEqual((section.cfg["roles"]["check"]["instanceId"], section.cfg["roles"]["check"]["model"]),
+                         ("claudeAgent", "kite-4"))  # T3 needs the real ids
+        model.set("kite-plain")
+        section.changed("check", model)
+        self.assertEqual(effort.get(), "")
+        self.assertNotIn("options", section.cfg["roles"]["check"])
+
     def test_a_whole_setup_and_every_tab(self):
         project = make_project(self.root)
         source = self.root / "bakery-plans.md"
@@ -2352,7 +2430,7 @@ class WorkshopWindowTests(Workshop):
             app.show_tab(tab)
             root.update()
             now = app.view.open_now
-            self.assertIn("claudeAgent is at its limit", all_text(now.limits))
+            self.assertIn("ClaudeAgent is at its limit", all_text(now.limits))
             self.assertIn("You", [r["who"] for r in now.rows])
             now.table.view.selection_set("0")
             root.update()
