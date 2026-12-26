@@ -668,7 +668,8 @@ class TestsSection(Section):
         self.paths = ttk.Entry(parent)
         self.paths.pack(fill="x")
         subheading(parent, "What your automatic builds (CI) run",
-                   "For reference only. Select a line and copy it into a field above if you want it.")
+                   "Optional, and only for reference: you can skip this list. Nothing here changes your CI. To use a "
+                   "line, select it, press Copy line and paste it into a field above.")
         line = row(parent)
         self.hints = tk.Listbox(line, height=4, relief="flat", highlightthickness=1, highlightbackground=LINE,
                                 background=FIELD, foreground=INK, selectbackground=ACCENT, selectforeground="#FFFFFF",
@@ -783,17 +784,21 @@ class WorkersSection(Section):
         for column, text in enumerate(("Role", "Provider instance", "Model", "Effort")):
             ttk.Label(grid, text=text, style="Muted.TLabel").grid(row=0, column=column, sticky="w", padx=(0, 10))
         self.fields, self.extras, self.known = {}, {}, {}
+        # Ids that no list may have, so that a shown name of theirs still finds its way back.
+        self.saved = [one for role in self.cfg["roles"].values() for one in (role.get("instanceId"), role.get("model"))
+                      if one]
         for index, name in enumerate(logic.ROLES):
             line = 1 + index * 3
             role = self.cfg["roles"].get(name)
             form = logic.role_form(role)
             ttk.Label(grid, text=name.upper(), style="Head.TLabel").grid(row=line, column=0, sticky="w",
                                                                          padx=(0, 14), pady=(14, 0))
-            provider = ttk.Combobox(grid, values=list(self.choices), width=18)
-            model = ttk.Combobox(grid, width=22)
+            provider = ttk.Combobox(grid, values=[logic.shown_name(one) for one in self.choices], width=18)
+            model = ttk.Combobox(grid, width=26)
             effort = ttk.Combobox(grid, width=8)
             for column, (widget, value) in enumerate(zip((provider, model, effort),
-                                                         (form["instanceId"], form["model"], form["effort"])), 1):
+                                                         (logic.shown_name(form["instanceId"]),
+                                                          logic.shown_name(form["model"]), form["effort"])), 1):
                 widget.set(value)
                 widget.grid(row=line, column=column, sticky="ew", padx=(0, 10), pady=(14, 0))
                 widget.bind("<<ComboboxSelected>>", lambda e, k=name: self.changed(k, e.widget), add="+")
@@ -822,20 +827,18 @@ class WorkersSection(Section):
         self.message = label(parent, "")
         self.message.pack(fill="x", pady=(16, 4))
         label(parent, "With any access other than Full access, a worker nobody is watching can stop at a permission "
-                      f"question.\n“{logic.CLEAN_INSTANCE}” is a separate, clean Claude profile for the "
+                      f"question.\n“{logic.shown_name(logic.CLEAN_INSTANCE)}” is a separate, clean Claude profile for the "
                       "Orchestrator; the Orchestrator step sets it up, with an instance of its own in T3 for "
                       "each KazT3 folder.", "Muted.TLabel").pack(fill="x")
         self.collect()
         self.validate()
 
     def suggest(self, name):
-        provider, model, effort = self.fields[name]
-        driver = logic.driver_of(provider.get().strip(), self.choices)
-        models = self.models(provider.get().strip())
-        model.configure(values=list(models) or logic.MODEL_SUGGESTIONS.get(driver, []))
+        provider, model, _ = self.fields[name]
+        model.configure(values=[logic.shown_name(one) for one in self.offered(name)])
         self.suggest_effort(name)
         if name in logic.OPTIONAL_ROLES:  # an empty provider leaves the role out
-            provider.configure(values=["", *self.choices])
+            provider.configure(values=["", *map(logic.shown_name, self.choices)])
 
     def models(self, instance):
         """What T3 offers for this provider, read once for each while the page is open."""
@@ -843,10 +846,19 @@ class WorkersSection(Section):
             self.known[instance] = logic.t3_models(self.app.env, instance, self.choices)
         return self.known[instance]
 
-    def effort_choices(self, name):
+    def chosen(self, name):
+        """(provider, model) of a role by their real ids; the fields show them in a readable form."""
         provider, model, _ = self.fields[name]
-        instance = provider.get().strip()
-        return logic.effort_choices(self.models(instance), model.get().strip(), logic.driver_of(instance, self.choices))
+        instance = logic.real_name(provider.get(), self.choices, self.saved)
+        return instance, logic.real_name(model.get(), self.offered(name, instance), self.saved)
+
+    def offered(self, name, instance=None):
+        instance = instance or logic.real_name(self.fields[name][0].get(), self.choices, self.saved)
+        return list(self.models(instance)) or logic.MODEL_SUGGESTIONS.get(logic.driver_of(instance, self.choices), [])
+
+    def effort_choices(self, name):
+        instance, model = self.chosen(name)
+        return logic.effort_choices(self.models(instance), model, logic.driver_of(instance, self.choices))
 
     def suggest_effort(self, name):
         self.fields[name][2].configure(values=self.effort_choices(name)[1])
@@ -855,17 +867,18 @@ class WorkersSection(Section):
         provider, model, effort = self.fields[name]
         if widget is provider:
             self.suggest(name)
-            offered = model.cget("values")
-            if not provider.get():
+            offered = self.offered(name)
+            instance, chosen = self.chosen(name)
+            if not instance:
                 model.set("")
                 effort.set("")
-            elif offered and provider.get() in self.choices and model.get() not in offered:
-                model.set(offered[0])  # a model of the previous provider would not run
+            elif offered and instance in self.choices and chosen not in offered:
+                model.set(logic.shown_name(offered[0]))  # a model of the previous provider would not run
                 effort.set("")
         if widget is not effort:
             self.suggest_effort(name)
-            known = model.get().strip() in self.models(provider.get().strip())
-            if known and effort.get() not in self.effort_choices(name)[1]:
+            instance, chosen = self.chosen(name)
+            if chosen in self.models(instance) and effort.get() not in self.effort_choices(name)[1]:
                 effort.set("")  # this model does not have it
         self.collect()
         self.validate()
@@ -883,7 +896,8 @@ class WorkersSection(Section):
     def collect(self):
         roles = {}
         for name, (provider, model, effort) in self.fields.items():
-            form = {"instanceId": provider.get(), "model": model.get(), "effort": effort.get(),
+            instance, chosen = self.chosen(name)
+            form = {"instanceId": instance, "model": chosen, "effort": effort.get(),
                     "effort_option": self.effort_choices(name)[0]}
             if name in logic.OPTIONAL_ROLES and not form["instanceId"].strip():
                 continue
@@ -1771,7 +1785,7 @@ class OpenNow(ttk.Frame):
         for one in logic.limit_rows(limits.data if limits.ok else None):
             line = row(self.limits, pady=(4, 0))
             button(line, "Clear…", lambda name=one["provider"]: self.clear(name), side="right", padx=0)
-            label(line, f"{one['provider']} is at its limit since {one['since']}: {one['reason']}",
+            label(line, f"{logic.shown_name(one['provider'])} is at its limit since {one['since']}: {one['reason']}",
                   "needs_you.TLabel").pack(side="left", fill="x", expand=True, padx=(0, 8))
         notes = logic.late_notes(upcoming.data if upcoming.ok else None, status.data if status.ok else None)
         line_or_nothing(self.late, "Late: " + " ".join(notes) if notes else "", self.heading)
@@ -1812,7 +1826,7 @@ class OpenNow(ttk.Frame):
 
     def clear(self, provider):
         def act():
-            if not self.app.confirm("Clear the limit", f"Can {provider} work again? KazT3 will give it work again."):
+            if not self.app.confirm("Clear the limit", f"Can {logic.shown_name(provider)} work again? KazT3 will give it work again."):
                 return
             said = logic.clear_limit(self.app.cfg, provider, self.app.helper)
             self.changed()
@@ -2482,10 +2496,10 @@ class LogTab(Tab):
                 tags=("group",), values=("", "", one["minutes"], "", f"{one['late']} late" if one["late"] else ""))
             for start in one["rows"]:
                 self.times.view.insert(group, "end", text=start["role"], values=(
-                    start["provider"], start["started"], start["minutes"], start["result"], start["late"]))
+                    logic.shown_name(start["provider"]), start["started"], start["minutes"], start["result"], start["late"]))
         self.totals.view.configure(height=min(max(len(found["providers"]), 2), 4))
         for total in found["providers"]:
-            self.totals.view.insert("", "end", text=total["provider"],
+            self.totals.view.insert("", "end", text=logic.shown_name(total["provider"]),
                                     values=(total["starts"], total["minutes"], total["late"]))
         self.note.configure(text="" if found["tasks"] else "No worker has been started in this period.",
                             style="Muted.TLabel")

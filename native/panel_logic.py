@@ -350,6 +350,35 @@ def effort_choices(models, model, driver):
     return "", EFFORT_LEVELS.get(driver, [""])
 
 
+# Words whose usual spelling is more than a capital first letter.
+NAME_WORDS = {"gpt": "GPT", "oss": "OSS", "ai": "AI", "xai": "xAI", "zai": "ZAI", "glm": "GLM", "vl": "VL",
+              "opencode": "OpenCode", "openai": "OpenAI", "deepseek": "DeepSeek", "githubcopilot": "GitHubCopilot"}
+
+
+def shown_name(ident):
+    """A provider's or model's id as the window shows it: gpt-6.3-astra becomes GPT-6.3-Astra.
+
+    Only capitals change, never a character, so `real_name` always finds the way back.
+    """
+    return re.sub(r"[A-Za-z]+", lambda word: NAME_WORDS.get(word[0].casefold(), word[0][0].upper() + word[0][1:])
+                  if not (word.start() and ident[word.start() - 1].isdigit()) else word[0], ident or "")
+
+
+def real_name(text, offered, saved=()):
+    """The id behind a shown or typed name. Text that fits none is taken as it is.
+
+    What T3 offers comes first, so an id that was saved with other capitals is put right.
+    """
+    text = text.strip()
+    for known in (offered, saved):
+        if text in known:
+            return text
+        for one in known:
+            if one.casefold() == text.casefold():
+                return one
+    return text
+
+
 def role_form(role):
     """A saved role as the three fields the window shows."""
     role = role or {}
@@ -2376,7 +2405,7 @@ def orchestrator_steps(env, cfg, setup):
     home, confirmed = Path(cfg["home"]), setup.get("confirmed", {})
     profile = setup.get("profile") or str(default_profile(env))
     clean = uses_clean_profile(cfg)
-    chosen = (cfg.get("roles", {}).get("orchestrator") or {}).get("instanceId") or "none"
+    chosen = shown_name((cfg.get("roles", {}).get("orchestrator") or {}).get("instanceId") or "none")
     needed = {"python", "git", "t3"}
     missing = [i["name"] for i in prerequisites(env) if i["id"] in needed and i["state"] != "ready"]
     if clean and not env.which("claude"):
@@ -2438,7 +2467,7 @@ def orchestrator_steps(env, cfg, setup):
         skipped = _step("profile", "Clean profile", "not_set_up",
                         f"Skipped: the Orchestrator uses “{chosen}”, an instance you already have, so your personal "
                         "instruction files and memory can reach it. To use a clean profile, choose "
-                        f"{CLEAN_INSTANCE} for the Orchestrator on the Workers step.")
+                        f"{shown_name(CLEAN_INSTANCE)} for the Orchestrator on the Workers step.")
         steps.append({**skipped, "skipped": True})
 
     added = confirmed.get("project_added")

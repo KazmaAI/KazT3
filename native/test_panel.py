@@ -383,6 +383,19 @@ class ComputerTests(Case):
                          ("variant", ["", "low"]))
         self.assertEqual(logic.effort_choices({}, "any", "codex"), ("", logic.EFFORT_LEVELS["codex"]))
 
+    def test_names_are_shown_readable_and_lead_back_to_the_id(self):
+        for ident, shown in (("kazOrchestrator", "KazOrchestrator"), ("claude-sonnet-5-6", "Claude-Sonnet-5-6"),
+                             ("gpt-6.3-astra", "GPT-6.3-Astra"), ("opencode/x-4b:latest", "OpenCode/X-4b:Latest"), ("", "")):
+            self.assertEqual(logic.shown_name(ident), shown)
+            self.assertEqual(logic.real_name(shown, ["other", ident]), ident)
+        self.assertEqual(logic.real_name(" my-New-model ", ["other"]), "my-New-model")
+
+    def test_a_saved_model_that_no_list_has_keeps_its_id(self):
+        self.assertEqual(logic.real_name(logic.shown_name("gpt-old"), ["gpt-new"], ["gpt-old"]), "gpt-old")
+
+    def test_an_id_saved_with_other_capitals_is_put_right(self):
+        self.assertEqual(logic.real_name("KazOrchestrator", ["kazOrchestrator"], ["KazOrchestrator"]), "kazOrchestrator")
+
     def test_an_unreadable_t3_model_list_is_left_out(self):
         self.t3_offers("codex", {})
         path = self.env.t3_settings.parent.parent / "caches" / "codex.json"
@@ -1914,11 +1927,16 @@ class WindowTests(Case):
         provider, model, effort = section.fields["check"]
         provider.set("claudeAgent")
         section.changed("check", provider)
-        self.assertEqual((list(model.cget("values")), model.get()), (["kite-4", "kite-plain"], "kite-4"))
+        self.assertEqual((list(model.cget("values")), model.get()), (["Kite-4", "Kite-Plain"], "Kite-4"))
+        self.assertIn("ClaudeAgent", provider.cget("values"))
+        provider.set("ClaudeAgent")  # as it is after a choice from the list
+        section.changed("check", provider)
         self.assertEqual([str(one) for one in effort.cget("values")], ["", "low", "max"])
         effort.set("max")
         section.changed("check", effort)
         self.assertEqual(section.cfg["roles"]["check"]["options"], [{"id": "effort", "value": "max"}])
+        self.assertEqual((section.cfg["roles"]["check"]["instanceId"], section.cfg["roles"]["check"]["model"]),
+                         ("claudeAgent", "kite-4"))  # T3 needs the real ids
         model.set("kite-plain")
         section.changed("check", model)
         self.assertEqual(effort.get(), "")
@@ -2412,7 +2430,7 @@ class WorkshopWindowTests(Workshop):
             app.show_tab(tab)
             root.update()
             now = app.view.open_now
-            self.assertIn("claudeAgent is at its limit", all_text(now.limits))
+            self.assertIn("ClaudeAgent is at its limit", all_text(now.limits))
             self.assertIn("You", [r["who"] for r in now.rows])
             now.table.view.selection_set("0")
             root.update()
