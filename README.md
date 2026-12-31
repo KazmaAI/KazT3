@@ -1,5 +1,9 @@
 # KazT3
 
+> [!CAUTION]
+> ### Kazma T3 is paused.
+> **In our own trials, its results were not good enough to release.**
+
 > **PARKED since 27 December 2026.** The results of the first real trial were not good enough, so nobody
 > works on KazT3 now. `main` holds the last finished version, and all merged work is in it. One draft is
 > open and not finished: [#11](https://github.com/Mubder/KazT3/pull/11), a prompt that fits KazT3 to a
