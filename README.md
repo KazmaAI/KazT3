@@ -65,3 +65,7 @@ Code and Codex. To publish pull requests you also need Git 2.40 or newer and the
 - [`history/`](history/README.md) has the documents of the first version. Its program is still at the
   top level (`desk.py`, `lab*.py`, `phase0.*`, `trial*` and others), with `examples/` and `templates/`.
 - [`reviews/`](reviews/README.md) and `evidence/` hold the audits and the results of earlier trials.
+
+## License
+
+The code is open source under the [MIT License](LICENSE).
