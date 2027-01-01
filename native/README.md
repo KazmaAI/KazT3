@@ -67,6 +67,10 @@ The window walks you through nine steps:
 
 You can close the window at any point after step 3; it carries on where you left off.
 
+**Not sure what to enter for Tests, Rules or Delivery?** Copy the prompt on the page
+[Fit KazT3 to your project](../docs/FIT-YOUR-PROJECT.md) and send it to an AI agent. It reads your project's own rules,
+shows you which settings follow from them, and changes nothing before your yes.
+
 **About Full access.** The Orchestrator and its workers need it to edit and test with nobody
 watching. It lets them reach anything your Windows account can. KazT3 controls which work is
 *accepted*, not what a worker can touch.

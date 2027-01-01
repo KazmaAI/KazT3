@@ -8,6 +8,7 @@ people never open it. Use this page to see what a field does, or to edit the fil
   wrong values. A misspelt name outside `delivery` is ignored without a word, so compare it with this page.
 - The window keeps entries it has no field for.
 - A complete example: [settings.example.json](../native/settings.example.json).
+- Not sure which values suit your project? [Let an AI agent propose them](FIT-YOUR-PROJECT.md).
 
 "Window" says where the field is on the **Settings** tab. "File only" means there is no field.
 

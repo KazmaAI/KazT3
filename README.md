@@ -41,6 +41,8 @@ Code and Codex. To publish pull requests you also need Git 2.40 or newer and the
 1. Put this folder anywhere on your computer.
 2. Double-click **`native\kazt3.cmd`**. The window says what is missing and walks you through the setup.
    The `kazt3.cmd` at the top of this folder is the old first version.
+   Not sure what to enter? [Copy a prompt](docs/FIT-YOUR-PROJECT.md) and your AI agent finds the settings that
+   follow your project's own rules.
 3. Open the Orchestrator session in T3 and say **Start**, or **Run until blocked**.
 
 > **Before you start:** the workers run with full access to your computer, so that they can work with
@@ -52,6 +54,7 @@ Code and Codex. To publish pull requests you also need Git 2.40 or newer and the
 | Page | For |
 |---|---|
 | [User guide](native/README.md) | setup, your list, daily use, publishing, removal |
+| [Fit KazT3 to your project](docs/FIT-YOUR-PROJECT.md) | a prompt for your AI agent: settings that follow your project's rules |
 | [When something is wrong](docs/TROUBLESHOOTING.md) | what a message means and what to do |
 | [Every setting](docs/SETTINGS.md) | what each one does, and the columns of the task list |
 | [The commands](docs/COMMANDS.md) | using it from a terminal |
